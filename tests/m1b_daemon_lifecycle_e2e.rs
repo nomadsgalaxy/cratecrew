@@ -278,8 +278,13 @@ fn m1b_e2e_daemon_stop_refuses_active_conn_and_force_overrides() {
     );
     let _ = guard.wait_ready_json(&data_dir, Duration::from_secs(6));
 
-    // Hold an open raw UnixStream so active_conns == 1.
-    let extra_stream = UnixStream::connect(&sock).unwrap();
+    // Hold a local compile slot so active_conns == 1. An idle connection doesn't count.
+    let mut extra_stream = UnixStream::connect(&sock).unwrap();
+    let request = serde_json::to_vec(&DaemonRequest::AcquireLocalPermit).unwrap();
+    extra_stream
+        .write_all(&u32::try_from(request.len()).unwrap().to_be_bytes())
+        .unwrap();
+    extra_stream.write_all(&request).unwrap();
     let conn_deadline = Instant::now() + Duration::from_secs(3);
     loop {
         let out = run_shardc(

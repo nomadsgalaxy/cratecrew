@@ -108,6 +108,16 @@ CREATE TABLE IF NOT EXISTS local_bs_results (
 
 CREATE INDEX IF NOT EXISTS idx_local_bs_results_lru
     ON local_bs_results(last_accessed_ns);
+
+CREATE TABLE IF NOT EXISTS local_bs_hints (
+    hint_key TEXT PRIMARY KEY,
+    hint_json BLOB NOT NULL,
+    entry_bytes INTEGER NOT NULL,
+    last_accessed_ns INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_local_bs_hints_lru
+    ON local_bs_hints(last_accessed_ns);
 ";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -289,6 +299,9 @@ fn decode_variants_bin(bytes: &[u8]) -> anyhow::Result<Vec<Vec<u8>>> {
 #[derive(Debug)]
 pub struct LocalActionCache {
     inner: Mutex<LocalAcInner>,
+    read_conn: Mutex<Connection>,
+    known_action_keys: std::sync::RwLock<HashMap<(String, String), HashSet<String>>>,
+    scope_meta_cache: std::sync::RwLock<HashMap<(String, String), Option<ScopeMeta>>>,
     max_entries: u64,
     max_bytes: u64,
 }
@@ -309,6 +322,27 @@ impl LocalActionCache {
         )?;
         conn.execute_batch(SCHEMA_SQL)?;
 
+        let mut known_action_keys: HashMap<(String, String), HashSet<String>> = HashMap::new();
+        {
+            let mut stmt = conn.prepare(
+                "SELECT coordinator_url, tenant_scope, action_key FROM local_ac_entries",
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (coord, scope, action_key) = row?;
+                known_action_keys
+                    .entry((coord, scope))
+                    .or_default()
+                    .insert(action_key);
+            }
+        }
+
         let last_ts_ns: i64 = conn.query_row(
             "SELECT MAX(ts) FROM (
                  SELECT COALESCE(MAX(last_accessed_ns), 0) AS ts FROM local_ac_entries
@@ -318,16 +352,108 @@ impl LocalActionCache {
                  SELECT COALESCE(MAX(last_accessed_ns), 0) AS ts FROM local_bs_manifests
                  UNION ALL
                  SELECT COALESCE(MAX(last_accessed_ns), 0) AS ts FROM local_bs_results
+                 UNION ALL
+                 SELECT COALESCE(MAX(last_accessed_ns), 0) AS ts FROM local_bs_hints
              )",
             [],
             |row| row.get(0),
         )?;
 
+        let read_conn = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        read_conn.execute_batch(
+            "PRAGMA busy_timeout=5000;
+             PRAGMA query_only=ON;",
+        )?;
+
         Ok(Self {
             inner: Mutex::new(LocalAcInner { conn, last_ts_ns }),
+            read_conn: Mutex::new(read_conn),
+            known_action_keys: std::sync::RwLock::new(known_action_keys),
+            scope_meta_cache: std::sync::RwLock::new(HashMap::new()),
             max_entries,
             max_bytes,
         })
+    }
+
+    fn remove_known_scope(&self, coordinator_url: &str, tenant_scope: &str) {
+        self.known_action_keys
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&(coordinator_url.to_string(), tenant_scope.to_string()));
+    }
+
+    fn remove_known_key(&self, coordinator_url: &str, tenant_scope: &str, action_key: &str) {
+        let mut known = self
+            .known_action_keys
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        let scope_key = (coordinator_url.to_string(), tenant_scope.to_string());
+        if let Some(keys) = known.get_mut(&scope_key) {
+            keys.remove(action_key);
+            if keys.is_empty() {
+                known.remove(&scope_key);
+            }
+        }
+    }
+
+    /// Fast in-memory check returning `true` if any of `(primary_key, secondary_key, bitcode_key)`
+    /// may exist in `local_ac_entries` for `(coordinator_url, tenant_scope)`.
+    /// Sound negative filter: a `false` return guarantees `get()` would return `Ok(None)`.
+    pub fn might_contain_any(
+        &self,
+        coordinator_url: &str,
+        tenant_scope: &str,
+        primary_key: &str,
+        secondary_key: Option<&str>,
+        bitcode_key: Option<&str>,
+    ) -> bool {
+        let guard = self
+            .known_action_keys
+            .read()
+            .unwrap_or_else(|p| p.into_inner());
+        if guard.is_empty() {
+            return false;
+        }
+        let Some((_, keys)) = guard
+            .iter()
+            .find(|((c, t), _)| c == coordinator_url && t == tenant_scope)
+        else {
+            return false;
+        };
+        keys.contains(primary_key)
+            || secondary_key.is_some_and(|k| keys.contains(k))
+            || bitcode_key.is_some_and(|k| keys.contains(k))
+    }
+
+    fn update_scope_meta_cache_locked(
+        &self,
+        coordinator_url: &str,
+        tenant_scope: &str,
+        meta: Option<ScopeMeta>,
+    ) {
+        self.scope_meta_cache
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((coordinator_url.to_string(), tenant_scope.to_string()), meta);
+    }
+
+    /// Non-blocking cache-only lookup of `ScopeMeta` for `(coordinator_url, tenant_scope)`.
+    /// Returns `None` on cache miss, `Some(val)` on cache hit.
+    pub fn get_scope_meta_cached(
+        &self,
+        coordinator_url: &str,
+        tenant_scope: &str,
+    ) -> Option<Option<ScopeMeta>> {
+        let cache = self
+            .scope_meta_cache
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        cache
+            .get(&(coordinator_url.to_string(), tenant_scope.to_string()))
+            .cloned()
     }
 
     /// Returns persisted `(cache_epoch, max_cached_binary_bytes)` for `(coordinator_url, tenant_scope)`.
@@ -336,24 +462,44 @@ impl LocalActionCache {
         coordinator_url: &str,
         tenant_scope: &str,
     ) -> anyhow::Result<Option<ScopeMeta>> {
-        let inner = self
-            .inner
-            .lock()
-            .expect("local action cache mutex poisoned");
-        let row: Option<(String, i64)> = inner
-            .conn
-            .query_row(
-                "SELECT cache_epoch, max_cached_binary_bytes
-                 FROM local_ac_meta
-                 WHERE coordinator_url = ?1 AND tenant_scope = ?2",
-                params![coordinator_url, tenant_scope],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        Ok(row.map(|(cache_epoch, max_bin)| ScopeMeta {
+        let key = (coordinator_url.to_string(), tenant_scope.to_string());
+        {
+            let cache = self
+                .scope_meta_cache
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(cached) = cache.get(&key) {
+                return Ok(cached.clone());
+            }
+        }
+        let row: Option<(String, i64)> = {
+            let read_conn = self
+                .read_conn
+                .lock()
+                .expect("local action cache read mutex poisoned");
+            read_conn
+                .query_row(
+                    "SELECT cache_epoch, max_cached_binary_bytes
+                     FROM local_ac_meta
+                     WHERE coordinator_url = ?1 AND tenant_scope = ?2",
+                    params![coordinator_url, tenant_scope],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?
+        };
+        let meta = row.map(|(cache_epoch, max_bin)| ScopeMeta {
             cache_epoch,
             max_cached_binary_bytes: u64::try_from(max_bin).unwrap_or(0),
-        }))
+        });
+        let mut cache = self
+            .scope_meta_cache
+            .write()
+            .unwrap_or_else(|p| p.into_inner());
+        let winning = cache
+            .entry((coordinator_url.to_string(), tenant_scope.to_string()))
+            .or_insert(meta)
+            .clone();
+        Ok(winning)
     }
 
     /// Persists `(cache_epoch, max_cached_binary_bytes)` for `(coordinator_url, tenant_scope)`.
@@ -382,6 +528,14 @@ impl LocalActionCache {
                  max_cached_binary_bytes = excluded.max_cached_binary_bytes",
             params![coordinator_url, tenant_scope, cache_epoch, max_bin_i64],
         )?;
+        self.update_scope_meta_cache_locked(
+            coordinator_url,
+            tenant_scope,
+            Some(ScopeMeta {
+                cache_epoch: cache_epoch.to_string(),
+                max_cached_binary_bytes: max_bin_i64 as u64,
+            }),
+        );
         Ok(())
     }
 
@@ -432,6 +586,9 @@ impl LocalActionCache {
             (dm, dr)
         };
         tx.commit()?;
+        if deleted_entries > 0 {
+            self.remove_known_scope(coordinator_url, tenant_scope);
+        }
         let total = u64::try_from(deleted_entries)
             .unwrap_or(0)
             .saturating_add(u64::try_from(deleted_bs_manifests).unwrap_or(0))
@@ -483,6 +640,15 @@ impl LocalActionCache {
             params![coordinator_url, tenant_scope, new_cache_epoch, max_bin_i64],
         )?;
         tx.commit()?;
+        self.remove_known_scope(coordinator_url, tenant_scope);
+        self.update_scope_meta_cache_locked(
+            coordinator_url,
+            tenant_scope,
+            Some(ScopeMeta {
+                cache_epoch: new_cache_epoch.to_string(),
+                max_cached_binary_bytes: max_bin_i64 as u64,
+            }),
+        );
         let total = u64::try_from(deleted_entries)
             .unwrap_or(0)
             .saturating_add(u64::try_from(deleted_bs_manifests).unwrap_or(0))
@@ -551,6 +717,15 @@ impl LocalActionCache {
             params![coordinator_url, tenant_scope, remote_cache_epoch],
         )?;
         tx.commit()?;
+        self.remove_known_scope(coordinator_url, tenant_scope);
+        self.update_scope_meta_cache_locked(
+            coordinator_url,
+            tenant_scope,
+            Some(ScopeMeta {
+                cache_epoch: remote_cache_epoch.to_string(),
+                max_cached_binary_bytes: 0,
+            }),
+        );
         Ok(true)
     }
 
@@ -564,6 +739,16 @@ impl LocalActionCache {
         secondary_key: Option<&str>,
         bitcode_key: Option<&str>,
     ) -> anyhow::Result<Option<LocalAcEntry>> {
+        if !self.might_contain_any(
+            coordinator_url,
+            tenant_scope,
+            primary_key,
+            secondary_key,
+            bitcode_key,
+        ) {
+            return Ok(None);
+        }
+
         let mut candidates = Vec::with_capacity(3);
         candidates.push(primary_key);
         if let Some(sec) = secondary_key
@@ -577,22 +762,22 @@ impl LocalActionCache {
             candidates.push(bc);
         }
 
-        let inner = self
-            .inner
-            .lock()
-            .expect("local action cache mutex poisoned");
-
         for key in candidates {
-            let row: Option<(Vec<u8>, Vec<u8>)> = inner
-                .conn
-                .query_row(
-                    "SELECT result_proto, inline_blobs_bin
-                     FROM local_ac_entries
-                     WHERE coordinator_url = ?1 AND tenant_scope = ?2 AND action_key = ?3",
-                    params![coordinator_url, tenant_scope, key],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
+            let row: Option<(Vec<u8>, Vec<u8>)> = {
+                let read_conn = self
+                    .read_conn
+                    .lock()
+                    .expect("local action cache read mutex poisoned");
+                read_conn
+                    .query_row(
+                        "SELECT result_proto, inline_blobs_bin
+                         FROM local_ac_entries
+                         WHERE coordinator_url = ?1 AND tenant_scope = ?2 AND action_key = ?3",
+                        params![coordinator_url, tenant_scope, key],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?
+            };
             let Some((result_proto, inline_blobs_bin)) = row else {
                 continue;
             };
@@ -616,11 +801,21 @@ impl LocalActionCache {
                 }
                 None => {
                     // Self-heal corrupt or non-zero-exit rows instead of poisoning builds.
-                    let _ = inner.conn.execute(
-                        "DELETE FROM local_ac_entries
-                         WHERE coordinator_url = ?1 AND tenant_scope = ?2 AND action_key = ?3",
-                        params![coordinator_url, tenant_scope, key],
-                    );
+                    let inner = self
+                        .inner
+                        .lock()
+                        .expect("local action cache mutex poisoned");
+                    if inner
+                        .conn
+                        .execute(
+                            "DELETE FROM local_ac_entries
+                             WHERE coordinator_url = ?1 AND tenant_scope = ?2 AND action_key = ?3",
+                            params![coordinator_url, tenant_scope, key],
+                        )
+                        .is_ok()
+                    {
+                        self.remove_known_key(coordinator_url, tenant_scope, key);
+                    }
                 }
             }
         }
@@ -660,6 +855,59 @@ impl LocalActionCache {
                      last_accessed_ns = excluded.last_accessed_ns",
                 params![coordinator_url, tenant_scope, workspace_key, action_key, ts],
             )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Batched version of `touch_hit`: refreshes `last_accessed_ns` on `local_ac_entries` and
+    /// conditionally upserts `local_ac_workspace_keys` for every unique
+    /// `(coordinator_url, tenant_scope, workspace_key, action_key)` tuple in a single SQLite transaction.
+    pub fn touch_hit_batch(
+        &self,
+        touches: &[(String, String, String, String)],
+    ) -> anyhow::Result<()> {
+        if touches.is_empty() {
+            return Ok(());
+        }
+        let mut seen: HashSet<(&str, &str, &str, &str)> = HashSet::with_capacity(touches.len());
+        let mut unique: Vec<(&str, &str, &str, &str)> = Vec::with_capacity(touches.len());
+        for (coord, scope, ws, ak) in touches {
+            let tuple = (coord.as_str(), scope.as_str(), ws.as_str(), ak.as_str());
+            if seen.insert(tuple) {
+                unique.push(tuple);
+            }
+        }
+
+        let mut inner = self
+            .inner
+            .lock()
+            .expect("local action cache mutex poisoned");
+        let base_ts = inner.next_ts_ns();
+        let extra = i64::try_from(unique.len().saturating_sub(1)).unwrap_or(0);
+        inner.last_ts_ns = base_ts.saturating_add(extra);
+
+        let tx = inner.conn.transaction()?;
+        {
+            let mut update_stmt = tx.prepare(
+                "UPDATE local_ac_entries
+                 SET last_accessed_ns = ?1
+                 WHERE coordinator_url = ?2 AND tenant_scope = ?3 AND action_key = ?4",
+            )?;
+            let mut ws_stmt = tx.prepare(
+                "INSERT INTO local_ac_workspace_keys (
+                     coordinator_url, tenant_scope, workspace_key, action_key, last_accessed_ns
+                 ) VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(coordinator_url, tenant_scope, workspace_key, action_key) DO UPDATE SET
+                     last_accessed_ns = excluded.last_accessed_ns",
+            )?;
+            for (idx, (coord, scope, ws, ak)) in unique.into_iter().enumerate() {
+                let ts = base_ts.saturating_add(i64::try_from(idx).unwrap_or(0));
+                let updated_rows = update_stmt.execute(params![ts, coord, scope, ak])?;
+                if updated_rows > 0 {
+                    ws_stmt.execute(params![coord, scope, ws, ak, ts])?;
+                }
+            }
         }
         tx.commit()?;
         Ok(())
@@ -828,12 +1076,34 @@ impl LocalActionCache {
             }
         }
 
-        self.evict_lru_in_tx(&tx)?;
+        let evicted = self.evict_lru_in_tx(&tx)?;
         tx.commit()?;
+        {
+            let mut known = self
+                .known_action_keys
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            known
+                .entry((coordinator_url.to_string(), tenant_scope.to_string()))
+                .or_default()
+                .insert(action_key.to_string());
+            for (c, t, k) in evicted {
+                if let std::collections::hash_map::Entry::Occupied(mut entry) = known.entry((c, t))
+                {
+                    entry.get_mut().remove(&k);
+                    if entry.get().is_empty() {
+                        entry.remove();
+                    }
+                }
+            }
+        }
         Ok(true)
     }
 
-    fn evict_lru_in_tx(&self, tx: &Transaction<'_>) -> anyhow::Result<()> {
+    fn evict_lru_in_tx(
+        &self,
+        tx: &Transaction<'_>,
+    ) -> anyhow::Result<Vec<(String, String, String)>> {
         self.evict_table_lru_in_tx(tx, "local_ac_entries", "action_key")
     }
 
@@ -842,7 +1112,7 @@ impl LocalActionCache {
         tx: &Transaction<'_>,
         table_name: &'static str,
         key_col: &'static str,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Vec<(String, String, String)>> {
         let count_sql =
             format!("SELECT COUNT(*), COALESCE(SUM(entry_bytes), 0) FROM {table_name}");
         let victim_sql = format!(
@@ -860,6 +1130,7 @@ impl LocalActionCache {
             tx.query_row(&count_sql, [], |r| Ok((r.get(0)?, r.get(1)?)))?;
         let mut count_u64 = u64::try_from(count).unwrap_or(0);
         let mut bytes_u64 = u64::try_from(total_bytes).unwrap_or(0);
+        let mut evicted = Vec::new();
 
         loop {
             if count_u64 <= 1 || (count_u64 <= self.max_entries && bytes_u64 <= self.max_bytes) {
@@ -882,9 +1153,10 @@ impl LocalActionCache {
 
             count_u64 = count_u64.saturating_sub(1);
             bytes_u64 = bytes_u64.saturating_sub(u64::try_from(victim_bytes).unwrap_or(0));
+            evicted.push((coord_url, scope, key));
         }
 
-        Ok(())
+        Ok(evicted)
     }
 
     /// Returns up to `limit` unique `is_remote_referenced = 1` output digests belonging to
@@ -900,12 +1172,12 @@ impl LocalActionCache {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let inner = self
-            .inner
+        let read_conn = self
+            .read_conn
             .lock()
-            .expect("local action cache mutex poisoned");
+            .expect("local action cache read mutex poisoned");
         let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
-        let mut stmt = inner.conn.prepare(
+        let mut stmt = read_conn.prepare(
             "SELECT d.digest
              FROM local_ac_output_digests d
              JOIN local_ac_workspace_keys w
@@ -949,7 +1221,15 @@ impl LocalActionCache {
         let tx = inner.conn.transaction()?;
         let mut total_deleted = 0u64;
         let mut seen = HashSet::with_capacity(digests.len());
+        let mut deleted_keys: Vec<String> = Vec::new();
         {
+            let mut select_stmt = tx.prepare(
+                "SELECT action_key
+                 FROM local_ac_output_digests
+                 WHERE coordinator_url = ?1
+                   AND tenant_scope = ?2
+                   AND digest = ?3",
+            )?;
             let mut stmt = tx.prepare(
                 "DELETE FROM local_ac_entries
                  WHERE coordinator_url = ?1
@@ -966,11 +1246,33 @@ impl LocalActionCache {
                 if !seen.insert(digest.as_str()) {
                     continue;
                 }
+                let rows = select_stmt.query_map(
+                    params![coordinator_url, tenant_scope, digest],
+                    |r| r.get::<_, String>(0),
+                )?;
+                for row in rows {
+                    deleted_keys.push(row?);
+                }
                 let deleted = stmt.execute(params![coordinator_url, tenant_scope, digest])?;
                 total_deleted = total_deleted.saturating_add(u64::try_from(deleted).unwrap_or(0));
             }
         }
         tx.commit()?;
+        if !deleted_keys.is_empty() {
+            let mut known = self
+                .known_action_keys
+                .write()
+                .unwrap_or_else(|p| p.into_inner());
+            let scope_key = (coordinator_url.to_string(), tenant_scope.to_string());
+            if let Some(keys) = known.get_mut(&scope_key) {
+                for k in &deleted_keys {
+                    keys.remove(k);
+                }
+                if keys.is_empty() {
+                    known.remove(&scope_key);
+                }
+            }
+        }
         Ok(total_deleted)
     }
 
@@ -982,26 +1284,31 @@ impl LocalActionCache {
         tenant_scope: &str,
         manifest_key: &str,
     ) -> anyhow::Result<Vec<Vec<u8>>> {
-        let mut inner = self
-            .inner
-            .lock()
-            .expect("local action cache mutex poisoned");
-        let row: Option<Vec<u8>> = inner
-            .conn
-            .query_row(
-                "SELECT variants_bin
-                 FROM local_bs_manifests
-                 WHERE coordinator_url = ?1 AND tenant_scope = ?2 AND manifest_key = ?3",
-                params![coordinator_url, tenant_scope, manifest_key],
-                |r| r.get(0),
-            )
-            .optional()?;
+        let row: Option<Vec<u8>> = {
+            let read_conn = self
+                .read_conn
+                .lock()
+                .expect("local action cache read mutex poisoned");
+            read_conn
+                .query_row(
+                    "SELECT variants_bin
+                     FROM local_bs_manifests
+                     WHERE coordinator_url = ?1 AND tenant_scope = ?2 AND manifest_key = ?3",
+                    params![coordinator_url, tenant_scope, manifest_key],
+                    |r| r.get(0),
+                )
+                .optional()?
+        };
         let Some(variants_bin) = row else {
             return Ok(Vec::new());
         };
         match decode_variants_bin(&variants_bin) {
             Ok(variants) => {
                 if !variants.is_empty() {
+                    let mut inner = self
+                        .inner
+                        .lock()
+                        .expect("local action cache mutex poisoned");
                     let ts = inner.next_ts_ns();
                     inner.conn.execute(
                         "UPDATE local_bs_manifests
@@ -1013,6 +1320,10 @@ impl LocalActionCache {
                 Ok(variants)
             }
             Err(_) => {
+                let inner = self
+                    .inner
+                    .lock()
+                    .expect("local action cache mutex poisoned");
                 let _ = inner.conn.execute(
                     "DELETE FROM local_bs_manifests
                      WHERE coordinator_url = ?1 AND tenant_scope = ?2 AND manifest_key = ?3",
@@ -1099,7 +1410,7 @@ impl LocalActionCache {
                 ts,
             ],
         )?;
-        self.evict_table_lru_in_tx(tx, "local_bs_manifests", "manifest_key")?;
+        let _ = self.evict_table_lru_in_tx(tx, "local_bs_manifests", "manifest_key")?;
         Ok(())
     }
 
@@ -1193,23 +1504,28 @@ impl LocalActionCache {
         tenant_scope: &str,
         concrete_key: &str,
     ) -> anyhow::Result<Option<Vec<u8>>> {
+        let row: Option<Vec<u8>> = {
+            let read_conn = self
+                .read_conn
+                .lock()
+                .expect("local action cache read mutex poisoned");
+            read_conn
+                .query_row(
+                    "SELECT result_bin
+                     FROM local_bs_results
+                     WHERE coordinator_url = ?1 AND tenant_scope = ?2 AND concrete_key = ?3",
+                    params![coordinator_url, tenant_scope, concrete_key],
+                    |r| r.get(0),
+                )
+                .optional()?
+        };
+        let Some(result_bin) = row else {
+            return Ok(None);
+        };
         let mut inner = self
             .inner
             .lock()
             .expect("local action cache mutex poisoned");
-        let row: Option<Vec<u8>> = inner
-            .conn
-            .query_row(
-                "SELECT result_bin
-                 FROM local_bs_results
-                 WHERE coordinator_url = ?1 AND tenant_scope = ?2 AND concrete_key = ?3",
-                params![coordinator_url, tenant_scope, concrete_key],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let Some(result_bin) = row else {
-            return Ok(None);
-        };
         let ts = inner.next_ts_ns();
         inner.conn.execute(
             "UPDATE local_bs_results
@@ -1259,7 +1575,7 @@ impl LocalActionCache {
                 ts,
             ],
         )?;
-        self.evict_table_lru_in_tx(tx, "local_bs_results", "concrete_key")?;
+        let _ = self.evict_table_lru_in_tx(tx, "local_bs_results", "concrete_key")?;
         Ok(())
     }
 
@@ -1358,6 +1674,208 @@ impl LocalActionCache {
              WHERE coordinator_url = ?1 AND tenant_scope = ?2 AND concrete_key = ?3",
             params![coordinator_url, tenant_scope, concrete_key],
         )?;
+        Ok(())
+    }
+
+    fn evict_bs_hints_in_tx(tx: &Transaction<'_>) -> anyhow::Result<()> {
+        let count: i64 =
+            tx.query_row("SELECT COUNT(*) FROM local_bs_hints", [], |r| r.get(0))?;
+        let mut count_u64 = u64::try_from(count).unwrap_or(0);
+        while count_u64 > crate::client::build_script_hints::MAX_LOCAL_BS_HINTS_ROWS {
+            let victim: Option<String> = tx
+                .query_row(
+                    "SELECT hint_key FROM local_bs_hints
+                     ORDER BY last_accessed_ns ASC
+                     LIMIT 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(hint_key) = victim else {
+                break;
+            };
+            let deleted = tx.execute(
+                "DELETE FROM local_bs_hints WHERE hint_key = ?1",
+                params![hint_key],
+            )?;
+            if deleted == 0 {
+                break;
+            }
+            count_u64 = count_u64.saturating_sub(1);
+        }
+        Ok(())
+    }
+
+    /// Returns a stored `BuildScriptHintRecord` for `hint_key`, updating `last_accessed_ns`
+    /// on hit and self-healing (deleting the row) if `hint_json` is corrupt.
+    pub fn get_build_script_hint(
+        &self,
+        hint_key: &str,
+    ) -> anyhow::Result<Option<crate::client::build_script_hints::BuildScriptHintRecord>> {
+        if self.max_entries == 0 || self.max_bytes == 0 {
+            return Ok(None);
+        }
+        let mut inner = self
+            .inner
+            .lock()
+            .expect("local action cache mutex poisoned");
+        let row: Option<Vec<u8>> = inner
+            .conn
+            .query_row(
+                "SELECT hint_json FROM local_bs_hints WHERE hint_key = ?1",
+                params![hint_key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(hint_json) = row else {
+            return Ok(None);
+        };
+        match serde_json::from_slice::<crate::client::build_script_hints::BuildScriptHintRecord>(
+            &hint_json,
+        ) {
+            Ok(record) => {
+                let ts = inner.next_ts_ns();
+                inner.conn.execute(
+                    "UPDATE local_bs_hints SET last_accessed_ns = ?1 WHERE hint_key = ?2",
+                    params![ts, hint_key],
+                )?;
+                Ok(Some(record))
+            }
+            Err(_) => {
+                let _ = inner.conn.execute(
+                    "DELETE FROM local_bs_hints WHERE hint_key = ?1",
+                    params![hint_key],
+                );
+                Ok(None)
+            }
+        }
+    }
+
+    /// Upserts `hint` under `hint_key`, preserving `poisoned = true` if an existing valid
+    /// record is already poisoned, and enforces the `MAX_LOCAL_BS_HINTS_ROWS` cap.
+    pub fn put_build_script_hint(
+        &self,
+        hint_key: &str,
+        hint: &crate::client::build_script_hints::BuildScriptHintRecord,
+    ) -> anyhow::Result<()> {
+        if self.max_entries == 0 || self.max_bytes == 0 {
+            return Ok(());
+        }
+        let initial_json = serde_json::to_vec(hint)?;
+        if initial_json.len() > crate::client::build_script_hints::MAX_LOCAL_BS_HINT_BYTES {
+            anyhow::bail!(
+                "build-script hint_json ({} bytes) exceeds MAX_LOCAL_BS_HINT_BYTES ({})",
+                initial_json.len(),
+                crate::client::build_script_hints::MAX_LOCAL_BS_HINT_BYTES
+            );
+        }
+
+        let mut inner = self
+            .inner
+            .lock()
+            .expect("local action cache mutex poisoned");
+        let ts = inner.next_ts_ns();
+        let tx = inner.conn.transaction()?;
+
+        let existing_raw: Option<Vec<u8>> = tx
+            .query_row(
+                "SELECT hint_json FROM local_bs_hints WHERE hint_key = ?1",
+                params![hint_key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let existing_poisoned = existing_raw
+            .as_deref()
+            .and_then(|bytes| {
+                serde_json::from_slice::<crate::client::build_script_hints::BuildScriptHintRecord>(
+                    bytes,
+                )
+                .ok()
+            })
+            .is_some_and(|rec| rec.poisoned);
+
+        let hint_json = if existing_poisoned && !hint.poisoned {
+            let mut updated = hint.clone();
+            updated.poisoned = true;
+            let bytes = serde_json::to_vec(&updated)?;
+            if bytes.len() > crate::client::build_script_hints::MAX_LOCAL_BS_HINT_BYTES {
+                anyhow::bail!(
+                    "build-script hint_json ({} bytes) exceeds MAX_LOCAL_BS_HINT_BYTES ({})",
+                    bytes.len(),
+                    crate::client::build_script_hints::MAX_LOCAL_BS_HINT_BYTES
+                );
+            }
+            bytes
+        } else {
+            initial_json
+        };
+        let entry_bytes = i64::try_from(hint_json.len()).unwrap_or(i64::MAX);
+
+        tx.execute(
+            "INSERT INTO local_bs_hints (hint_key, hint_json, entry_bytes, last_accessed_ns)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(hint_key) DO UPDATE SET
+                 hint_json = excluded.hint_json,
+                 entry_bytes = excluded.entry_bytes,
+                 last_accessed_ns = excluded.last_accessed_ns",
+            params![hint_key, hint_json, entry_bytes, ts],
+        )?;
+        Self::evict_bs_hints_in_tx(&tx)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Marks `hint_key` as poisoned (updating an existing valid row or inserting a minimal
+    /// poisoned tombstone if missing or corrupt).
+    pub fn poison_build_script_hint(&self, hint_key: &str) -> anyhow::Result<()> {
+        if self.max_entries == 0 || self.max_bytes == 0 {
+            return Ok(());
+        }
+        let mut inner = self
+            .inner
+            .lock()
+            .expect("local action cache mutex poisoned");
+        let ts = inner.next_ts_ns();
+        let tx = inner.conn.transaction()?;
+
+        let existing_raw: Option<Vec<u8>> = tx
+            .query_row(
+                "SELECT hint_json FROM local_bs_hints WHERE hint_key = ?1",
+                params![hint_key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let record = match existing_raw.as_deref().and_then(|bytes| {
+            serde_json::from_slice::<crate::client::build_script_hints::BuildScriptHintRecord>(
+                bytes,
+            )
+            .ok()
+        }) {
+            Some(mut rec) => {
+                rec.poisoned = true;
+                rec
+            }
+            None => crate::client::build_script_hints::BuildScriptHintRecord {
+                canonical_directives: Vec::new(),
+                observed_duration_ms: 0,
+                has_rs_files_in_out_dir: true,
+                poisoned: true,
+            },
+        };
+
+        let hint_json = serde_json::to_vec(&record)?;
+        let entry_bytes = i64::try_from(hint_json.len()).unwrap_or(i64::MAX);
+        tx.execute(
+            "INSERT INTO local_bs_hints (hint_key, hint_json, entry_bytes, last_accessed_ns)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(hint_key) DO UPDATE SET
+                 hint_json = excluded.hint_json,
+                 entry_bytes = excluded.entry_bytes,
+                 last_accessed_ns = excluded.last_accessed_ns",
+            params![hint_key, hint_json, entry_bytes, ts],
+        )?;
+        Self::evict_bs_hints_in_tx(&tx)?;
+        tx.commit()?;
         Ok(())
     }
 }
@@ -2694,5 +3212,487 @@ mod tests {
             .query_row("PRAGMA synchronous;", [], |row| row.get(0))
             .unwrap();
         assert_eq!(sync_mode, 0);
+    }
+
+    #[test]
+    fn local_bs_hints_roundtrip_poison_preservation_and_survives_epoch_reconcile() {
+        use crate::client::build_script_hints::{BuildScriptHintRecord, MAX_LOCAL_BS_HINT_BYTES};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("local_ac.db");
+        let cache = LocalActionCache::open(&db_path, 100, 10 * 1024 * 1024).unwrap();
+
+        let coord = "http://coord.example:50051";
+        let scope = "tenant-a";
+        cache.set_scope_meta(coord, scope, "e1", 1024).unwrap();
+
+        let hint = BuildScriptHintRecord {
+            canonical_directives: vec![
+                "cargo:rustc-cfg=prefixed".to_string(),
+                "cargo:rustc-link-search=native=/__shardc__/out/lib".to_string(),
+            ],
+            observed_duration_ms: 12_345,
+            has_rs_files_in_out_dir: false,
+            poisoned: false,
+        };
+        cache.put_build_script_hint("hk-1", &hint).unwrap();
+        assert_eq!(cache.get_build_script_hint("hk-1").unwrap(), Some(hint.clone()));
+
+        // Epoch reconcile, purge_unepoched_entries, and purge_scope_and_set_meta must spare local_bs_hints.
+        assert!(cache.reconcile_build_script_epoch(coord, scope, "e2").unwrap());
+        assert_eq!(cache.get_build_script_hint("hk-1").unwrap(), Some(hint.clone()));
+        cache
+            .purge_scope_and_set_meta(coord, scope, "e3", 2048)
+            .unwrap();
+        assert_eq!(cache.get_build_script_hint("hk-1").unwrap(), Some(hint.clone()));
+
+        // Poisoning an existing hint flips poisoned=true while preserving directives.
+        cache.poison_build_script_hint("hk-1").unwrap();
+        let poisoned = cache.get_build_script_hint("hk-1").unwrap().unwrap();
+        assert!(poisoned.poisoned);
+        assert_eq!(poisoned.canonical_directives, hint.canonical_directives);
+
+        // Subsequent put with poisoned=false must preserve poisoned=true and update entry_bytes.
+        let updated_unpoisoned = BuildScriptHintRecord {
+            canonical_directives: vec!["cargo:rustc-cfg=updated".to_string()],
+            observed_duration_ms: 20_000,
+            has_rs_files_in_out_dir: false,
+            poisoned: false,
+        };
+        cache
+            .put_build_script_hint("hk-1", &updated_unpoisoned)
+            .unwrap();
+        let after_put = cache.get_build_script_hint("hk-1").unwrap().unwrap();
+        assert!(after_put.poisoned);
+        assert_eq!(
+            after_put.canonical_directives,
+            vec!["cargo:rustc-cfg=updated".to_string()]
+        );
+        {
+            let inner = cache.inner.lock().unwrap();
+            let (raw_len, entry_bytes): (i64, i64) = inner
+                .conn
+                .query_row(
+                    "SELECT length(hint_json), entry_bytes FROM local_bs_hints WHERE hint_key = 'hk-1'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(raw_len, entry_bytes);
+        }
+
+        // Poisoning a missing key writes a minimal poisoned tombstone.
+        cache.poison_build_script_hint("hk-missing").unwrap();
+        let tombstone = cache.get_build_script_hint("hk-missing").unwrap().unwrap();
+        assert_eq!(
+            tombstone,
+            BuildScriptHintRecord {
+                canonical_directives: Vec::new(),
+                observed_duration_ms: 0,
+                has_rs_files_in_out_dir: true,
+                poisoned: true,
+            }
+        );
+
+        // Corrupt existing row heals on get and can be cleanly overwritten on put.
+        {
+            let inner = cache.inner.lock().unwrap();
+            inner
+                .conn
+                .execute(
+                    "INSERT INTO local_bs_hints (hint_key, hint_json, entry_bytes, last_accessed_ns)
+                     VALUES ('hk-corrupt', X'FF00FE', 3, 1)",
+                    [],
+                )
+                .unwrap();
+            inner
+                .conn
+                .execute(
+                    "INSERT INTO local_bs_hints (hint_key, hint_json, entry_bytes, last_accessed_ns)
+                     VALUES ('hk-corrupt-put', X'FF00FE', 3, 1)",
+                    [],
+                )
+                .unwrap();
+        }
+        assert_eq!(cache.get_build_script_hint("hk-corrupt").unwrap(), None);
+        cache
+            .put_build_script_hint("hk-corrupt-put", &hint)
+            .unwrap();
+        assert_eq!(cache.get_build_script_hint("hk-corrupt-put").unwrap(), Some(hint));
+
+        // Oversized hint is rejected.
+        let oversized = BuildScriptHintRecord {
+            canonical_directives: vec!["x".repeat(MAX_LOCAL_BS_HINT_BYTES)],
+            observed_duration_ms: 1_000,
+            has_rs_files_in_out_dir: false,
+            poisoned: false,
+        };
+        assert!(cache.put_build_script_hint("hk-big", &oversized).is_err());
+
+        // Zero-capacity cache returns Ok(None)/Ok(()) without persisting.
+        let zero_cache = LocalActionCache::open(&dir.path().join("zero.db"), 0, 0).unwrap();
+        zero_cache.put_build_script_hint("hk-zero", &oversized).ok();
+        zero_cache.poison_build_script_hint("hk-zero").unwrap();
+        assert_eq!(zero_cache.get_build_script_hint("hk-zero").unwrap(), None);
+    }
+
+    #[test]
+    fn local_ac_scope_meta_cache_tracks_all_mutators() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("local_ac.db");
+        let cache = LocalActionCache::open(&db_path, 100, 10 * 1024 * 1024).unwrap();
+
+        let coord = "http://coord.example:50051";
+        let scope = "tenant-meta";
+
+        // 1. Initial cache miss -> get_scope_meta populates negative cache entry.
+        assert_eq!(cache.get_scope_meta_cached(coord, scope), None);
+        assert_eq!(cache.get_scope_meta(coord, scope).unwrap(), None);
+        assert_eq!(cache.get_scope_meta_cached(coord, scope), Some(None));
+
+        // 2. set_scope_meta updates cache immediately.
+        cache.set_scope_meta(coord, scope, "ep-1", 4096).unwrap();
+        let expected_1 = Some(ScopeMeta {
+            cache_epoch: "ep-1".to_string(),
+            max_cached_binary_bytes: 4096,
+        });
+        assert_eq!(cache.get_scope_meta_cached(coord, scope), Some(expected_1.clone()));
+        assert_eq!(cache.get_scope_meta(coord, scope).unwrap(), expected_1);
+
+        // 3. purge_scope_and_set_meta updates cache immediately.
+        cache
+            .purge_scope_and_set_meta(coord, scope, "ep-2", 8192)
+            .unwrap();
+        let expected_2 = Some(ScopeMeta {
+            cache_epoch: "ep-2".to_string(),
+            max_cached_binary_bytes: 8192,
+        });
+        assert_eq!(cache.get_scope_meta_cached(coord, scope), Some(expected_2.clone()));
+        assert_eq!(cache.get_scope_meta(coord, scope).unwrap(), expected_2);
+
+        // 4. reconcile_build_script_epoch no-op (empty or matching epoch) preserves max_cached_binary_bytes.
+        assert!(!cache.reconcile_build_script_epoch(coord, scope, "").unwrap());
+        assert!(!cache.reconcile_build_script_epoch(coord, scope, "ep-2").unwrap());
+        assert_eq!(cache.get_scope_meta_cached(coord, scope), Some(expected_2.clone()));
+        assert_eq!(cache.get_scope_meta(coord, scope).unwrap(), expected_2);
+
+        // 5. reconcile_build_script_epoch epoch change updates cache with max_cached_binary_bytes == 0.
+        assert!(cache.reconcile_build_script_epoch(coord, scope, "ep-3").unwrap());
+        let expected_3 = Some(ScopeMeta {
+            cache_epoch: "ep-3".to_string(),
+            max_cached_binary_bytes: 0,
+        });
+        assert_eq!(cache.get_scope_meta_cached(coord, scope), Some(expected_3.clone()));
+        assert_eq!(cache.get_scope_meta(coord, scope).unwrap(), expected_3);
+    }
+
+    #[test]
+    fn might_contain_any_tracks_put_evict_delete_and_purge() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("local_ac_filter.db");
+        let coord = "http://coord.example:50051";
+        let scope_a = "tenant-a";
+        let scope_b = "tenant-b";
+        let ws = "git:/repo";
+
+        let (o1, d1) = make_output("lib1.rlib", b"rlib1", false);
+        let (o2, d2) = make_output("lib2.rlib", b"rlib2", false);
+        let (o3, _) = make_output("lib3.rlib", b"rlib3", false);
+        let empty = HashMap::new();
+
+        {
+            let cache = LocalActionCache::open(&db_path, 2, 10 * 1024 * 1024).unwrap();
+            assert!(!cache.might_contain_any(coord, scope_a, "k1", Some("k2"), Some("k3")));
+            cache.set_scope_meta(coord, scope_a, "ep1", 0).unwrap();
+            cache.set_scope_meta(coord, scope_b, "ep1", 0).unwrap();
+
+            assert!(
+                cache
+                    .put_if_epoch_matches(
+                        coord,
+                        scope_a,
+                        ws,
+                        "ep1",
+                        "k1",
+                        &make_action_result(0, vec![o1.clone()]),
+                        &empty
+                    )
+                    .unwrap()
+            );
+            assert!(cache.might_contain_any(coord, scope_a, "k1", None, None));
+            assert!(cache.might_contain_any(coord, scope_a, "miss", Some("k1"), None));
+            assert!(cache.might_contain_any(coord, scope_a, "miss", None, Some("k1")));
+            assert!(!cache.might_contain_any(coord, scope_b, "k1", None, None));
+
+            assert!(
+                cache
+                    .put_if_epoch_matches(
+                        coord,
+                        scope_a,
+                        ws,
+                        "ep1",
+                        "k2",
+                        &make_action_result(0, vec![o2.clone()]),
+                        &empty
+                    )
+                    .unwrap()
+            );
+            // Keep k1 hot so k2 is evicted when k3 is inserted.
+            cache.touch_hit(coord, scope_a, ws, "k1").unwrap();
+            assert!(
+                cache
+                    .put_if_epoch_matches(
+                        coord,
+                        scope_a,
+                        ws,
+                        "ep1",
+                        "k3",
+                        &make_action_result(0, vec![o3.clone()]),
+                        &empty
+                    )
+                    .unwrap()
+            );
+            assert!(!cache.might_contain_any(coord, scope_a, "k2", None, None));
+            assert!(cache.might_contain_any(coord, scope_a, "k1", None, None));
+            assert!(cache.might_contain_any(coord, scope_a, "k3", None, None));
+
+            // delete_entries_referencing_digests removes k1 from known_action_keys.
+            let deleted = cache
+                .delete_entries_referencing_digests(coord, scope_a, &[d1])
+                .unwrap();
+            assert_eq!(deleted, 1);
+            assert!(!cache.might_contain_any(coord, scope_a, "k1", None, None));
+            assert!(cache.might_contain_any(coord, scope_a, "k3", None, None));
+
+            // Seed scope_b too so we verify scope-isolated purge.
+            assert!(
+                cache
+                    .put_if_epoch_matches(
+                        coord,
+                        scope_b,
+                        ws,
+                        "ep1",
+                        "kb",
+                        &make_action_result(0, vec![o2]),
+                        &empty
+                    )
+                    .unwrap()
+            );
+            assert!(cache.might_contain_any(coord, scope_b, "kb", None, None));
+
+            // purge_scope_and_set_meta clears scope_a and leaves scope_b.
+            cache
+                .purge_scope_and_set_meta(coord, scope_a, "ep2", 0)
+                .unwrap();
+            assert!(!cache.might_contain_any(coord, scope_a, "k3", None, None));
+            assert!(cache.might_contain_any(coord, scope_b, "kb", None, None));
+
+            // reconcile_build_script_epoch on epoch mismatch clears scope_b.
+            assert!(
+                cache
+                    .reconcile_build_script_epoch(coord, scope_b, "ep2")
+                    .unwrap()
+            );
+            assert!(!cache.might_contain_any(coord, scope_b, "kb", None, None));
+
+            // Repopulate scope_a before reopening DB.
+            assert!(
+                cache
+                    .put_if_epoch_matches(
+                        coord,
+                        scope_a,
+                        ws,
+                        "ep2",
+                        "k-reopen",
+                        &make_action_result(0, vec![o1]),
+                        &empty
+                    )
+                    .unwrap()
+            );
+        }
+
+        // Reopen DB and verify known_action_keys is populated from disk.
+        let reopened = LocalActionCache::open(&db_path, 10, 10 * 1024 * 1024).unwrap();
+        assert!(reopened.might_contain_any(coord, scope_a, "k-reopen", None, None));
+        assert!(!reopened.might_contain_any(coord, scope_a, "k3", None, None));
+        let _ = d2;
+    }
+
+    #[test]
+    fn get_does_not_block_behind_writer_lock() {
+        use std::sync::{Arc, mpsc};
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("local_ac_concurrent.db");
+        let cache = Arc::new(LocalActionCache::open(&db_path, 100, 10 * 1024 * 1024).unwrap());
+
+        let coord = "http://coord.example:50051";
+        let scope = "tenant-concurrent";
+        let ws = "git:/repo";
+        cache.set_scope_meta(coord, scope, "ep1", 0).unwrap();
+
+        let (dep_out, dep_digest) = make_output("libfoo.d", b"libfoo.rlib: src/lib.rs\n", false);
+        let mut blobs = HashMap::new();
+        blobs.insert(dep_digest, b"libfoo.rlib: src/lib.rs\n".to_vec());
+        let ok_res = make_action_result(0, vec![dep_out]);
+        assert!(
+            cache
+                .put_if_epoch_matches(coord, scope, ws, "ep1", "k-hit", &ok_res, &blobs)
+                .unwrap()
+        );
+
+        let inner_guard = cache.inner.lock().unwrap();
+        let cache_clone = Arc::clone(&cache);
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let hit = cache_clone
+                .get(coord, scope, "k-hit", None, None)
+                .unwrap()
+                .map(|e| e.matched_action_key);
+            let miss = cache_clone
+                .get(coord, scope, "k-miss", None, None)
+                .unwrap()
+                .is_none();
+            tx.send((hit, miss)).unwrap();
+        });
+
+        let (hit, miss) = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("get() blocked behind writer inner lock");
+        assert_eq!(hit.as_deref(), Some("k-hit"));
+        assert!(miss);
+
+        drop(inner_guard);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn touch_hit_batch_updates_multiple_and_ignores_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("local_ac_batch.db");
+        let cache = LocalActionCache::open(&db_path, 100, 10 * 1024 * 1024).unwrap();
+
+        let coord = "http://coord.example:50051";
+        let scope = "tenant-batch";
+        let ws_origin = "git:/origin";
+        let ws_hit = "git:/hit";
+        cache.set_scope_meta(coord, scope, "ep1", 0).unwrap();
+
+        let (o1, d1) = make_output("lib1.rlib", b"rlib1", false);
+        let (o2, d2) = make_output("lib2.rlib", b"rlib2", false);
+        let (o3, _) = make_output("lib3.rlib", b"rlib3", false);
+        let empty = HashMap::new();
+
+        for (ak, out) in [("k1", o1), ("k2", o2), ("k3", o3)] {
+            assert!(
+                cache
+                    .put_if_epoch_matches(
+                        coord,
+                        scope,
+                        ws_origin,
+                        "ep1",
+                        ak,
+                        &make_action_result(0, vec![out]),
+                        &empty
+                    )
+                    .unwrap()
+            );
+        }
+
+        let read_ts = |ak: &str| -> i64 {
+            let inner = cache.inner.lock().unwrap();
+            inner
+                .conn
+                .query_row(
+                    "SELECT last_accessed_ns FROM local_ac_entries
+                     WHERE coordinator_url = ?1 AND tenant_scope = ?2 AND action_key = ?3",
+                    params![coord, scope, ak],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        let ts_k1_before = read_ts("k1");
+        let ts_k2_before = read_ts("k2");
+        let ts_k3_before = read_ts("k3");
+
+        cache.touch_hit_batch(&[]).unwrap();
+        cache
+            .touch_hit_batch(&[
+                (
+                    coord.to_string(),
+                    scope.to_string(),
+                    ws_hit.to_string(),
+                    "k1".to_string(),
+                ),
+                (
+                    coord.to_string(),
+                    scope.to_string(),
+                    ws_hit.to_string(),
+                    "k1".to_string(),
+                ),
+                (
+                    coord.to_string(),
+                    scope.to_string(),
+                    ws_hit.to_string(),
+                    "k-missing".to_string(),
+                ),
+                (
+                    coord.to_string(),
+                    scope.to_string(),
+                    ws_hit.to_string(),
+                    "k2".to_string(),
+                ),
+            ])
+            .unwrap();
+
+        let ts_k1_after = read_ts("k1");
+        let ts_k2_after = read_ts("k2");
+        let ts_k3_after = read_ts("k3");
+        assert!(ts_k1_after > ts_k1_before);
+        assert!(ts_k2_after > ts_k2_before);
+        assert!(ts_k2_after > ts_k1_after);
+        assert_eq!(ts_k3_after, ts_k3_before);
+
+        let hit_digests = cache
+            .recent_remote_digests_for_workspace(coord, scope, ws_hit, 10)
+            .unwrap();
+        assert_eq!(hit_digests, vec![d2, d1]);
+    }
+
+    #[test]
+    fn build_script_get_miss_does_not_block_behind_writer_lock() {
+        use std::sync::{Arc, mpsc};
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("local_ac_bs_concurrent.db");
+        let cache = Arc::new(LocalActionCache::open(&db_path, 100, 10 * 1024 * 1024).unwrap());
+
+        let coord = "http://coord.example:50051";
+        let scope = "tenant-bs-concurrent";
+        cache.set_scope_meta(coord, scope, "ep1", 0).unwrap();
+
+        let inner_guard = cache.inner.lock().unwrap();
+        let cache_clone = Arc::clone(&cache);
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let manifest_miss = cache_clone
+                .get_build_script_manifest(coord, scope, "missing-mk")
+                .unwrap();
+            let result_miss = cache_clone
+                .get_build_script_result(coord, scope, "missing-ck")
+                .unwrap();
+            tx.send((manifest_miss, result_miss)).unwrap();
+        });
+
+        let (manifest_miss, result_miss) = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("build-script get() miss blocked behind writer inner lock");
+        assert!(manifest_miss.is_empty());
+        assert!(result_miss.is_none());
+
+        drop(inner_guard);
+        handle.join().unwrap();
     }
 }

@@ -174,6 +174,8 @@ fn checkout_roots(mapping: &PathMapping, cwd: &Path) -> Vec<Vec<u8>> {
     let mut roots: Vec<PathBuf> = [&mapping.src_root, &mapping.emit_root]
         .into_iter()
         .chain(mapping.out_dir_root.as_ref())
+        // A crate from a git dependency has its workspace outside of `cwd`.
+        .chain(mapping.canonical_ws_root.as_ref())
         .chain(mapping.dep_dirs.iter().map(|(_, dir)| dir))
         .cloned()
         .chain([lexical_normalize(cwd)])

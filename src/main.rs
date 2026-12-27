@@ -169,6 +169,16 @@ fn run() -> anyhow::Result<i32> {
     }) {
         return shardc::worker::rlib_unpack::run_internal_uniquify_bc_cli(&raw_os_args);
     }
+    #[cfg(unix)]
+    if raw_os_args.get(1).is_some_and(|a| {
+        a == std::ffi::OsStr::new(
+            shardc::client::build_script_speculative::INTERNAL_RUN_OBSERVED_SUBCOMMAND,
+        )
+    }) {
+        return shardc::client::build_script_speculative::run_internal_run_observed_cli(
+            &raw_os_args,
+        );
+    }
 
     let raw_args: Vec<String> = std::env::args().collect();
     let wrapper_mode_env = std::env::var("SHARDC_WRAPPER_MODE").ok().as_deref() == Some("1");
@@ -479,6 +489,25 @@ fn run() -> anyhow::Result<i32> {
             &config, is_cxx, is_msvc, &args, &cwd,
         ));
     }
+    if matches!(
+        invocation,
+        Invocation::Wrapper { .. } | Invocation::Rustdoc { .. }
+    ) {
+        let config = Config::load(None)?;
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?;
+        return match invocation {
+            Invocation::Wrapper { rustc_path, args } => {
+                rt.block_on(run_wrap(&config, &rustc_path, &args, &cwd))
+            }
+            Invocation::Rustdoc { args } => {
+                rt.block_on(run_rustdoc_wrapper(&config, &args, &cwd))
+            }
+            _ => unreachable!(),
+        };
+    }
     let worker_threads = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(2)
@@ -489,13 +518,11 @@ fn run() -> anyhow::Result<i32> {
         .build()?;
 
     match invocation {
-        Invocation::Wrapper { rustc_path, args } => {
-            let config = Config::load(None)?;
-            rt.block_on(run_wrap(&config, &rustc_path, &args, &cwd))
+        Invocation::Wrapper { .. } => {
+            unreachable!("handled above with 2-thread Tokio runtime")
         }
-        Invocation::Rustdoc { args } => {
-            let config = Config::load(None)?;
-            rt.block_on(run_rustdoc_wrapper(&config, &args, &cwd))
+        Invocation::Rustdoc { .. } => {
+            unreachable!("handled above with 2-thread Tokio runtime")
         }
         Invocation::CcWrapper { .. } => {
             unreachable!("handled above with single-threaded Tokio runtime")

@@ -27,6 +27,7 @@ message ToolchainInfo {
   bool supports_msvc_lld_linking = 16;
   bool supports_bundled_rust_lld = 17;
   bool supports_dtlto_leader = 18;
+  bool supports_fast_rmeta = 19;
 }
 
 enum InputKind {
@@ -238,6 +239,54 @@ service CasService {
   rpc ConfirmPresignedUploads(ConfirmPresignedUploadsRequest) returns (ConfirmPresignedUploadsResponse);
 }
 
+message RequestPresignedMultipartUploadRequest {
+  string digest = 1;
+  uint64 raw_size_bytes = 2;
+  uint64 compressed_size_bytes = 3;
+  uint64 part_size_bytes = 4;
+}
+
+message PresignedMultipartPartUrl {
+  uint32 part_number = 1;
+  string url = 2;
+}
+
+message RequestPresignedMultipartUploadResponse {
+  bool already_present = 1;
+  string upload_id = 2;
+  repeated PresignedMultipartPartUrl part_urls = 3;
+}
+
+message CompletedMultipartPart {
+  uint32 part_number = 1;
+  string etag = 2;
+}
+
+message CompletePresignedMultipartUploadRequest {
+  string digest = 1;
+  string upload_id = 2;
+  uint64 raw_size_bytes = 3;
+  uint64 compressed_size_bytes = 4;
+  repeated CompletedMultipartPart parts = 5;
+}
+
+message CompletePresignedMultipartUploadResponse {
+  bool confirmed = 1;
+}
+
+message AbortPresignedMultipartUploadRequest {
+  string digest = 1;
+  string upload_id = 2;
+}
+
+message AbortPresignedMultipartUploadResponse {}
+
+service CasMultipartService {
+  rpc RequestPresignedMultipartUpload(RequestPresignedMultipartUploadRequest) returns (RequestPresignedMultipartUploadResponse);
+  rpc CompletePresignedMultipartUpload(CompletePresignedMultipartUploadRequest) returns (CompletePresignedMultipartUploadResponse);
+  rpc AbortPresignedMultipartUpload(AbortPresignedMultipartUploadRequest) returns (AbortPresignedMultipartUploadResponse);
+}
+
 // --- Execution Service (Client -> Coordinator) ---
 
 message GetClusterStatusRequest {
@@ -423,6 +472,8 @@ message ExecuteRequest {
   // Optional BLAKE3 hex digest of client's local base binary for striped delta transfer.
   // Non-keyed; NEVER hashed into ActionKey or RustSingleflightKey.
   string delta_base_digest = 33;
+  // Non-keyed; NEVER hashed into ActionKey or RustSingleflightKey.
+  bool disable_fast_rmeta = 34;
 }
 
 message MissingBlobsEvent {
@@ -432,6 +483,7 @@ message MissingBlobsEvent {
 message PipelinedMetadataEvent {
   OutputFile metadata = 1;
   bytes json_artifact_line = 2;
+  bool is_speculative_fast_rmeta = 3;
 }
 
 message LinkFallbackEvent {
@@ -468,6 +520,7 @@ message DtltoJobTelemetry {
   uint64 fleet_compute_ms = 17;
   uint64 slowest_task_ms = 18;
   string slowest_bc_name = 19;
+  string stage_breakdown = 20;
 }
 
 message BinaryDeltaDelivery {
@@ -507,6 +560,7 @@ message ExecuteEvent {
   optional BinaryDeltaDelivery binary_delta = 18;
   uint32 assigned_parallel_frontend_threads = 19;
   uint32 assigned_cpu_slots = 20;
+  bool fast_rmeta_mismatch = 21;
 }
 
 message InstallingToolchainEvent {
@@ -671,6 +725,7 @@ message JobCompleted {
   optional DtltoJobTelemetry dtlto_telemetry = 5;
   bool dtlto_fallback = 6;
   optional BinaryDeltaDelivery binary_delta = 7;
+  bool fast_rmeta_mismatch = 8;
 }
 
 message JobExecutionError {
@@ -699,6 +754,7 @@ message JobPipelinedMetadata {
   OutputFile metadata = 2;
   bytes json_artifact_line = 3;
   optional InlineBlob inline_blob = 4;
+  bool defer_slot_release = 5;
 }
 
 enum ShardRole {

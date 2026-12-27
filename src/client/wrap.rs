@@ -32,8 +32,8 @@ use crate::client::collect::{
     ClippyConfigSource, CollectOptions, InputCollectionError, MAX_LOOKUP_INPUT_BYTES,
     WorkspaceExtraFile, WorkspaceRootManifest,
     append_in_target_native_so_stubs_daemon, attach_ws_extra_entries, attach_ws_manifest_entry,
-    detect_is_workspace_crate, discover_clippy_config, discover_workspace_extra_files,
-    discover_workspace_root_manifest, remove_ws_extra_entries,
+    detect_cargo_git_checkout_root, detect_is_workspace_crate, discover_clippy_config,
+    discover_workspace_extra_files, discover_workspace_root_manifest, remove_ws_extra_entries,
     try_collect_cargo_inputs_with_daemon_options, try_collect_cargo_inputs_with_options,
 };
 #[cfg(unix)]
@@ -50,11 +50,11 @@ use crate::client::shadow::{
     ShadowResolveContext, apply_shadow_substitutions_to_resolved_deps, resolve_shadow_proc_macros,
 };
 use crate::client::env::{
-    ClippyEnvOptions, EnvDiscoveryOptions, can_use_real_manifest_dir_mount,
+    ClippyEnvOptions, EnvDiscoveryOptions, RsScanOutcome, can_use_real_manifest_dir_mount,
     can_use_real_manifest_dir_mount_any_crate, can_use_real_out_dir_mount,
     collect_normalized_env_with_clippy_options, collect_normalized_env_with_options,
     detect_direct_manifest_env_macro_key, is_auto_forward_allowed_env, is_hard_denied_env,
-    is_secret_env, real_manifest_and_out_dir_mounts_overlap,
+    is_secret_env, real_manifest_and_out_dir_mounts_overlap, scan_crate_rs_for_env_with_options,
 };
 use crate::client::excluded_cache;
 use crate::client::hydrate::{
@@ -316,6 +316,32 @@ fn args_specify_explicit_color(args: &[String]) -> bool {
         i += 1;
     }
     explicit
+}
+
+fn args_enable_cfg_test(args: &[String]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--test" || arg.starts_with('@') {
+            return true;
+        }
+        if arg == "--cfg" {
+            if let Some(val) = args.get(i + 1).map(String::as_str)
+                && (val == "test" || val.starts_with("test="))
+            {
+                return true;
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--cfg=")
+            && (val == "test" || val.starts_with("test="))
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 fn is_artifact_json_line(line: &[u8]) -> bool {
@@ -1261,6 +1287,289 @@ pub(crate) fn rewrite_thinlto_codegen_units_args(
     Some(rewritten)
 }
 
+fn is_codegen_on_value(v: &str) -> bool {
+    matches!(v.to_ascii_lowercase().as_str(), "yes" | "on" | "true" | "y")
+}
+
+/// Transparently appends `-C no-prepopulate-passes` (before `"--"` if present) on giant
+/// (`>= GIANT_THINLTO_CGU_MIN_SOURCE_BYTES` = 2 MiB `.rs` source) optimized workspace
+/// `lib`/`rlib` crates compiled with boolean `-C linker-plugin-lto` so `rustc` skips
+/// single-threaded pre-link LLVM passes on huge CGUs and defers full optimization to
+/// parallel ThinLTO/DTLTO backends.
+pub(crate) fn rewrite_thinlto_no_prepopulate_passes_args(
+    args: &[String],
+    config: &ClientConfig,
+    manifest_dir: Option<&Path>,
+    out_dir: Option<&Path>,
+    client_env: &HashMap<String, String>,
+    is_rustc_driver: bool,
+) -> Option<Vec<String>> {
+    if !is_rustc_driver || config.thinlto_codegen_units == ThinLtoCodegenUnits::Off {
+        return None;
+    }
+    if !detect_is_workspace_crate(manifest_dir, client_env) {
+        return None;
+    }
+    let manifest_dir = manifest_dir?;
+    let cb = crate::action_key::parse_effective_codegen_backend(args);
+    if cb.effective == crate::action_key::CodegenBackend::Cranelift
+        || (cb.has_explicit_flag && cb.effective != crate::action_key::CodegenBackend::Llvm)
+    {
+        return None;
+    }
+
+    let mut dashdash_pos = args.len();
+    let mut crate_name: Option<&str> = None;
+    let mut crate_types: Vec<&str> = Vec::new();
+    let mut emit_kinds: Vec<&str> = Vec::new();
+    let mut prefer_dynamic = false;
+    let mut has_linker_plugin_lto = false;
+    let mut has_path_linker_plugin_lto = false;
+    let mut is_optimized = false;
+    let mut has_explicit_no_prepopulate_passes = false;
+    let mut has_incompatible_pass_opt = false;
+
+    fn apply_codegen_opt(
+        opt: &str,
+        prefer_dynamic: &mut bool,
+        has_linker_plugin_lto: &mut bool,
+        has_path_linker_plugin_lto: &mut bool,
+        is_optimized: &mut bool,
+        has_explicit_no_prepopulate_passes: &mut bool,
+        has_incompatible_pass_opt: &mut bool,
+    ) {
+        let (raw_key, rhs) = match opt.split_once('=') {
+            Some((k, v)) => (k, Some(v)),
+            None => (opt, None),
+        };
+        match raw_key.replace('_', "-").as_str() {
+            "linker-plugin-lto" => match rhs {
+                None => *has_linker_plugin_lto = true,
+                Some(v) if is_codegen_on_value(v) => *has_linker_plugin_lto = true,
+                Some(v) if is_codegen_off_value(v) => *has_linker_plugin_lto = false,
+                Some(_) => {
+                    *has_linker_plugin_lto = false;
+                    *has_path_linker_plugin_lto = true;
+                }
+            },
+            "prefer-dynamic" => {
+                *prefer_dynamic = rhs.is_none_or(|v| !is_codegen_off_value(v));
+            }
+            "opt-level" => {
+                *is_optimized = matches!(rhs, Some("1" | "2" | "3" | "s" | "z"));
+            }
+            "no-prepopulate-passes" => {
+                *has_explicit_no_prepopulate_passes = true;
+            }
+            "passes"
+            | "llvm-args"
+            | "remark"
+            | "remark-dir"
+            | "save-temps"
+            | "instrument-coverage"
+            | "profile-generate"
+            | "profile-use"
+            | "profile-sample-use" => {
+                *has_incompatible_pass_opt = true;
+            }
+            _ => {}
+        }
+    }
+
+    fn apply_z_opt(val: &str, has_incompatible_pass_opt: &mut bool) {
+        let raw_key = val.split_once('=').map_or(val, |(k, _)| k);
+        let key = raw_key.replace('_', "-");
+        if key == "sanitizer"
+            || key.starts_with("sanitizer-")
+            || key == "instrument-xray"
+            || key == "profile"
+        {
+            *has_incompatible_pass_opt = true;
+        }
+    }
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            dashdash_pos = i;
+            break;
+        }
+        if arg.starts_with('@') || arg == "--test" {
+            return None;
+        }
+        if arg == "--crate-name" {
+            let Some(val) = args.get(i + 1) else {
+                return None;
+            };
+            if val == "--" {
+                dashdash_pos = i + 1;
+                break;
+            }
+            crate_name = Some(val.as_str());
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--crate-name=") {
+            crate_name = Some(val);
+            i += 1;
+            continue;
+        }
+        if arg == "--crate-type" {
+            let Some(val) = args.get(i + 1) else {
+                return None;
+            };
+            if val == "--" {
+                dashdash_pos = i + 1;
+                break;
+            }
+            crate_types.extend(val.split(','));
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--crate-type=") {
+            crate_types.extend(val.split(','));
+            i += 1;
+            continue;
+        }
+        if arg == "--emit" {
+            let Some(val) = args.get(i + 1) else {
+                return None;
+            };
+            if val == "--" {
+                dashdash_pos = i + 1;
+                break;
+            }
+            for part in val.split(',') {
+                let kind = part.split_once('=').map_or(part, |(k, _)| k);
+                if !kind.is_empty() {
+                    emit_kinds.push(kind);
+                }
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--emit=") {
+            for part in val.split(',') {
+                let kind = part.split_once('=').map_or(part, |(k, _)| k);
+                if !kind.is_empty() {
+                    emit_kinds.push(kind);
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if arg == "-O" {
+            is_optimized = true;
+            i += 1;
+            continue;
+        }
+        if arg == "-C" || arg == "--codegen" {
+            let Some(opt) = args.get(i + 1) else {
+                return None;
+            };
+            if opt == "--" {
+                dashdash_pos = i + 1;
+                break;
+            }
+            apply_codegen_opt(
+                opt,
+                &mut prefer_dynamic,
+                &mut has_linker_plugin_lto,
+                &mut has_path_linker_plugin_lto,
+                &mut is_optimized,
+                &mut has_explicit_no_prepopulate_passes,
+                &mut has_incompatible_pass_opt,
+            );
+            i += 2;
+            continue;
+        }
+        if let Some(opt) = arg
+            .strip_prefix("-C")
+            .filter(|s| !s.is_empty())
+            .or_else(|| arg.strip_prefix("--codegen="))
+        {
+            apply_codegen_opt(
+                opt,
+                &mut prefer_dynamic,
+                &mut has_linker_plugin_lto,
+                &mut has_path_linker_plugin_lto,
+                &mut is_optimized,
+                &mut has_explicit_no_prepopulate_passes,
+                &mut has_incompatible_pass_opt,
+            );
+            i += 1;
+            continue;
+        }
+        if arg == "-Z" {
+            let Some(val) = args.get(i + 1) else {
+                return None;
+            };
+            if val == "--" {
+                dashdash_pos = i + 1;
+                break;
+            }
+            apply_z_opt(val, &mut has_incompatible_pass_opt);
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("-Z").filter(|s| !s.is_empty()) {
+            apply_z_opt(val, &mut has_incompatible_pass_opt);
+            i += 1;
+            continue;
+        }
+        if is_known_two_arg_flag(arg) {
+            let Some(val) = args.get(i + 1) else {
+                return None;
+            };
+            if val == "--" {
+                dashdash_pos = i + 1;
+                break;
+            }
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+
+    if crate_types.is_empty() || crate_name.is_some_and(|n| n.starts_with("build_script_")) {
+        return None;
+    }
+    if !crate_types.iter().all(|ct| matches!(*ct, "lib" | "rlib")) {
+        return None;
+    }
+    if prefer_dynamic && crate_types.contains(&"lib") {
+        return None;
+    }
+    if !emit_kinds.is_empty()
+        && !(emit_kinds
+            .iter()
+            .all(|k| matches!(*k, "dep-info" | "metadata" | "link"))
+            && emit_kinds.iter().any(|k| *k == "link"))
+    {
+        return None;
+    }
+    if !has_linker_plugin_lto || has_path_linker_plugin_lto {
+        return None;
+    }
+    if !is_optimized {
+        return None;
+    }
+    if has_explicit_no_prepopulate_passes || has_incompatible_pass_opt {
+        return None;
+    }
+    if !crate_rs_source_bytes_reaches(manifest_dir, out_dir, GIANT_THINLTO_CGU_MIN_SOURCE_BYTES) {
+        return None;
+    }
+
+    let mut rewritten = Vec::with_capacity(args.len() + 2);
+    rewritten.extend_from_slice(&args[..dashdash_pos]);
+    rewritten.push("-C".to_string());
+    rewritten.push("no-prepopulate-passes".to_string());
+    rewritten.extend_from_slice(&args[dashdash_pos..]);
+    Some(rewritten)
+}
+
 /// Transparently appends `-C split-debuginfo=unpacked` (inserted before `"--"` if present)
 /// on Linux `rustc` invocations with debuginfo enabled when `client.split_debuginfo` is
 /// `Auto` or `Unpacked`. Returns `None` (leaving `args` unmodified) when:
@@ -1916,6 +2225,189 @@ fn is_build_script_crate_name_in_args(args: &[String]) -> bool {
     last_crate_name.is_some_and(|n| n.starts_with("build_script_"))
 }
 
+#[cfg(any(
+    test,
+    all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
+fn extract_build_script_binary_path(args: &[String], cwd: &Path) -> Option<PathBuf> {
+    let mut crate_name: Option<&str> = None;
+    let mut has_bin_crate_type = false;
+    let mut has_link_emit = false;
+    let mut out_dir_raw: Option<&str> = None;
+    let mut extra_filename: Option<&str> = None;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            break;
+        }
+        if let Some(res) = take_eq_or_next(args, i, "--crate-name") {
+            let (val, two) = res.ok()?;
+            crate_name = Some(val);
+            i += if two { 2 } else { 1 };
+            continue;
+        }
+        if let Some(res) = take_eq_or_next(args, i, "--crate-type") {
+            let (val, two) = res.ok()?;
+            if val.split(',').any(|t| t == "bin") {
+                has_bin_crate_type = true;
+            }
+            i += if two { 2 } else { 1 };
+            continue;
+        }
+        if let Some(res) = take_eq_or_next(args, i, "--emit") {
+            let (val, two) = res.ok()?;
+            if val.split(',').any(|e| e == "link") {
+                has_link_emit = true;
+            }
+            i += if two { 2 } else { 1 };
+            continue;
+        }
+        if let Some(res) = take_eq_or_next(args, i, "--out-dir") {
+            let (val, two) = res.ok()?;
+            if !val.is_empty() {
+                out_dir_raw = Some(val);
+            }
+            i += if two { 2 } else { 1 };
+            continue;
+        }
+        if let Some(res) = take_eq_or_next(args, i, "--codegen") {
+            let (val, two) = res.ok()?;
+            if let Some(rhs) = val
+                .strip_prefix("extra-filename=")
+                .or_else(|| val.strip_prefix("extra_filename="))
+            {
+                extra_filename = Some(rhs);
+            }
+            i += if two { 2 } else { 1 };
+            continue;
+        }
+        if arg == "-C" {
+            let val = args.get(i + 1)?.as_str();
+            if let Some(rhs) = val
+                .strip_prefix("extra-filename=")
+                .or_else(|| val.strip_prefix("extra_filename="))
+            {
+                extra_filename = Some(rhs);
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("-C") {
+            if let Some(rhs) = val
+                .strip_prefix("extra-filename=")
+                .or_else(|| val.strip_prefix("extra_filename="))
+            {
+                extra_filename = Some(rhs);
+            }
+            i += 1;
+            continue;
+        }
+        i += 1;
+    }
+
+    let crate_name = crate_name.filter(|n| n.starts_with("build_script_"))?;
+    if crate_name.contains(['/', '\\', '\0']) {
+        return None;
+    }
+    if !has_bin_crate_type || !has_link_emit {
+        return None;
+    }
+    let out_dir_raw = out_dir_raw?;
+    let extra = extra_filename.unwrap_or("");
+    if extra.contains(['/', '\\', '\0']) || extra.contains("..") {
+        return None;
+    }
+    let abs_out_dir = lexical_normalize(&cwd.join(out_dir_raw));
+    let binary_path = abs_out_dir.join(format!("{crate_name}{extra}"));
+    if !binary_path.is_file() || crate::stub::has_build_script_stub_header(&binary_path) {
+        return None;
+    }
+    Some(binary_path)
+}
+
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn install_build_script_stub_with_rollback(
+    binary_path: &Path,
+    real_path: &Path,
+    shebang_path: &Path,
+    meta: &crate::stub::BuildScriptStubMetadata,
+) {
+    if let Err(err) = fs::rename(binary_path, real_path) {
+        tracing::debug!(
+            error = %err,
+            binary = %binary_path.display(),
+            real_path = %real_path.display(),
+            "failed to rename build-script binary to .shardc-real; leaving unwrapped"
+        );
+        return;
+    }
+    if let Err(err) =
+        crate::stub::write_build_script_stub_atomic(binary_path, shebang_path, meta)
+    {
+        tracing::debug!(
+            error = %err,
+            binary = %binary_path.display(),
+            "failed to write SHARDC_BUILD_SCRIPT_STUB_V1; rolling back .shardc-real"
+        );
+        let _ = fs::rename(real_path, binary_path);
+    }
+}
+
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn maybe_install_barrier_only_build_script_stub(
+    config: &Config,
+    args: &[String],
+    cwd: &Path,
+    client_env: &HashMap<String, String>,
+) {
+    if !config.client.speculative_build_scripts {
+        return;
+    }
+    let Some(binary_path) = extract_build_script_binary_path(args, cwd) else {
+        return;
+    };
+    let Ok(real_binary_digest) = DagStore::hash_file(&binary_path) else {
+        return;
+    };
+    let Some(shebang_path) = resolve_shardc_exec_stub_shebang_path_only(config) else {
+        return;
+    };
+    let Some(binary_file_name) = binary_path.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    let real_sibling_filename = format!("{binary_file_name}.shardc-real");
+    let real_path = binary_path.with_file_name(&real_sibling_filename);
+    let Some(original_real_abs_path) = real_path.to_str().map(str::to_string) else {
+        return;
+    };
+
+    let meta = crate::stub::BuildScriptStubMetadata {
+        barrier_only: true,
+        real_sibling_filename,
+        original_real_abs_path,
+        real_binary_digest,
+        build_script_compile_digest: String::new(),
+        package_sha256: String::new(),
+        crate_name: client_env
+            .get("CARGO_PKG_NAME")
+            .cloned()
+            .unwrap_or_default(),
+        crate_version: client_env
+            .get("CARGO_PKG_VERSION")
+            .cloned()
+            .unwrap_or_default(),
+        rustc_release: String::new(),
+        rustc_commit_hash: String::new(),
+        host_triple: String::new(),
+        host_target_profile_dir: String::new(),
+        rustc_sysroot: None,
+    };
+
+    install_build_script_stub_with_rollback(&binary_path, &real_path, &shebang_path, &meta);
+}
+
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
 #[allow(clippy::too_many_arguments)]
 async fn maybe_install_build_script_trampoline(
@@ -1930,11 +2422,12 @@ async fn maybe_install_build_script_trampoline(
     manifest_dir: &Path,
     pre_probed_driver: Option<(ProbedToolchain, Option<Option<GlibcVersion>>)>,
 ) {
-    let Some(pkg_info) = crate::client::collect::detect_crates_io_package_sha256(
+    let Some(pkg_info) = crate::client::collect::detect_build_script_cacheable_package_sha256(
         manifest_dir,
         client_env,
         config.client.max_source_bytes,
     ) else {
+        maybe_install_barrier_only_build_script_stub(config, args, cwd, client_env);
         return;
     };
 
@@ -1950,7 +2443,10 @@ async fn maybe_install_build_script_trampoline(
         .await
         {
             Ok((tc, _)) => tc,
-            Err(_) => return,
+            Err(_) => {
+                maybe_install_barrier_only_build_script_stub(config, args, cwd, client_env);
+                return;
+            }
         },
     };
 
@@ -1963,6 +2459,7 @@ async fn maybe_install_build_script_trampoline(
     )
     .await
     else {
+        maybe_install_barrier_only_build_script_stub(config, args, cwd, client_env);
         return;
     };
 
@@ -1979,6 +2476,7 @@ async fn maybe_install_build_script_trampoline(
         &probed.host_triple,
         dag_store,
     ) else {
+        maybe_install_barrier_only_build_script_stub(config, args, cwd, client_env);
         return;
     };
 
@@ -1998,13 +2496,16 @@ async fn maybe_install_build_script_trampoline(
         .to_str()
         .map(str::to_string)
     else {
+        maybe_install_barrier_only_build_script_stub(config, args, cwd, client_env);
         return;
     };
     let Some(rustc_sysroot_str) = sysroot.to_str().map(str::to_string) else {
+        maybe_install_barrier_only_build_script_stub(config, args, cwd, client_env);
         return;
     };
 
     let meta = crate::stub::BuildScriptStubMetadata {
+        barrier_only: false,
         real_sibling_filename,
         original_real_abs_path,
         real_binary_digest,
@@ -2019,25 +2520,12 @@ async fn maybe_install_build_script_trampoline(
         rustc_sysroot: Some(rustc_sysroot_str),
     };
 
-    if let Err(err) = fs::rename(&eligible.binary_path, &real_path) {
-        tracing::debug!(
-            error = %err,
-            binary = %eligible.binary_path.display(),
-            real_path = %real_path.display(),
-            "failed to rename build-script binary to .shardc-real; leaving unwrapped"
-        );
-        return;
-    }
-    if let Err(err) =
-        crate::stub::write_build_script_stub_atomic(&eligible.binary_path, &shebang_path, &meta)
-    {
-        tracing::debug!(
-            error = %err,
-            binary = %eligible.binary_path.display(),
-            "failed to write SHARDC_BUILD_SCRIPT_STUB_V1; rolling back .shardc-real"
-        );
-        let _ = fs::rename(&real_path, &eligible.binary_path);
-    }
+    install_build_script_stub_with_rollback(
+        &eligible.binary_path,
+        &real_path,
+        &shebang_path,
+        &meta,
+    );
 }
 
 enum OwnedExecStubTarget {
@@ -2820,22 +3308,30 @@ async fn run_wrap_inner(
                     && !config.client.no_cache
                     && !config.client.disable
                     && is_build_script_crate_name_in_args(args)
-                    && let Some(ref manifest_dir) = manifest_dir
                 {
-                    let dag_store = crate::client::dag::DagStore::new(config.client_dag_dir());
-                    maybe_install_build_script_trampoline(
-                        daemon,
-                        config,
-                        rustc_path,
-                        args,
-                        cwd,
-                        client_env,
-                        inherit_os_env,
-                        &dag_store,
-                        manifest_dir,
-                        None,
-                    )
-                    .await;
+                    if let Some(ref manifest_dir) = manifest_dir {
+                        let dag_store = crate::client::dag::DagStore::new(config.client_dag_dir());
+                        maybe_install_build_script_trampoline(
+                            daemon,
+                            config,
+                            rustc_path,
+                            args,
+                            cwd,
+                            client_env,
+                            inherit_os_env,
+                            &dag_store,
+                            manifest_dir,
+                            None,
+                        )
+                        .await;
+                    } else {
+                        maybe_install_barrier_only_build_script_stub(
+                            config,
+                            args,
+                            cwd,
+                            client_env,
+                        );
+                    }
                 }
             }
             finish_trace_and_upload_span(
@@ -2936,6 +3432,45 @@ fn want_remote_link_for_classified(
     }
 }
 
+/// For a non-workspace crate inside a verified multi-crate Cargo git checkout
+/// (`<checkout_root>/<rel_subdir>`), returns `Some((checkout_root, rel_subdir, extra_files))`
+/// ONLY when `rel_subdir` is non-empty, `/__shardc__/ws/<rel_subdir>` passes
+/// `validate_canonical_ws_manifest_dir`, and `discover_workspace_extra_files` finds
+/// at least one valid parent-relative included file inside `checkout_root`.
+fn discover_git_checkout_ws_extra_layout(
+    manifest_dir: Option<&Path>,
+    is_workspace_crate: bool,
+    has_user_src_remap: bool,
+    input_rs_abs: &Path,
+    max_source_bytes: u64,
+) -> Option<(PathBuf, String, Vec<WorkspaceExtraFile>)> {
+    if is_workspace_crate || has_user_src_remap {
+        return None;
+    }
+    let mdir = manifest_dir?;
+    let checkout = detect_cargo_git_checkout_root(mdir)?;
+    if checkout.rel_subdir.is_empty() {
+        return None;
+    }
+    let ws_dest = format!(
+        "{}/{}",
+        crate::action_key::CANONICAL_WS_DIR,
+        checkout.rel_subdir
+    );
+    crate::coordinator::validate::validate_canonical_ws_manifest_dir(&ws_dest).ok()?;
+    let extras = discover_workspace_extra_files(
+        mdir,
+        &checkout.checkout_root,
+        &checkout.rel_subdir,
+        Some(input_rs_abs),
+        max_source_bytes,
+    );
+    if extras.is_empty() {
+        return None;
+    }
+    Some((checkout.checkout_root, checkout.rel_subdir, extras))
+}
+
 fn compute_linux_unpacked_emit_remap(
     is_metadata_only: bool,
     target_triple: &str,
@@ -2955,6 +3490,542 @@ fn compute_linux_unpacked_emit_remap(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Stage1Eligibility {
+    real_out_dir: PathBuf,
+    static_lib_filenames: Vec<String>,
+    json_artifacts_requested: bool,
+    emit_remap_override: Option<String>,
+}
+
+fn parse_stage1_speculative_eligibility(
+    expanded_args: &[String],
+    cwd: &Path,
+) -> Option<Stage1Eligibility> {
+    let mut has_crate_type = false;
+    let mut has_emit_dep_info = false;
+    let mut has_emit_metadata = false;
+    let mut has_emit_link = false;
+    let mut real_out_dir: Option<PathBuf> = None;
+    let mut static_lib_filenames: Vec<String> = Vec::new();
+    let mut json_artifacts_requested = false;
+    let mut split_debuginfo: Option<String> = None;
+    let mut debuginfo_enabled = false;
+    let mut target_triple: Option<String> = None;
+
+    let mut i = 0;
+    while i < expanded_args.len() {
+        let arg = expanded_args[i].as_str();
+        if arg == "--" {
+            break;
+        }
+        if arg == "--test" || arg == "-o" || arg.starts_with("-o") {
+            return None;
+        }
+        if let Some(res) = take_eq_or_next(expanded_args, i, "--crate-type") {
+            let Ok((val, two)) = res else {
+                return None;
+            };
+            if val.is_empty() {
+                return None;
+            }
+            for ct in val.split(',') {
+                if ct != "lib" && ct != "rlib" {
+                    return None;
+                }
+                has_crate_type = true;
+            }
+            i += if two { 2 } else { 1 };
+            continue;
+        }
+        if let Some(res) = take_eq_or_next(expanded_args, i, "--emit") {
+            let Ok((val, two)) = res else {
+                return None;
+            };
+            if val.is_empty() {
+                return None;
+            }
+            for item in val.split(',') {
+                if item.is_empty() || item.contains('=') {
+                    return None;
+                }
+                match item {
+                    "dep-info" => has_emit_dep_info = true,
+                    "metadata" => has_emit_metadata = true,
+                    "link" => has_emit_link = true,
+                    _ => {}
+                }
+            }
+            i += if two { 2 } else { 1 };
+            continue;
+        }
+        if let Some(res) = take_eq_or_next(expanded_args, i, "--out-dir") {
+            let Ok((val, two)) = res else {
+                return None;
+            };
+            if val.is_empty() {
+                return None;
+            }
+            real_out_dir = Some(lexical_normalize(&cwd.join(val)));
+            i += if two { 2 } else { 1 };
+            continue;
+        }
+        if let Some(res) = take_eq_or_next(expanded_args, i, "--json") {
+            let Ok((val, two)) = res else {
+                return None;
+            };
+            if val.split(',').any(|item| item == "artifacts") {
+                json_artifacts_requested = true;
+            }
+            i += if two { 2 } else { 1 };
+            continue;
+        }
+        if arg == "-l" || arg.starts_with("-l") {
+            let (val, two) = if arg == "-l" {
+                let Some(v) = expanded_args.get(i + 1) else {
+                    return None;
+                };
+                (v.as_str(), true)
+            } else {
+                (&arg["-l".len()..], false)
+            };
+            if let crate::client::classify::ParsedLinkLib::Spec { spec, safe } =
+                crate::client::classify::parse_link_lib_value(val)
+            {
+                if !safe {
+                    return None;
+                }
+                if spec.kind == crate::client::dag::NativeLibKind::Static {
+                    let filename = if spec.verbatim {
+                        spec.name
+                    } else {
+                        format!("lib{}.a", spec.name)
+                    };
+                    if !static_lib_filenames.contains(&filename) {
+                        static_lib_filenames.push(filename);
+                    }
+                }
+            }
+            i += if two { 2 } else { 1 };
+            continue;
+        }
+        if arg == "-g" {
+            debuginfo_enabled = true;
+            i += 1;
+            continue;
+        }
+        if let Some(res) = take_eq_or_next(expanded_args, i, "--target") {
+            let Ok((val, two)) = res else {
+                return None;
+            };
+            if !val.is_empty() {
+                target_triple = Some(val.to_string());
+            }
+            i += if two { 2 } else { 1 };
+            continue;
+        }
+        if arg == "-C" || arg == "--codegen" {
+            if let Some(opt) = expanded_args.get(i + 1) {
+                crate::client::classify::maybe_update_split_debuginfo(opt, &mut split_debuginfo);
+                crate::client::classify::maybe_update_debuginfo(opt, &mut debuginfo_enabled);
+            }
+            i += if i + 1 < expanded_args.len() { 2 } else { 1 };
+            continue;
+        }
+        if let Some(opt) = arg
+            .strip_prefix("--codegen=")
+            .or_else(|| arg.strip_prefix("-C").filter(|s| !s.is_empty()))
+        {
+            crate::client::classify::maybe_update_split_debuginfo(opt, &mut split_debuginfo);
+            crate::client::classify::maybe_update_debuginfo(opt, &mut debuginfo_enabled);
+            i += 1;
+            continue;
+        }
+        if is_known_two_arg_flag(arg) {
+            i += if i + 1 < expanded_args.len() { 2 } else { 1 };
+        } else {
+            i += 1;
+        }
+    }
+
+    if !has_crate_type || !has_emit_dep_info || !has_emit_metadata || !has_emit_link {
+        return None;
+    }
+    let real_out_dir = real_out_dir?;
+    let effective_target = target_triple.as_deref().unwrap_or_else(|| {
+        crate::toolchain::native_host_default_target_triple().unwrap_or(
+            if cfg!(target_os = "linux") {
+                "linux"
+            } else {
+                ""
+            },
+        )
+    });
+    let emit_remap_override = match split_debuginfo.as_deref() {
+        Some("packed") => return None,
+        Some("unpacked") => {
+            let remap = compute_linux_unpacked_emit_remap(
+                false,
+                effective_target,
+                debuginfo_enabled,
+                Some("unpacked"),
+                &real_out_dir,
+                cwd,
+            )?;
+            Some(remap)
+        }
+        _ => None,
+    };
+    Some(Stage1Eligibility {
+        real_out_dir,
+        static_lib_filenames,
+        json_artifacts_requested,
+        emit_remap_override,
+    })
+}
+
+fn dep_info_references_out_dir(
+    dep_info_bytes: &[u8],
+    out_dir_norm: &Path,
+    canonical_out_dir: &Path,
+) -> bool {
+    let canonical_shardc_out = Path::new("/__shardc__/out");
+    let check_token = |raw_tok: &str| -> bool {
+        let tok = raw_tok.strip_suffix(':').unwrap_or(raw_tok);
+        if tok.is_empty() {
+            return false;
+        }
+        let p = Path::new(tok);
+        let p_norm = lexical_normalize(p);
+        p.starts_with(out_dir_norm)
+            || p.starts_with(canonical_out_dir)
+            || p.starts_with(canonical_shardc_out)
+            || p_norm.starts_with(out_dir_norm)
+            || p_norm.starts_with(canonical_out_dir)
+            || p_norm.starts_with(canonical_shardc_out)
+    };
+
+    let text = String::from_utf8_lossy(dep_info_bytes);
+    for raw_line in text.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.contains("# env-dep:OUT_DIR=") {
+            return true;
+        }
+        if line.trim_start().starts_with('#') {
+            continue;
+        }
+        let mut cur = String::new();
+        let mut chars = line.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                if chars.peek() == Some(&' ') {
+                    cur.push(' ');
+                    chars.next();
+                    continue;
+                }
+                if chars.peek().is_none() {
+                    break;
+                }
+                cur.push(c);
+            } else if c.is_ascii_whitespace() {
+                if !cur.is_empty() {
+                    if check_token(&cur) {
+                        return true;
+                    }
+                    cur.clear();
+                }
+            } else {
+                cur.push(c);
+            }
+        }
+        if !cur.is_empty() && check_token(&cur) {
+            return true;
+        }
+    }
+    false
+}
+
+fn rewrite_stage1_native_search_args(
+    args: &[String],
+    cwd: &Path,
+    out_dir_norm: &Path,
+    canonical_out_dir: &Path,
+    fake_native_dir: &Path,
+) -> Vec<String> {
+    let matches_out_dir = |raw_path: &str| -> bool {
+        if raw_path.is_empty() {
+            return false;
+        }
+        let joined = cwd.join(raw_path);
+        let p_norm = lexical_normalize(&joined);
+        if p_norm.starts_with(out_dir_norm) || p_norm.starts_with(canonical_out_dir) {
+            return true;
+        }
+        crate::platform::canonicalize_clean(&joined)
+            .ok()
+            .is_some_and(|c| c.starts_with(out_dir_norm) || c.starts_with(canonical_out_dir))
+    };
+    fn extract_rewritable_path(val: &str) -> Option<&str> {
+        if let Some(p) = val.strip_prefix("native=") {
+            Some(p)
+        } else if let Some(p) = val.strip_prefix("all=") {
+            Some(p)
+        } else if val.starts_with("dependency=")
+            || val.starts_with("crate=")
+            || val.starts_with("framework=")
+        {
+            None
+        } else {
+            Some(val)
+        }
+    }
+
+    let mut out = Vec::with_capacity(args.len());
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            out.extend(args[i..].iter().cloned());
+            break;
+        }
+        if arg == "-L" {
+            if let Some(val) = args.get(i + 1) {
+                if extract_rewritable_path(val).is_some_and(matches_out_dir) {
+                    out.push("-L".to_string());
+                    out.push(format!("native={}", fake_native_dir.display()));
+                } else {
+                    out.push("-L".to_string());
+                    out.push(val.clone());
+                }
+                i += 2;
+            } else {
+                out.push(arg.clone());
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("-L") {
+            if extract_rewritable_path(val).is_some_and(matches_out_dir) {
+                out.push(format!("-Lnative={}", fake_native_dir.display()));
+            } else {
+                out.push(arg.clone());
+            }
+            i += 1;
+            continue;
+        }
+        if is_known_two_arg_flag(arg) {
+            out.push(arg.clone());
+            if let Some(val) = args.get(i + 1) {
+                out.push(val.clone());
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        out.push(arg.clone());
+        i += 1;
+    }
+    out
+}
+
+#[derive(Debug, Default)]
+struct Stage1RemoteMetaCapture {
+    ran_remotely: bool,
+    emit_remap_override: Option<String>,
+    local_fallback_remap_args: Vec<String>,
+    forced_split_debuginfo: Option<&'static str>,
+    stripped_user_remap_prefixes: Vec<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_speculative_stage1_rmeta(
+    config: &Config,
+    rustc_path: &Path,
+    expanded_args: &[String],
+    cwd: &Path,
+    client_env: &HashMap<String, String>,
+    inherit_os_env: bool,
+    stream_stdio: bool,
+    dag_store: &DagStore,
+    dag_ctx: &DagLocalContext,
+    dc: &DaemonClient,
+    elig: &Stage1Eligibility,
+    hint_key: &str,
+    out_dir_norm: &Path,
+    canonical_out_dir: &Path,
+) -> Option<EmittedPipelinedMetadata> {
+    std::fs::create_dir_all(&elig.real_out_dir).ok()?;
+    let stage1_tmp = tempfile::Builder::new()
+        .prefix(".shardc-spec-s1-")
+        .tempdir_in(&elig.real_out_dir)
+        .ok()?;
+    let temp_out_dir = stage1_tmp.path().join("out");
+    let fake_native_dir = stage1_tmp.path().join("fake_native");
+    let empty_out_dir = stage1_tmp.path().join("empty_out");
+    std::fs::create_dir_all(&temp_out_dir).ok()?;
+    std::fs::create_dir_all(&fake_native_dir).ok()?;
+    std::fs::create_dir_all(&empty_out_dir).ok()?;
+    let canonical_empty_out_dir =
+        crate::platform::canonicalize_clean(&empty_out_dir).unwrap_or_else(|_| empty_out_dir.clone());
+
+    for filename in &elig.static_lib_filenames {
+        std::fs::write(fake_native_dir.join(filename), b"!<arch>\n").ok()?;
+    }
+
+    let mut stage1_env: HashMap<String, String> = if inherit_os_env {
+        let mut env: HashMap<String, String> = std::env::vars().collect();
+        env.extend(client_env.clone());
+        env
+    } else {
+        client_env.clone()
+    };
+    stage1_env.insert(
+        "OUT_DIR".to_string(),
+        empty_out_dir.to_string_lossy().into_owned(),
+    );
+    stage1_env.remove("SHARDC_BUILD_ID");
+    if stage1_env.get("CARGO_TARGET_DIR").is_none_or(|v| v.is_empty())
+        && let Some(target_root) =
+            crate::client::classify::derive_target_root_from_out_dir(&elig.real_out_dir)
+    {
+        stage1_env.insert(
+            "CARGO_TARGET_DIR".to_string(),
+            target_root.to_string_lossy().into_owned(),
+        );
+    }
+
+    let staged_args = rewrite_args_for_staging_out_dir(expanded_args, cwd, &temp_out_dir)?;
+    // Keep `--emit=dep-info,metadata,link` (do NOT strip `link`): rustc omits optimized MIR
+    // for `#[inline]` items when invoked with `--emit=dep-info,metadata` alone, causing
+    // downstream crates to fail with `missing optimized MIR`. We discard the dummy `.rlib`
+    // in `temp_out_dir` and only promote the `.rmeta`.
+    let stage1_args = rewrite_stage1_native_search_args(
+        &staged_args,
+        cwd,
+        out_dir_norm,
+        canonical_out_dir,
+        &fake_native_dir,
+    );
+
+    let mut remote_capture = Stage1RemoteMetaCapture {
+        emit_remap_override: elig.emit_remap_override.clone(),
+        ..Default::default()
+    };
+    match Box::pin(run_wrap_traced_inner(
+        config,
+        rustc_path,
+        &stage1_args,
+        cwd,
+        &stage1_env,
+        false,
+        false,
+        Some(dc),
+        &mut None,
+        Some(&mut remote_capture),
+    ))
+    .await
+    {
+        Ok(out) if out.exit_code == 0 => {
+            if !remote_capture.ran_remotely {
+                // Stage 1 fell back locally (offline / transient error / local_only):
+                // abandon speculative Stage 1 so Stage 2 runs cleanly with zero SVH mismatch risk.
+                return None;
+            }
+        }
+        Ok(_) | Err(_) => {
+            let _ = dc.poison_build_script_hint(hint_key.to_string()).await;
+            return None;
+        }
+    }
+
+    let mut rmeta_path: Option<PathBuf> = None;
+    let mut dep_info_paths: Vec<PathBuf> = Vec::new();
+    let Ok(entries) = std::fs::read_dir(&temp_out_dir) else {
+        let _ = dc.poison_build_script_hint(hint_key.to_string()).await;
+        return None;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        match path.extension().and_then(|e| e.to_str()) {
+            Some("rmeta") => {
+                if rmeta_path.is_some() {
+                    return None;
+                }
+                rmeta_path = Some(path);
+            }
+            Some("d") => dep_info_paths.push(path),
+            _ => {}
+        }
+    }
+    if dep_info_paths.is_empty() {
+        let _ = dc.poison_build_script_hint(hint_key.to_string()).await;
+        return None;
+    }
+    for dep_path in &dep_info_paths {
+        let Ok(d_bytes) = std::fs::read(dep_path) else {
+            let _ = dc.poison_build_script_hint(hint_key.to_string()).await;
+            return None;
+        };
+        if dep_info_references_out_dir(&d_bytes, out_dir_norm, canonical_out_dir)
+            || dep_info_references_out_dir(&d_bytes, &empty_out_dir, &canonical_empty_out_dir)
+        {
+            let _ = dc.poison_build_script_hint(hint_key.to_string()).await;
+            return None;
+        }
+    }
+    let tmp_rmeta = rmeta_path?;
+    let rmeta_name = tmp_rmeta.file_name()?.to_os_string();
+    let real_rmeta_path = elig.real_out_dir.join(&rmeta_name);
+    let real_rmeta_path_str = real_rmeta_path.to_str()?.to_string();
+
+    let stub_opt = crate::stub::read_stub_file(&tmp_rmeta).ok().flatten();
+    let rmeta_digest = match stub_opt {
+        Some(ref stub) => stub.digest.clone(),
+        None => DagStore::hash_file(&tmp_rmeta).ok()?,
+    };
+    if std::fs::rename(&tmp_rmeta, &real_rmeta_path).is_err() {
+        let mut tmp = tempfile::NamedTempFile::new_in(&elig.real_out_dir).ok()?;
+        let mut src = std::fs::File::open(&tmp_rmeta).ok()?;
+        std::io::copy(&mut src, &mut tmp).ok()?;
+        tmp.as_file().flush().ok()?;
+        tmp.into_temp_path().persist(&real_rmeta_path).ok()?;
+    }
+
+    if stub_opt.is_none() && dag_store.load(&rmeta_digest).ok().flatten().is_none() {
+        if let Some(entries) = pre_hash_direct_externs_with_overlay(dag_ctx, None) {
+            let _ = dag_store.record(&rmeta_digest, &entries);
+        }
+        let filtered_native = filter_native_libs_for_dag_record(&dag_ctx.cli_native_libs, false);
+        let _ = dag_store.record_native_libs(&rmeta_digest, &filtered_native);
+    }
+
+    if elig.json_artifacts_requested && stream_stdio {
+        let mut line = serde_json::json!({
+            "$message_type": "artifact",
+            "artifact": real_rmeta_path_str,
+            "emit": "metadata"
+        })
+        .to_string();
+        line.push('\n');
+        let mut stderr = std::io::stderr().lock();
+        let _ = stderr.write_all(line.as_bytes());
+        let _ = stderr.flush();
+    }
+
+    Some(EmittedPipelinedMetadata {
+        rel_path: PathBuf::from(rmeta_name),
+        digest: rmeta_digest,
+        rewritten_artifact_path: real_rmeta_path_str,
+        local_fallback_remap_args: remote_capture.local_fallback_remap_args,
+        forced_split_debuginfo: remote_capture.forced_split_debuginfo,
+        stripped_user_remap_prefixes: remote_capture.stripped_user_remap_prefixes,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_wrap_traced(
     config: &Config,
@@ -2967,7 +4038,36 @@ async fn run_wrap_traced(
     daemon: Option<&DaemonClient>,
     trace: &mut Option<TraceSession>,
 ) -> anyhow::Result<WrapOutput> {
-    let dag_store = DagStore::new(config.client_dag_dir());
+    run_wrap_traced_inner(
+        config,
+        rustc_path,
+        args,
+        cwd,
+        client_env,
+        inherit_os_env,
+        stream_stdio,
+        daemon,
+        trace,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_wrap_traced_inner(
+    config: &Config,
+    rustc_path: &Path,
+    args: &[String],
+    cwd: &Path,
+    client_env: &HashMap<String, String>,
+    inherit_os_env: bool,
+    stream_stdio: bool,
+    daemon: Option<&DaemonClient>,
+    trace: &mut Option<TraceSession>,
+    mut stage1_remote_capture: Option<&mut Stage1RemoteMetaCapture>,
+) -> anyhow::Result<WrapOutput> {
+    let dag_store = DagStore::new(config.client_dag_dir())
+        .with_skip_bidirectional_pair_writes(stage1_remote_capture.is_some());
     let is_clippy = crate::toolchain::driver_basename_matches(rustc_path, "clippy-driver");
     if let Some(t) = trace.as_mut() {
         t.set_is_clippy(is_clippy);
@@ -3079,19 +4179,163 @@ async fn run_wrap_traced(
         Some(rewritten) => Cow::Owned(rewritten),
         None => scoped_args,
     };
-    let split_debuginfo_args: Cow<'_, [String]> = match rewrite_split_debuginfo_args(
+    let is_rustc_driver = crate::toolchain::driver_basename_matches(rustc_path, "rustc");
+    let npp_args: Cow<'_, [String]> = match rewrite_thinlto_no_prepopulate_passes_args(
         &cgu_args,
         &config.client,
+        manifest_dir,
+        out_dir_env,
+        client_env,
+        is_rustc_driver,
+    ) {
+        Some(rewritten) => Cow::Owned(rewritten),
+        None => cgu_args,
+    };
+    let split_debuginfo_args: Cow<'_, [String]> = match rewrite_split_debuginfo_args(
+        &npp_args,
+        &config.client,
         cwd,
-        crate::toolchain::driver_basename_matches(rustc_path, "rustc"),
+        is_rustc_driver,
         crate::toolchain::native_host_default_target_triple(),
         cfg!(target_os = "linux"),
         original_had_linker_plugin_lto,
     ) {
         Some(rewritten) => Cow::Owned(rewritten),
-        None => cgu_args,
+        None => npp_args,
     };
     let args: &[String] = &split_debuginfo_args;
+    let mut pre_emitted_pm: Option<EmittedPipelinedMetadata> = None;
+    if let (Some(dc), Some(out_dir_norm)) = (daemon, out_dir_env_norm.as_ref())
+        && client_env
+            .get("SHARDC_BUILD_ID")
+            .is_some_and(|v| !v.is_empty())
+    {
+        let canonical_out_dir = crate::platform::canonicalize_clean(out_dir_norm)
+            .unwrap_or_else(|_| out_dir_norm.clone());
+        if let Some(hint_key) = dc
+            .lookup_speculative_build_script(canonical_out_dir.clone())
+            .await
+            .ok()
+            .flatten()
+        {
+            let expanded_args =
+                expand_response_files(args, cwd).unwrap_or_else(|_| args.to_vec());
+            let (dag_ctx, _) =
+                crate::client::classify::extract_dag_context(&expanded_args, cwd);
+            let elig_opt = parse_stage1_speculative_eligibility(&expanded_args, cwd);
+            let emitted_pm = if let Some(ref elig) = elig_opt {
+                run_speculative_stage1_rmeta(
+                    config,
+                    rustc_path,
+                    &expanded_args,
+                    cwd,
+                    client_env,
+                    inherit_os_env,
+                    stream_stdio,
+                    &dag_store,
+                    &dag_ctx,
+                    dc,
+                    elig,
+                    &hint_key,
+                    out_dir_norm,
+                    &canonical_out_dir,
+                )
+                .await
+            } else {
+                None
+            };
+
+            match dc.wait_speculative_build_script(canonical_out_dir).await {
+                Ok(Some(
+                    crate::client::build_script_speculative::SpeculativeJobOutcome::VerifiedOk,
+                ))
+                | Ok(None) => {}
+                other => {
+                    if let Some(ref pm) = emitted_pm {
+                        let _ = std::fs::remove_file(&pm.rewritten_artifact_path);
+                    }
+                    let (code, err_bytes) = match other {
+                        Ok(Some(
+                            crate::client::build_script_speculative::SpeculativeJobOutcome::DirectiveMismatch {
+                                reason,
+                                real_stderr,
+                            },
+                        )) => {
+                            let mut buf = real_stderr;
+                            if !buf.is_empty() && !buf.ends_with(b"\n") {
+                                buf.push(b'\n');
+                            }
+                            buf.extend_from_slice(
+                                format!(
+                                    "shardc: speculative build.rs directive mismatch: {reason}\n"
+                                )
+                                .as_bytes(),
+                            );
+                            (1, buf)
+                        }
+                        Ok(Some(
+                            crate::client::build_script_speculative::SpeculativeJobOutcome::Failed {
+                                exit_code,
+                                reason,
+                                real_stderr,
+                            },
+                        )) => {
+                            let mut buf = real_stderr;
+                            if !buf.is_empty() && !buf.ends_with(b"\n") {
+                                buf.push(b'\n');
+                            }
+                            buf.extend_from_slice(
+                                format!(
+                                    "shardc: speculative build.rs failed (exit {exit_code}): {reason}\n"
+                                )
+                                .as_bytes(),
+                            );
+                            let code = if exit_code != 0 { exit_code } else { 1 };
+                            (code, buf)
+                        }
+                        Ok(Some(
+                            crate::client::build_script_speculative::SpeculativeJobOutcome::Cancelled,
+                        )) => (
+                            1,
+                            b"shardc: speculative build.rs job was cancelled\n".to_vec(),
+                        ),
+                        Err(e) => (
+                            1,
+                            format!("shardc: failed to await speculative build.rs job: {e:#}\n")
+                                .into_bytes(),
+                        ),
+                        Ok(Some(
+                            crate::client::build_script_speculative::SpeculativeJobOutcome::VerifiedOk,
+                        ))
+                        | Ok(None) => unreachable!(),
+                    };
+                    if let Some(t) = trace.as_mut() {
+                        t.set_outcome(
+                            "error",
+                            Some("speculative_build_script_barrier_failed".to_string()),
+                        );
+                    }
+                    if stream_stdio {
+                        let mut stderr = std::io::stderr().lock();
+                        stderr.write_all(&err_bytes)?;
+                        stderr.flush()?;
+                        return Ok(WrapOutput {
+                            exit_code: code,
+                            stdout: Vec::new(),
+                            stderr: Vec::new(),
+                        });
+                    }
+                    return Ok(WrapOutput {
+                        exit_code: code,
+                        stdout: Vec::new(),
+                        stderr: err_bytes,
+                    });
+                }
+            }
+
+            pre_emitted_pm = emitted_pm;
+        }
+    }
     let stripped_linker_plugin_lto = original_had_linker_plugin_lto
         && !crate::action_key::args_have_linker_plugin_lto(args);
 
@@ -3185,6 +4429,7 @@ async fn run_wrap_traced(
     // An excluded library still goes through the cache lookup below, but never to a worker.
     let mut cache_excluded = false;
     if config.client.cache_excluded_crates
+        && stage1_remote_capture.is_none()
         && !config.client.no_cache
         && !is_clippy
         && daemon.is_some()
@@ -3268,8 +4513,8 @@ async fn run_wrap_traced(
                     &dag_store,
                     manifest_dir,
                     out_dir_env,
-                    None,
-                    false,
+                    pre_emitted_pm.as_ref(),
+                    stream_stdio && pre_emitted_pm.is_some(),
                     None,
                     Some(&reason),
                     None,
@@ -3317,8 +4562,8 @@ async fn run_wrap_traced(
                     &dag_store,
                     manifest_dir,
                     out_dir_env,
-                    None,
-                    false,
+                    pre_emitted_pm.as_ref(),
+                    stream_stdio && pre_emitted_pm.is_some(),
                     None,
                     Some(&reason),
                     None,
@@ -3343,8 +4588,8 @@ async fn run_wrap_traced(
                 &dag_store,
                 manifest_dir,
                 out_dir_env,
-                None,
-                false,
+                pre_emitted_pm.as_ref(),
+                stream_stdio && pre_emitted_pm.is_some(),
                 None,
                 Some("shardable_local_link"),
                 None,
@@ -3446,8 +4691,8 @@ async fn run_wrap_traced(
                 &dag_store,
                 manifest_dir,
                 out_dir_env,
-                None,
-                false,
+                pre_emitted_pm.as_ref(),
+                stream_stdio && pre_emitted_pm.is_some(),
                 None,
                 Some(reason),
                 clippy_host_recipe.as_ref(),
@@ -3507,8 +4752,8 @@ async fn run_wrap_traced(
                 &dag_store,
                 manifest_dir,
                 out_dir_env,
-                None,
-                false,
+                pre_emitted_pm.as_ref(),
+                stream_stdio && pre_emitted_pm.is_some(),
                 None,
                 Some(reason),
                 None,
@@ -3529,8 +4774,24 @@ async fn run_wrap_traced(
         can_use_real_manifest_dir_mount_any_crate(manifest_dir, client_env);
     let real_out_dir_mount_eligible = can_use_real_out_dir_mount(out_dir_env, client_env);
     let is_test_crate = classified.crate_time_kind == CrateTimeKind::Test;
-    let proactive_manifest_env_key = if is_workspace_crate || is_test_crate {
-        detect_direct_manifest_env_macro_key(manifest_dir, &classified.input_rs_abs)
+    let skip_cfg_test_modules = !args_enable_cfg_test(args);
+    let precomputed_rs_scan = if is_workspace_crate || is_test_crate {
+        Some(scan_crate_rs_for_env_with_options(
+            manifest_dir,
+            Some(&classified.input_rs_abs),
+            client_env,
+            true,
+            false,
+            skip_cfg_test_modules,
+        ))
+    } else {
+        None
+    };
+    let proactive_manifest_env_key = precomputed_rs_scan
+        .as_ref()
+        .and_then(RsScanOutcome::direct_manifest_env_macro_key);
+    let reusable_rs_scan = if config.client.auto_env_discovery {
+        precomputed_rs_scan.as_ref()
     } else {
         None
     };
@@ -3557,8 +4818,8 @@ async fn run_wrap_traced(
                 &dag_store,
                 manifest_dir,
                 out_dir_env,
-                None,
-                false,
+                pre_emitted_pm.as_ref(),
+                stream_stdio && pre_emitted_pm.is_some(),
                 None,
                 Some(&reason),
                 None,
@@ -3589,8 +4850,8 @@ async fn run_wrap_traced(
             &dag_store,
             manifest_dir,
             out_dir_env,
-            None,
-            false,
+            pre_emitted_pm.as_ref(),
+            stream_stdio && pre_emitted_pm.is_some(),
             None,
             Some(reason),
             None,
@@ -3631,8 +4892,8 @@ async fn run_wrap_traced(
                 &dag_store,
                 manifest_dir,
                 out_dir_env,
-                None,
-                false,
+                pre_emitted_pm.as_ref(),
+                stream_stdio && pre_emitted_pm.is_some(),
                 None,
                 Some(reason),
                 None,
@@ -3696,8 +4957,8 @@ async fn run_wrap_traced(
             &dag_store,
             manifest_dir,
             out_dir_env,
-            None,
-            false,
+            pre_emitted_pm.as_ref(),
+            stream_stdio && pre_emitted_pm.is_some(),
             None,
             Some("unsupported_split_debuginfo"),
             host_build_recipe.as_ref(),
@@ -3737,8 +4998,8 @@ async fn run_wrap_traced(
             &dag_store,
             manifest_dir,
             out_dir_env,
-            None,
-            false,
+            pre_emitted_pm.as_ref(),
+            stream_stdio && pre_emitted_pm.is_some(),
             None,
             Some("no_clippy_worker"),
             host_build_recipe.as_ref(),
@@ -3791,8 +5052,8 @@ async fn run_wrap_traced(
             &dag_store,
             manifest_dir,
             out_dir_env,
-            None,
-            false,
+            pre_emitted_pm.as_ref(),
+            stream_stdio && pre_emitted_pm.is_some(),
             None,
             Some(reason),
             host_build_recipe.as_ref(),
@@ -3839,8 +5100,8 @@ async fn run_wrap_traced(
             &dag_store,
             manifest_dir,
             out_dir_env,
-            None,
-            false,
+            pre_emitted_pm.as_ref(),
+            stream_stdio && pre_emitted_pm.is_some(),
             None,
             Some("dag_closure_incomplete"),
             host_build_recipe.as_ref(),
@@ -3867,8 +5128,8 @@ async fn run_wrap_traced(
             &dag_store,
             manifest_dir,
             out_dir_env,
-            None,
-            false,
+            pre_emitted_pm.as_ref(),
+            stream_stdio && pre_emitted_pm.is_some(),
             None,
             Some("non_portable_local_so_dep"),
             host_build_recipe.as_ref(),
@@ -3908,8 +5169,8 @@ async fn run_wrap_traced(
             &dag_store,
             manifest_dir,
             out_dir_env,
-            None,
-            false,
+            pre_emitted_pm.as_ref(),
+            stream_stdio && pre_emitted_pm.is_some(),
             None,
             Some("proc_macro_external_dylib"),
             host_build_recipe.as_ref(),
@@ -4069,8 +5330,8 @@ async fn run_wrap_traced(
                 &dag_store,
                 manifest_dir,
                 out_dir_env,
-                None,
-                false,
+                pre_emitted_pm.as_ref(),
+                stream_stdio && pre_emitted_pm.is_some(),
                 None,
                 Some("missing_client_glibc"),
                 host_build_recipe.as_ref(),
@@ -4115,8 +5376,8 @@ async fn run_wrap_traced(
             &dag_store,
             manifest_dir,
             out_dir_env,
-            None,
-            false,
+            pre_emitted_pm.as_ref(),
+            stream_stdio && pre_emitted_pm.is_some(),
             None,
             Some(fallback_reason),
             host_build_recipe.as_ref(),
@@ -4164,8 +5425,8 @@ async fn run_wrap_traced(
             &dag_store,
             manifest_dir,
             out_dir_env,
-            None,
-            false,
+            pre_emitted_pm.as_ref(),
+            stream_stdio && pre_emitted_pm.is_some(),
             None,
             Some(&reason),
             host_build_recipe.as_ref(),
@@ -4252,8 +5513,8 @@ async fn run_wrap_traced(
                         &dag_store,
                         manifest_dir,
                         out_dir_env,
-                        None,
-                        false,
+                        pre_emitted_pm.as_ref(),
+                        stream_stdio && pre_emitted_pm.is_some(),
                         None,
                         Some(reason),
                         host_build_recipe.as_ref(),
@@ -4391,8 +5652,8 @@ async fn run_wrap_traced(
                             &dag_store,
                             dag_ctx_opt,
                             daemon,
-                            None,
-                            false,
+                            pre_emitted_pm.as_ref(),
+                            stream_stdio && pre_emitted_pm.is_some(),
                             None,
                             trace.as_ref().map(|_| {
                                 StderrCapture::Telemetry(&mut captured_telemetry_stderr)
@@ -4456,8 +5717,8 @@ async fn run_wrap_traced(
                             &dag_store,
                             manifest_dir,
                             out_dir_env,
-                            None,
-                            false,
+                            pre_emitted_pm.as_ref(),
+                            stream_stdio && pre_emitted_pm.is_some(),
                             None,
                             Some(reason),
                             host_build_recipe.as_ref(),
@@ -4511,8 +5772,8 @@ async fn run_wrap_traced(
                 &dag_store,
                 manifest_dir,
                 out_dir_env,
-                None,
-                false,
+                pre_emitted_pm.as_ref(),
+                stream_stdio && pre_emitted_pm.is_some(),
                 None,
                 Some("no_compatible_link_worker"),
                 host_build_recipe.as_ref(),
@@ -4548,8 +5809,8 @@ async fn run_wrap_traced(
             &dag_store,
             manifest_dir,
             out_dir_env,
-            None,
-            false,
+            pre_emitted_pm.as_ref(),
+            stream_stdio && pre_emitted_pm.is_some(),
             None,
             Some("missing_direct_extern_canonical"),
             host_build_recipe.as_ref(),
@@ -4590,26 +5851,40 @@ async fn run_wrap_traced(
         && learned_out_dir_env
         && !(preserve_manifest_env_paths
             && real_manifest_and_out_dir_mounts_overlap(manifest_dir, out_dir_env));
+    let git_checkout_ws_extra = discover_git_checkout_ws_extra_layout(
+        manifest_dir,
+        is_workspace_crate,
+        classified.has_user_src_remap,
+        &classified.input_rs_abs,
+        config.client.max_source_bytes,
+    );
     let daemon_has_ws_layout_worker = daemon_caps
         .as_ref()
         .is_some_and(|c| c.has_workspace_layout_worker);
+    let daemon_has_ws_extra_worker = daemon_caps
+        .as_ref()
+        .is_some_and(|c| c.has_ws_extra_files_worker);
     let active_ws_rel_for = |client_src_root: &Path,
                              preserve_manifest: bool,
                              has_ws_worker: bool|
      -> Option<String> {
-        if preserve_manifest
-            || !has_ws_worker
-            || classified.has_user_src_remap
-            || !is_workspace_crate
-        {
+        if preserve_manifest || !has_ws_worker || classified.has_user_src_remap {
             return None;
         }
-        workspace_relative_subdir(
-            manifest_dir,
-            classified.input_rs_is_relative,
-            client_src_root,
-            cwd,
-        )
+        if is_workspace_crate {
+            workspace_relative_subdir(
+                manifest_dir,
+                classified.input_rs_is_relative,
+                client_src_root,
+                cwd,
+            )
+        } else if daemon_has_ws_extra_worker
+            && let Some((_, ref rel, _)) = git_checkout_ws_extra
+        {
+            Some(rel.clone())
+        } else {
+            None
+        }
     };
     let initial_ws_rel = if daemon.is_some() {
         active_ws_rel_for(
@@ -4662,8 +5937,8 @@ async fn run_wrap_traced(
                     &dag_store,
                     manifest_dir,
                     out_dir_env,
-                    None,
-                    false,
+                    pre_emitted_pm.as_ref(),
+                    stream_stdio && pre_emitted_pm.is_some(),
                     None,
                     Some("clippy_conf_error"),
                     host_build_recipe.as_ref(),
@@ -4678,6 +5953,7 @@ async fn run_wrap_traced(
     let clippy_env_options = is_clippy.then_some(ClippyEnvOptions {
         canonical_clippy_conf_dir,
     });
+
     let initial_canon_mdir = canonical_manifest_dir_for_ws_rel(initial_ws_rel.as_deref());
     let env_result = collect_normalized_env_with_clippy_options(
         client_env,
@@ -4692,6 +5968,8 @@ async fn run_wrap_traced(
             preserve_manifest_env_paths,
             preserve_out_dir_env_path,
             canonical_manifest_dir: initial_canon_mdir.as_deref(),
+            skip_cfg_test_modules,
+            precomputed_rs_scan: reusable_rs_scan,
             ..Default::default()
         },
         clippy_env_options,
@@ -4702,6 +5980,7 @@ async fn run_wrap_traced(
             "crate references env var blocked from automatic remote forwarding as a potential secret; add it to client.forward_env to opt in, or compile locally"
         );
     }
+    let skip_unused_out_dir = can_skip_unused_out_dir(&classified, &env_result);
     let mut normalized_env = env_result.env_vars;
     let mut uses_canonical_path_env_macro = env_result.uses_canonical_path_env_macro;
     let mut env_scan_truncated = env_result.env_scan_truncated;
@@ -4752,8 +6031,8 @@ async fn run_wrap_traced(
             &dag_store,
             manifest_dir,
             out_dir_env,
-            None,
-            false,
+            pre_emitted_pm.as_ref(),
+            stream_stdio && pre_emitted_pm.is_some(),
             None,
             Some("stripped_linker_plugin_lto_requires_dtlto_leader"),
             host_build_recipe.as_ref(),
@@ -4761,14 +6040,19 @@ async fn run_wrap_traced(
         )
         .await;
     }
-    let candidate_emit_remap = compute_linux_unpacked_emit_remap(
-        classified.is_metadata_only,
-        &target_triple,
-        classified.debuginfo_enabled,
-        classified.split_debuginfo.as_deref(),
-        &classified.client_out_dir,
-        cwd,
-    );
+    let candidate_emit_remap = stage1_remote_capture
+        .as_deref()
+        .and_then(|c| c.emit_remap_override.clone())
+        .or_else(|| {
+            compute_linux_unpacked_emit_remap(
+                classified.is_metadata_only,
+                &target_triple,
+                classified.debuginfo_enabled,
+                classified.split_debuginfo.as_deref(),
+                &classified.client_out_dir,
+                cwd,
+            )
+        });
     let allow_linux_unpacked = candidate_emit_remap.is_some();
 
     let allow_cgu_sharding = (!is_remote_link
@@ -4801,13 +6085,14 @@ async fn run_wrap_traced(
         .collect();
 
     let is_proc_macro_crate = classified.is_proc_macro_crate;
-    let no_cache = should_set_no_cache_for_remote_link(
-        is_remote_link,
-        is_proc_macro_crate,
-        selected_link_mode,
-        config.client.no_cache,
-        config.client.cache_linked_binaries,
-    );
+    let no_cache = stage1_remote_capture.is_some()
+        || should_set_no_cache_for_remote_link(
+            is_remote_link,
+            is_proc_macro_crate,
+            selected_link_mode,
+            config.client.no_cache,
+            config.client.cache_linked_binaries,
+        );
     let emit_stubs = should_omit_output_blobs(
         thin_target_enabled,
         is_remote_link,
@@ -4877,6 +6162,7 @@ async fn run_wrap_traced(
                 output: WrapOutput,
                 pipelined_learned_hints: PipelinedLearnedHints,
                 materialized_outputs: Vec<MaterializedOutputInfo>,
+                fast_rmeta_mismatch: bool,
             },
             RetryWithoutTreeBundles,
             Fallback {
@@ -4891,7 +6177,7 @@ async fn run_wrap_traced(
             },
         }
 
-        let mut final_pipelined_emitted: Option<EmittedPipelinedMetadata> = None;
+        let mut final_pipelined_emitted: Option<EmittedPipelinedMetadata> = pre_emitted_pm.clone();
         let mut disable_shardable_fallback = false;
         let mut fallback_reason: Option<String> = None;
         let mut current_env_ws_rel = initial_ws_rel;
@@ -4923,6 +6209,7 @@ async fn run_wrap_traced(
                     CollectOptions {
                         use_tree_bundles,
                         out_dir_hygiene: config.client.out_dir_hygiene,
+                        skip_unused_out_dir,
                     },
                 )
             };
@@ -4935,6 +6222,9 @@ async fn run_wrap_traced(
             ) = &collected_res
                 && (cache_excluded
                     || (config.client.cache_excluded_crates
+                        // Metadata that is already out has to match, and a stage 1 compile is not the real one.
+                        && stage1_remote_capture.is_none()
+                        && pre_emitted_pm.is_none()
                         && !config.client.no_cache
                         && !is_clippy
                         && !is_test_crate
@@ -5061,6 +6351,8 @@ async fn run_wrap_traced(
                         preserve_manifest_env_paths,
                         preserve_out_dir_env_path,
                         canonical_manifest_dir: canon_mdir.as_deref(),
+                        skip_cfg_test_modules,
+                        precomputed_rs_scan: reusable_rs_scan,
                         ..Default::default()
                     },
                     clippy_env_options,
@@ -5097,9 +6389,10 @@ async fn run_wrap_traced(
                     config.client.max_source_bytes,
                     trace.as_mut(),
                 );
-            } else if daemon_caps
-                .as_ref()
-                .is_some_and(|c| c.has_ws_manifest_worker)
+            } else if is_workspace_crate
+                && daemon_caps
+                    .as_ref()
+                    .is_some_and(|c| c.has_ws_manifest_worker)
                 && ws_rel
                     .as_deref()
                     .is_some_and(crate::action_key::can_stage_ws_manifest_for_rel)
@@ -5131,19 +6424,27 @@ async fn run_wrap_traced(
                 && let Some(rel) = ws_rel.as_deref().filter(|r| !r.is_empty())
                 && let Some(mdir) = manifest_dir
             {
-                let cached = cached_ws_extra_files.get_or_insert_with(|| {
-                    discover_workspace_extra_files(
-                        mdir,
-                        cwd,
-                        rel,
-                        Some(&classified.input_rs_abs),
-                        config.client.max_source_bytes,
-                    )
-                });
+                let extras_slice: &[WorkspaceExtraFile] = if !is_workspace_crate
+                    && let Some((_, _, ref extras)) = git_checkout_ws_extra
+                {
+                    extras.as_slice()
+                } else {
+                    cached_ws_extra_files
+                        .get_or_insert_with(|| {
+                            discover_workspace_extra_files(
+                                mdir,
+                                cwd,
+                                rel,
+                                Some(&classified.input_rs_abs),
+                                config.client.max_source_bytes,
+                            )
+                        })
+                        .as_slice()
+                };
                 let mut remaining_budget = max_input_bytes.saturating_sub(collected.source_bytes);
                 let mut selected_count = 0usize;
                 let mut added_bytes = 0u64;
-                for f in cached.iter() {
+                for f in extras_slice.iter() {
                     let len = f.bytes.len() as u64;
                     if len > remaining_budget {
                         break;
@@ -5153,7 +6454,7 @@ async fn run_wrap_traced(
                     selected_count += 1;
                 }
                 if selected_count > 0 {
-                    let selected = &cached[..selected_count];
+                    let selected = &extras_slice[..selected_count];
                     for f in selected {
                         collected
                             .blob_paths
@@ -5183,6 +6484,7 @@ async fn run_wrap_traced(
                 classified.input_rs_arg_idx,
                 &collected.rel_rs_canonical,
                 ws_rel.as_deref(),
+                classified.input_rs_is_relative,
                 &current_remap_args,
                 &extra_dep_args,
                 forced_split_debuginfo,
@@ -5230,8 +6532,17 @@ async fn run_wrap_traced(
                 real_ws_manifest_root,
                 thinlto_mode,
                 delta_base_digest: String::new(),
+                disable_fast_rmeta: should_disable_fast_rmeta(client_env),
             };
 
+            let effective_ws_root = if !is_workspace_crate {
+                git_checkout_ws_extra
+                    .as_ref()
+                    .map(|(r, _, _)| r.as_path())
+                    .unwrap_or(cwd)
+            } else {
+                cwd
+            };
             let mut mapping = PathMapping {
                 src_root: collected.client_src_root,
                 out_dir_root: out_dir_env_norm.clone(),
@@ -5239,7 +6550,7 @@ async fn run_wrap_traced(
                 dep_dirs: dep_dirs.clone(),
                 native_dirs: native_dirs.clone(),
                 canonical_manifest_dir: canonical_manifest_dir_for_ws_rel(ws_rel.as_deref()),
-                canonical_ws_root: ws_rel.as_ref().map(|_| lexical_normalize(cwd)),
+                canonical_ws_root: ws_rel.as_ref().map(|_| lexical_normalize(effective_ws_root)),
                 ws_manifest_host_path,
                 clippy_conf_root: clippy_conf_root.clone(),
                 synthetic_clippy_conf_dir: canonical_clippy_conf_dir.map(str::to_string),
@@ -5262,16 +6573,20 @@ async fn run_wrap_traced(
             let mut effective_libs = proactive_libs.clone();
             let mut current_sysroot_digests =
                 base_sysroot_meta.as_ref().map(SysrootManifestDigests::from_cached_meta);
-            let mut pipelined_emitted: Option<EmittedPipelinedMetadata> = None;
+            let mut pipelined_emitted: Option<EmittedPipelinedMetadata> = pre_emitted_pm.clone();
             let mut transparent_dtlto_retry_done = false;
 
             let attempt_outcome = 'reactive: loop {
                 let reject_manifest_path_env_dep = !preserve_manifest_env_paths
                     && (is_test_crate || daemon_can_mount_real_manifest);
                 let cwd_norm = lexical_normalize(cwd);
-                let src_root_is_strict_ancestor_of_cwd = ws_rel.is_none()
-                    && cwd_norm != mapping.src_root
-                    && cwd_norm.starts_with(&mapping.src_root);
+                let effective_remap_root = if ws_rel.is_some() {
+                    mapping.canonical_ws_root.as_deref().unwrap_or(&cwd_norm)
+                } else {
+                    mapping.src_root.as_path()
+                };
+                let src_root_is_strict_ancestor_of_cwd =
+                    cwd_norm != effective_remap_root && cwd_norm.starts_with(effective_remap_root);
                 let defer_pipelined_metadata_reason = compute_defer_pipelined_metadata_reason(
                     has_blocked_unforwardable_env,
                     preserve_manifest_env_paths,
@@ -5291,7 +6606,8 @@ async fn run_wrap_traced(
                     tokio::sync::mpsc::channel::<ExecuteRemoteStreamEvent>(8);
                 let mut stream_closed = false;
 
-                let allow_speculative_hedge = !is_remote_link
+                let allow_speculative_hedge = stage1_remote_capture.is_none()
+                    && !is_remote_link
                     && cached_local.is_none()
                     && !is_shadow_tainted
                     && pipelined_emitted.is_none()
@@ -5361,6 +6677,7 @@ async fn run_wrap_traced(
                                         }
                                     }
                                     Some(ExecuteRemoteStreamEvent::PipelinedMetadata(delivery)) => {
+                                        let is_speculative = delivery.is_speculative_fast_rmeta;
                                         if pipelined_emitted.is_none()
                                             && defer_pipelined_metadata_reason.is_none()
                                             && let Some(mut emitted) = handle_pipelined_metadata(
@@ -5389,6 +6706,9 @@ async fn run_wrap_traced(
                                                 );
                                             if let Some(t) = trace.as_mut() {
                                                 t.record_pipelined_metadata_emitted();
+                                                if is_speculative {
+                                                    t.record_fast_rmeta_speculative();
+                                                }
                                             }
                                             pipelined_emitted = Some(emitted);
                                             if let Some(tx) = hedge_cancel_tx.take() {
@@ -5453,6 +6773,7 @@ async fn run_wrap_traced(
                                         output,
                                         pipelined_learned_hints,
                                         materialized_outputs,
+                                        fast_rmeta_mismatch,
                                     } => {
                                         if let Some(tx) = hedge_cancel_tx.take() {
                                             let _ = tx.send(());
@@ -5464,6 +6785,7 @@ async fn run_wrap_traced(
                                             output,
                                             pipelined_learned_hints,
                                             materialized_outputs,
+                                            fast_rmeta_mismatch,
                                         };
                                     }
                                     FinalizeRemoteOutcome::RetryWithoutTreeBundles
@@ -5630,6 +6952,7 @@ async fn run_wrap_traced(
                                                                 pipelined_learned_hints:
                                                                     PipelinedLearnedHints::default(),
                                                                 materialized_outputs: Vec::new(),
+                                                                fast_rmeta_mismatch: false,
                                                             };
                                                         }
                                                         Err(err) => {
@@ -5726,6 +7049,7 @@ async fn run_wrap_traced(
                                                     pipelined_learned_hints:
                                                         PipelinedLearnedHints::default(),
                                                     materialized_outputs: Vec::new(),
+                                                    fast_rmeta_mismatch: false,
                                                 };
                                             }
                                             Err(err) => {
@@ -5783,6 +7107,7 @@ async fn run_wrap_traced(
                                 match msg {
                                     Some(ExecuteRemoteStreamEvent::SlowSpillover) => {}
                                     Some(ExecuteRemoteStreamEvent::PipelinedMetadata(delivery)) => {
+                                        let is_speculative = delivery.is_speculative_fast_rmeta;
                                         if pipelined_emitted.is_none()
                                             && defer_pipelined_metadata_reason.is_none()
                                             && let Some(mut emitted) = handle_pipelined_metadata(
@@ -5811,6 +7136,9 @@ async fn run_wrap_traced(
                                                 );
                                             if let Some(t) = trace.as_mut() {
                                                 t.record_pipelined_metadata_emitted();
+                                                if is_speculative {
+                                                    t.record_fast_rmeta_speculative();
+                                                }
                                             }
                                             pipelined_emitted = Some(emitted);
                                         }
@@ -5853,11 +7181,13 @@ async fn run_wrap_traced(
                                         output,
                                         pipelined_learned_hints,
                                         materialized_outputs,
+                                        fast_rmeta_mismatch,
                                     } => {
                                         break AttemptOutcome::Completed {
                                             output,
                                             pipelined_learned_hints,
                                             materialized_outputs,
+                                            fast_rmeta_mismatch,
                                         };
                                     }
                                     FinalizeRemoteOutcome::RetryWithoutTreeBundles
@@ -5939,9 +7269,10 @@ async fn run_wrap_traced(
                         continue 'reactive;
                     }
                     AttemptOutcome::Completed {
-                        output,
+                        mut output,
                         pipelined_learned_hints,
                         materialized_outputs,
+                        fast_rmeta_mismatch,
                     } => {
                         let mut keys = Vec::new();
                         if let Some(key) = pipelined_learned_hints.manifest_env_key
@@ -5982,10 +7313,35 @@ async fn run_wrap_traced(
                         if !keys.is_empty() {
                             let _ = dc.record_learned_env(&learned_env_key, &keys).await;
                         }
+                        if fast_rmeta_mismatch {
+                            if let Some(t) = trace.as_mut() {
+                                t.record_fast_rmeta_mismatch();
+                            }
+                            if let Some(bid) = client_env
+                                .get("SHARDC_BUILD_ID")
+                                .map(String::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                && let Err(err) =
+                                    dc.mark_fast_rmeta_mismatch_retry(bid.to_string()).await
+                            {
+                                tracing::warn!(
+                                    error = %err,
+                                    "failed to mark fast-rmeta mismatch retry on daemon"
+                                );
+                            }
+                            let crate_name =
+                                classified.crate_name.as_deref().unwrap_or("<unknown>");
+                            eprintln!(
+                                "shardc: fast-rmeta mismatch on {crate_name}; retrying cleanly with stock rustc"
+                            );
+                            output.exit_code = 1;
+                        }
                         break 'reactive AttemptOutcome::Completed {
                             output,
                             pipelined_learned_hints,
                             materialized_outputs,
+                            fast_rmeta_mismatch,
                         };
                     }
                     AttemptOutcome::RetryWithoutTreeBundles => {
@@ -6031,6 +7387,8 @@ async fn run_wrap_traced(
                                     preserve_manifest_env_paths: true,
                                     preserve_out_dir_env_path,
                                     canonical_manifest_dir: None,
+                                    skip_cfg_test_modules,
+                                    precomputed_rs_scan: reusable_rs_scan,
                                     ..Default::default()
                                 },
                                 clippy_env_options,
@@ -6059,6 +7417,7 @@ async fn run_wrap_traced(
                                 classified.input_rs_arg_idx,
                                 &collected.rel_rs_canonical,
                                 None,
+                                classified.input_rs_is_relative,
                                 &current_remap_args,
                                 &extra_dep_args,
                                 forced_split_debuginfo,
@@ -6145,6 +7504,8 @@ async fn run_wrap_traced(
                                     preserve_manifest_env_paths,
                                     preserve_out_dir_env_path: true,
                                     canonical_manifest_dir: canon_mdir.as_deref(),
+                                    skip_cfg_test_modules,
+                                    precomputed_rs_scan: reusable_rs_scan,
                                     ..Default::default()
                                 },
                                 clippy_env_options,
@@ -6173,6 +7534,7 @@ async fn run_wrap_traced(
                                 classified.input_rs_arg_idx,
                                 &collected.rel_rs_canonical,
                                 ws_rel.as_deref(),
+                                classified.input_rs_is_relative,
                                 &current_remap_args,
                                 &extra_dep_args,
                                 forced_split_debuginfo,
@@ -6254,6 +7616,8 @@ async fn run_wrap_traced(
                                     preserve_manifest_env_paths: true,
                                     preserve_out_dir_env_path,
                                     canonical_manifest_dir: None,
+                                    skip_cfg_test_modules,
+                                    precomputed_rs_scan: reusable_rs_scan,
                                     ..Default::default()
                                 },
                                 clippy_env_options,
@@ -6282,6 +7646,7 @@ async fn run_wrap_traced(
                                 classified.input_rs_arg_idx,
                                 &collected.rel_rs_canonical,
                                 None,
+                                classified.input_rs_is_relative,
                                 &current_remap_args,
                                 &extra_dep_args,
                                 forced_split_debuginfo,
@@ -6389,6 +7754,8 @@ async fn run_wrap_traced(
                                         preserve_manifest_env_paths,
                                         preserve_out_dir_env_path,
                                         canonical_manifest_dir: canon_mdir.as_deref(),
+                                        skip_cfg_test_modules,
+                                        precomputed_rs_scan: reusable_rs_scan,
                                         ..Default::default()
                                     },
                                     clippy_env_options,
@@ -6548,6 +7915,20 @@ async fn run_wrap_traced(
                             .await;
                         }
                     }
+                    if output.exit_code == 0
+                        && let Some(cap) = stage1_remote_capture.as_deref_mut()
+                    {
+                        cap.ran_remotely = true;
+                        cap.local_fallback_remap_args =
+                            host_equivalent_remap_args(&current_remap_args, &mapping, cwd);
+                        cap.forced_split_debuginfo = forced_split_debuginfo;
+                        cap.stripped_user_remap_prefixes = compute_non_matching_user_remap_prefixes(
+                            args,
+                            cwd,
+                            manifest_dir,
+                            out_dir_env,
+                        );
+                    }
                     return Ok(output);
                 }
                 AttemptOutcome::RetryWithoutTreeBundles => {
@@ -6620,6 +8001,7 @@ async fn run_wrap_traced(
                                     max_input_bytes,
                                     dc,
                                     use_bundles_this_attempt,
+                                    skip_unused_out_dir,
                                 )
                                 .await?;
                                 let upload = excluded_cache::prepare_upload(
@@ -6755,6 +8137,7 @@ async fn run_wrap_traced(
         CollectOptions {
             use_tree_bundles: false,
             out_dir_hygiene: config.client.out_dir_hygiene,
+            skip_unused_out_dir,
         },
     );
     if let (Some(t), Some(started)) = (trace.as_mut(), collect_started) {
@@ -6831,6 +8214,7 @@ async fn run_wrap_traced(
         classified.input_rs_arg_idx,
         &collected.rel_rs_canonical,
         None,
+        classified.input_rs_is_relative,
         &initial_direct_remap_args,
         &extra_dep_args,
         forced_split_debuginfo,
@@ -6878,6 +8262,7 @@ async fn run_wrap_traced(
         real_ws_manifest_root: String::new(),
         thinlto_mode: 0,
         delta_base_digest: String::new(),
+        disable_fast_rmeta: true,
     };
 
     let emit_renames = build_extra_filename_emit_renames(
@@ -6918,6 +8303,10 @@ async fn run_wrap_traced(
             Some(&classified.input_rs_abs),
             config.client.max_source_bytes,
         )
+    } else if !is_workspace_crate
+        && let Some((_, _, ref extras)) = git_checkout_ws_extra
+    {
+        extras.clone()
     } else {
         Vec::new()
     };
@@ -6954,6 +8343,9 @@ async fn run_wrap_traced(
         clippy_env_options,
         ws_manifest: ws_manifest.as_ref(),
         ws_extra_files: &ws_extra_files,
+        git_checkout_ws_layout: git_checkout_ws_extra
+            .as_ref()
+            .map(|(root, rel, _)| (root.as_path(), rel.as_str())),
         transparent_thinlto_eligible_args: classified.transparent_thinlto_eligible_args,
         stripped_linker_plugin_lto,
         emit_remap_target: candidate_emit_remap.as_deref(),
@@ -7240,6 +8632,22 @@ pub struct LocalCargoStatusJson {
     pub local_rustc: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub local_rustc_supported: Option<bool>,
+}
+
+fn fast_rmeta_disabled_by_env(env: &HashMap<String, String>) -> bool {
+    env.get("SHARDC_FAST_RMETA").is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        )
+    })
+}
+
+fn should_disable_fast_rmeta(client_env: &HashMap<String, String>) -> bool {
+    fast_rmeta_disabled_by_env(client_env)
+        || client_env
+            .get("SHARDC_BUILD_ID")
+            .is_none_or(|v| v.trim().is_empty())
 }
 
 #[derive(Debug, Clone)]
@@ -8613,6 +10021,7 @@ async fn list_request_inputs(
     max_input_bytes: u64,
     daemon: &DaemonClient,
     used_tree_bundles: bool,
+    skip_unused_out_dir: bool,
 ) -> anyhow::Result<HashMap<String, String>> {
     let by_path = |manifest: &[InputFile]| -> HashMap<String, String> {
         manifest
@@ -8631,6 +10040,7 @@ async fn list_request_inputs(
             CollectOptions {
                 use_tree_bundles,
                 out_dir_hygiene: config.client.out_dir_hygiene,
+                skip_unused_out_dir,
             },
         )
     };
@@ -10755,6 +12165,7 @@ async fn try_client_assembler_sharding(
             CollectOptions {
                 use_tree_bundles: use_bundles_this_attempt,
                 out_dir_hygiene: config.client.out_dir_hygiene,
+                skip_unused_out_dir: false,
             },
         )
         .await;
@@ -10917,6 +12328,7 @@ async fn try_client_assembler_sharding(
         real_ws_manifest_root: String::new(),
         thinlto_mode: 0,
         delta_base_digest: String::new(),
+        disable_fast_rmeta: false,
         };
 
         let mapping = PathMapping {
@@ -12006,6 +13418,18 @@ mod exec_stub_target_tests {
     }
 }
 
+fn can_skip_unused_out_dir(
+    classified: &crate::client::classify::ClassifiedRemote,
+    env_result: &crate::client::env::CollectedEnvResult,
+) -> bool {
+    !classified.is_proc_macro_crate
+        && classified
+            .direct_externs
+            .iter()
+            .all(|ext| ext.crate_name == "libc")
+        && env_result.proves_crate_source_does_not_read_out_dir()
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -12993,6 +14417,7 @@ mod tests {
                         rustdoc_supported: false,
                         supports_bundled_rust_lld: false,
                         supports_dtlto_leader: false,
+                        supports_fast_rmeta: false,
                     }],
                     glibc_version: Some(GlibcVersion {
                         major: 2,
@@ -13869,6 +15294,7 @@ mod tests {
                         rustdoc_supported: false,
                         supports_bundled_rust_lld: false,
                         supports_dtlto_leader: false,
+                        supports_fast_rmeta: false,
                     }],
                     glibc_version: None,
                     speed_score: 2.0,
@@ -13915,6 +15341,7 @@ mod tests {
                         rustdoc_supported: false,
                         supports_bundled_rust_lld: false,
                         supports_dtlto_leader: false,
+                        supports_fast_rmeta: false,
                     }],
                     glibc_version: None,
                     speed_score: 1.5,
@@ -13993,6 +15420,7 @@ mod tests {
                         rustdoc_supported: false,
                         supports_bundled_rust_lld: false,
                         supports_dtlto_leader: false,
+                        supports_fast_rmeta: false,
                     }],
                     glibc_version: None,
                     speed_score: 2.0,
@@ -14042,6 +15470,7 @@ mod tests {
                         rustdoc_supported: false,
                         supports_bundled_rust_lld: false,
                         supports_dtlto_leader: false,
+                        supports_fast_rmeta: false,
                     }],
                     glibc_version: None,
                     speed_score: 3.0,
@@ -14088,6 +15517,7 @@ mod tests {
                         rustdoc_supported: false,
                         supports_bundled_rust_lld: false,
                         supports_dtlto_leader: false,
+                        supports_fast_rmeta: false,
                     }],
                     glibc_version: None,
                     speed_score: 1.0,
@@ -14134,6 +15564,7 @@ mod tests {
                         rustdoc_supported: false,
                         supports_bundled_rust_lld: false,
                         supports_dtlto_leader: false,
+                        supports_fast_rmeta: false,
                     }],
                     glibc_version: None,
                     speed_score: 1.0,
@@ -14218,6 +15649,7 @@ mod tests {
                         rustdoc_supported: false,
                         supports_bundled_rust_lld: false,
                         supports_dtlto_leader: false,
+                        supports_fast_rmeta: false,
                     }],
                     glibc_version: None,
                     speed_score: 2.0,
@@ -14267,6 +15699,7 @@ mod tests {
                         rustdoc_supported: false,
                         supports_bundled_rust_lld: false,
                         supports_dtlto_leader: false,
+                        supports_fast_rmeta: false,
                     }],
                     glibc_version: None,
                     speed_score: 3.0,
@@ -14586,6 +16019,7 @@ mod tests {
                             binary_delta: None,
                             assigned_parallel_frontend_threads: 0,
                             assigned_cpu_slots: 0,
+                            fast_rmeta_mismatch: false,
                         }))
                         .await;
                 });
@@ -17039,6 +18473,7 @@ mod tests {
                 cas_retained: false,
                 stats: Default::default(),
                 disk_skipped_rel_paths: HashSet::new(),
+                fast_rmeta_mismatch: false,
             }),
             &mapping,
             Some(&src_root),
@@ -17108,6 +18543,7 @@ mod tests {
                 cas_retained: false,
                 stats: Default::default(),
                 disk_skipped_rel_paths: HashSet::new(),
+                fast_rmeta_mismatch: false,
             }),
             &mapping,
             Some(&src_root),
@@ -17234,6 +18670,7 @@ mod tests {
                 cas_retained: false,
                 stats: Default::default(),
                 disk_skipped_rel_paths: HashSet::new(),
+                fast_rmeta_mismatch: false,
             }),
             &mapping,
             Some(&src_root),
@@ -17295,6 +18732,7 @@ mod tests {
                 cas_retained: false,
                 stats: Default::default(),
                 disk_skipped_rel_paths: HashSet::new(),
+                fast_rmeta_mismatch: false,
             }),
             &mapping,
             Some(&src_root),
@@ -17693,6 +19131,7 @@ mod tests {
                 cas_retained: false,
                 stats: Default::default(),
                 disk_skipped_rel_paths: HashSet::new(),
+                fast_rmeta_mismatch: false,
             }),
             &mapping,
             Some(&src_root),
@@ -17748,6 +19187,7 @@ mod tests {
                 cas_retained: false,
                 stats: Default::default(),
                 disk_skipped_rel_paths: HashSet::new(),
+                fast_rmeta_mismatch: false,
             }),
             &mapping,
             Some(&src_root),
@@ -18295,6 +19735,7 @@ mod tests {
             5,
             "src/lib.rs",
             None,
+            true,
             &legacy_remap,
             &extra,
             None,
@@ -18339,6 +19780,7 @@ mod tests {
             7,
             "src/lib.rs",
             Some("testing"),
+            true,
             &ws_remap,
             &extra,
             None,
@@ -18377,11 +19819,69 @@ mod tests {
             6,
             "src/lib.rs",
             Some(""),
+            true,
             &ws_remap,
             &[],
             None,
         );
         assert_eq!(ws_root_args.last().unwrap(), "src/lib.rs");
+
+        // Multi-crate git checkout (`ws_layout_rel = Some("geozero")`) with absolute input
+        // (`input_rs_is_relative = false`) rewrites input_rs to "/__shardc__/ws/geozero/src/lib.rs",
+        // while `input_rs_is_relative = true` stays "geozero/src/lib.rs".
+        let git_ws_remap = portable_canonical_remap_args(
+            Some(Path::new(
+                "/cargo/git/checkouts/geozero-0123456789abcdef/bda4d03/geozero",
+            )),
+            false,
+            false,
+            Path::new("/cargo/git/checkouts/geozero-0123456789abcdef/bda4d03/geozero"),
+            Path::new("/ws"),
+            true,
+            false,
+        );
+        let git_ws_args = finalize_remote_normalized_args(
+            vec![
+                "--crate-name".to_string(),
+                "geozero".to_string(),
+                "--crate-type".to_string(),
+                "lib".to_string(),
+                "--out-dir".to_string(),
+                "/__shardc__/emit".to_string(),
+                "/cargo/git/checkouts/geozero-0123456789abcdef/bda4d03/geozero/src/lib.rs"
+                    .to_string(),
+            ],
+            6,
+            "src/lib.rs",
+            Some("geozero"),
+            false,
+            &git_ws_remap,
+            &[],
+            None,
+        );
+        assert_eq!(
+            git_ws_args.last().unwrap(),
+            "/__shardc__/ws/geozero/src/lib.rs"
+        );
+        let git_ws_rel_args = finalize_remote_normalized_args(
+            vec![
+                "--crate-name".to_string(),
+                "geozero".to_string(),
+                "--crate-type".to_string(),
+                "lib".to_string(),
+                "--out-dir".to_string(),
+                "/__shardc__/emit".to_string(),
+                "geozero/src/lib.rs".to_string(),
+            ],
+            6,
+            "src/lib.rs",
+            Some("geozero"),
+            true,
+            &git_ws_remap,
+            &[],
+            None,
+        );
+        assert_eq!(git_ws_rel_args.last().unwrap(), "geozero/src/lib.rs");
 
         // Verify coordinator validation accepts ws-layout, legacy member, and registry remaps.
         let reg_remap = portable_canonical_remap_args(
@@ -18406,6 +19906,7 @@ mod tests {
             6,
             "src/lib.rs",
             None,
+            false,
             &reg_remap,
             &[],
             None,
@@ -18414,6 +19915,7 @@ mod tests {
         for (final_args, mdir) in [
             (ws_member_args, "/__shardc__/ws/testing"),
             (ws_root_args, "/__shardc__/ws"),
+            (git_ws_args, "/__shardc__/ws/geozero"),
             (reg_args, "/__shardc__/src"),
         ] {
             let req = ExecuteRequest {
@@ -18434,6 +19936,75 @@ mod tests {
             crate::coordinator::validate::validate_execute_request_args_and_env(&req)
                 .unwrap_or_else(|e| panic!("validation failed for {mdir}: {e}"));
         }
+    }
+
+    #[test]
+    fn discover_git_checkout_ws_extra_layout_finds_parent_readme_and_skips_plain_crates() {
+        let dir = tempfile::tempdir().unwrap();
+        let checkout_dir = dir
+            .path()
+            .join("git/checkouts/geozero-0123456789abcdef/bda4d03");
+        let geozero_dir = checkout_dir.join("geozero");
+        let geozero_src = geozero_dir.join("src");
+        let plain_dir = checkout_dir.join("plain_crate");
+        let plain_src = plain_dir.join("src");
+        fs::create_dir_all(&geozero_src).unwrap();
+        fs::create_dir_all(&plain_src).unwrap();
+
+        fs::write(checkout_dir.join(".cargo-ok"), "").unwrap();
+        fs::write(checkout_dir.join("README.md"), "# geozero\n").unwrap();
+        let geozero_lib = geozero_src.join("lib.rs");
+        fs::write(
+            &geozero_lib,
+            "#![cfg_attr(feature = \"default\", doc = include_str!(\"../../README.md\"))]\n",
+        )
+        .unwrap();
+        let plain_lib = plain_src.join("lib.rs");
+        fs::write(&plain_lib, "pub fn ok() -> i32 { 1 }\n").unwrap();
+
+        let (found_root, found_rel, extras) = discover_git_checkout_ws_extra_layout(
+            Some(&geozero_dir),
+            false,
+            false,
+            &geozero_lib,
+            1024 * 1024,
+        )
+        .expect("geozero parent README should be discovered");
+        assert_eq!(found_root, lexical_normalize(&checkout_dir));
+        assert_eq!(found_rel, "geozero");
+        assert_eq!(extras.len(), 1);
+        assert_eq!(extras[0].ws_rel_path, "README.md");
+
+        assert!(
+            discover_git_checkout_ws_extra_layout(
+                Some(&plain_dir),
+                false,
+                false,
+                &plain_lib,
+                1024 * 1024,
+            )
+            .is_none()
+        );
+        assert!(
+            discover_git_checkout_ws_extra_layout(
+                Some(&geozero_dir),
+                true,
+                false,
+                &geozero_lib,
+                1024 * 1024,
+            )
+            .is_none()
+        );
+        assert!(
+            discover_git_checkout_ws_extra_layout(
+                Some(&geozero_dir),
+                false,
+                true,
+                &geozero_lib,
+                1024 * 1024,
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -19725,6 +21296,7 @@ mod tests {
             11,
             "src/main.rs",
             None,
+            true,
             &remap,
             &extra,
             Some("packed"),
@@ -19758,6 +21330,7 @@ mod tests {
             3,
             "src/main.rs",
             Some(""),
+            true,
             &[],
             &[],
             Some("packed"),
@@ -19789,6 +21362,7 @@ mod tests {
             7,
             "src/main.rs",
             None,
+            true,
             &remap,
             &extra,
             Some("off"),
@@ -20305,6 +21879,7 @@ mod tests {
                     cas_retained: false,
                     stats: Default::default(),
                     disk_skipped_rel_paths: HashSet::new(),
+                    fast_rmeta_mismatch: false,
                 })
             };
 
@@ -20405,6 +21980,7 @@ mod tests {
                     cas_retained: false,
                     stats: Default::default(),
                     disk_skipped_rel_paths: HashSet::new(),
+                fast_rmeta_mismatch: false,
                 })
             };
 
@@ -20642,6 +22218,7 @@ mod tests {
                 cas_retained: false,
                 stats: Default::default(),
                 disk_skipped_rel_paths: HashSet::new(),
+                fast_rmeta_mismatch: false,
             })
         };
 
@@ -20740,6 +22317,7 @@ mod tests {
                 cas_retained: false,
                 stats: Default::default(),
                 disk_skipped_rel_paths: HashSet::new(),
+                fast_rmeta_mismatch: false,
             }),
             &mapping,
             Some(&src_root),
@@ -20877,6 +22455,7 @@ mod tests {
                 cas_retained: false,
                 stats: Default::default(),
                 disk_skipped_rel_paths: HashSet::new(),
+                fast_rmeta_mismatch: false,
             })
         };
 
@@ -21019,6 +22598,7 @@ mod tests {
                 cas_retained: false,
                 stats: Default::default(),
                 disk_skipped_rel_paths: HashSet::new(),
+                fast_rmeta_mismatch: false,
             }),
             &mapping,
             Some(&src_root),
@@ -22349,6 +23929,7 @@ mod tests {
                             binary_delta: None,
                             assigned_parallel_frontend_threads: 0,
                             assigned_cpu_slots: 0,
+                            fast_rmeta_mismatch: false,
                         }))
                         .await;
                 });
@@ -22899,6 +24480,7 @@ exit 0
                             binary_delta: None,
                             assigned_parallel_frontend_threads: 0,
                             assigned_cpu_slots: 0,
+                            fast_rmeta_mismatch: false,
                         }))
                         .await;
                 });
@@ -25649,6 +27231,701 @@ exit 0
     }
 
     #[test]
+    fn rewrite_thinlto_no_prepopulate_passes_rewrites_giant_workspace_lplto_rlibs_and_skips_ineligible()
+    {
+        let tmp = TempDir::new().unwrap();
+        let cargo_home = tmp.path().join("cargo_home");
+        let ws_manifest = tmp.path().join("workspace/crates/giant_ws");
+        let reg_manifest = cargo_home.join("registry/src/idx/giant_dep-1.0.0");
+        let out_dir = tmp.path().join("target/release/build/giant_ws/out");
+        let emit_dir = tmp.path().join("target/release/deps");
+        fs::create_dir_all(ws_manifest.join("src")).unwrap();
+        fs::create_dir_all(reg_manifest.join("src")).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+        fs::create_dir_all(&emit_dir).unwrap();
+
+        let ws_lib_rs = ws_manifest.join("src/lib.rs");
+        let reg_lib_rs = reg_manifest.join("src/lib.rs");
+        fs::write(
+            &ws_lib_rs,
+            vec![b'a'; GIANT_THINLTO_CGU_MIN_SOURCE_BYTES as usize],
+        )
+        .unwrap();
+        fs::write(
+            &reg_lib_rs,
+            vec![b'a'; GIANT_THINLTO_CGU_MIN_SOURCE_BYTES as usize],
+        )
+        .unwrap();
+
+        let mut env = HashMap::new();
+        env.insert(
+            "CARGO_HOME".to_string(),
+            cargo_home.to_string_lossy().into_owned(),
+        );
+
+        let auto_cfg = ClientConfig::default();
+        let fixed32_cfg = ClientConfig {
+            thinlto_codegen_units: ThinLtoCodegenUnits::Fixed(32),
+            ..ClientConfig::default()
+        };
+        let off_cfg = ClientConfig {
+            thinlto_codegen_units: ThinLtoCodegenUnits::Off,
+            ..ClientConfig::default()
+        };
+
+        let base_args = vec_args(&[
+            "--crate-name",
+            "giant_ws",
+            "--crate-type",
+            "lib",
+            "-C",
+            "opt-level=s",
+            "-C",
+            "linker-plugin-lto",
+            "src/lib.rs",
+        ]);
+        let expected_base = vec_args(&[
+            "--crate-name",
+            "giant_ws",
+            "--crate-type",
+            "lib",
+            "-C",
+            "opt-level=s",
+            "-C",
+            "linker-plugin-lto",
+            "src/lib.rs",
+            "-C",
+            "no-prepopulate-passes",
+        ]);
+
+        // 1. Giant workspace crate under Auto and Fixed(32), with and without "--", plus src + out_dir combined.
+        assert_eq!(
+            rewrite_thinlto_no_prepopulate_passes_args(
+                &base_args,
+                &auto_cfg,
+                Some(&ws_manifest),
+                None,
+                &env,
+                true,
+            ),
+            Some(expected_base.clone())
+        );
+        assert_eq!(
+            rewrite_thinlto_no_prepopulate_passes_args(
+                &base_args,
+                &fixed32_cfg,
+                Some(&ws_manifest),
+                None,
+                &env,
+                true,
+            ),
+            Some(expected_base)
+        );
+        let with_dd = vec_args(&[
+            "--crate-name",
+            "giant_ws",
+            "--crate-type=rlib",
+            "-O",
+            "-Clinker_plugin_lto=true",
+            "src/lib.rs",
+            "--",
+            "ignored_extra",
+        ]);
+        let expected_with_dd = vec_args(&[
+            "--crate-name",
+            "giant_ws",
+            "--crate-type=rlib",
+            "-O",
+            "-Clinker_plugin_lto=true",
+            "src/lib.rs",
+            "-C",
+            "no-prepopulate-passes",
+            "--",
+            "ignored_extra",
+        ]);
+        assert_eq!(
+            rewrite_thinlto_no_prepopulate_passes_args(
+                &with_dd,
+                &auto_cfg,
+                Some(&ws_manifest),
+                None,
+                &env,
+                true,
+            ),
+            Some(expected_with_dd)
+        );
+
+        // 2. Below 2 MiB -> None; 1 MiB in src/ + 1 MiB in out_dir -> rewrites.
+        fs::write(
+            &ws_lib_rs,
+            vec![b'a'; GIANT_THINLTO_CGU_MIN_SOURCE_BYTES as usize - 1],
+        )
+        .unwrap();
+        assert_eq!(
+            rewrite_thinlto_no_prepopulate_passes_args(
+                &base_args,
+                &auto_cfg,
+                Some(&ws_manifest),
+                None,
+                &env,
+                true,
+            ),
+            None
+        );
+        let one_mib = 1024 * 1024;
+        fs::write(&ws_lib_rs, vec![b'a'; one_mib]).unwrap();
+        fs::write(out_dir.join("generated.rs"), vec![b'b'; one_mib]).unwrap();
+        assert!(
+            rewrite_thinlto_no_prepopulate_passes_args(
+                &base_args,
+                &auto_cfg,
+                Some(&ws_manifest),
+                Some(&out_dir),
+                &env,
+                true,
+            )
+            .is_some()
+        );
+
+        // Restore full 2 MiB in ws_lib_rs for the remaining checks.
+        fs::write(
+            &ws_lib_rs,
+            vec![b'a'; GIANT_THINLTO_CGU_MIN_SOURCE_BYTES as usize],
+        )
+        .unwrap();
+
+        // 3. Giant registry crate (not workspace) -> None.
+        assert_eq!(
+            rewrite_thinlto_no_prepopulate_passes_args(
+                &base_args,
+                &auto_cfg,
+                Some(&reg_manifest),
+                None,
+                &env,
+                true,
+            ),
+            None
+        );
+
+        // 4. ThinLtoCodegenUnits::Off -> None.
+        assert_eq!(
+            rewrite_thinlto_no_prepopulate_passes_args(
+                &base_args,
+                &off_cfg,
+                Some(&ws_manifest),
+                None,
+                &env,
+                true,
+            ),
+            None
+        );
+
+        // 5. Non-rustc driver (e.g. clippy-driver) -> None.
+        assert_eq!(
+            rewrite_thinlto_no_prepopulate_passes_args(
+                &base_args,
+                &auto_cfg,
+                Some(&ws_manifest),
+                None,
+                &env,
+                false,
+            ),
+            None
+        );
+
+        // 6. linker-plugin-lto state & last-flag-wins opt-level/linker-plugin-lto.
+        let no_lplto = vec_args(&[
+            "--crate-name",
+            "giant_ws",
+            "--crate-type",
+            "lib",
+            "-C",
+            "opt-level=2",
+            "src/lib.rs",
+        ]);
+        let off_lplto = vec_args(&[
+            "--crate-name",
+            "giant_ws",
+            "--crate-type",
+            "lib",
+            "-C",
+            "opt-level=2",
+            "-C",
+            "linker-plugin-lto=off",
+            "src/lib.rs",
+        ]);
+        let sticky_path_lplto = vec_args(&[
+            "--crate-name",
+            "giant_ws",
+            "--crate-type",
+            "lib",
+            "-C",
+            "opt-level=2",
+            "-C",
+            "linker-plugin-lto=/tmp/plugin.so",
+            "-C",
+            "linker-plugin-lto=yes",
+            "src/lib.rs",
+        ]);
+        let toggled_on_lplto = vec_args(&[
+            "--crate-name",
+            "giant_ws",
+            "--crate-type",
+            "lib",
+            "-C",
+            "opt-level=2",
+            "-C",
+            "linker-plugin-lto=off",
+            "-C",
+            "linker-plugin-lto=yes",
+            "src/lib.rs",
+        ]);
+        let opt_then_zero = vec_args(&[
+            "--crate-name",
+            "giant_ws",
+            "--crate-type",
+            "lib",
+            "-O",
+            "-C",
+            "opt-level=0",
+            "-C",
+            "linker-plugin-lto",
+            "src/lib.rs",
+        ]);
+        for skip_args in [&no_lplto, &off_lplto, &sticky_path_lplto, &opt_then_zero] {
+            assert_eq!(
+                rewrite_thinlto_no_prepopulate_passes_args(
+                    skip_args,
+                    &auto_cfg,
+                    Some(&ws_manifest),
+                    None,
+                    &env,
+                    true,
+                ),
+                None,
+                "expected None for {skip_args:?}"
+            );
+        }
+        assert!(
+            rewrite_thinlto_no_prepopulate_passes_args(
+                &toggled_on_lplto,
+                &auto_cfg,
+                Some(&ws_manifest),
+                None,
+                &env,
+                true,
+            )
+            .is_some()
+        );
+
+        // 7. Ineligible crate types, flags, --emit modes, opt-level=0, and non-LLVM backends.
+        let rsp_path = tmp.path().join("args.rsp");
+        fs::write(&rsp_path, "--crate-type\nlib\n").unwrap();
+        let rsp_flag = format!("@{}", rsp_path.display());
+        let ineligible_cases: Vec<Vec<String>> = vec![
+            vec_args(&[
+                "--crate-name",
+                "giant_ws",
+                "--crate-type",
+                "bin",
+                "-C",
+                "opt-level=2",
+                "-C",
+                "linker-plugin-lto",
+                "src/main.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "giant_ws",
+                "--crate-type",
+                "cdylib",
+                "-C",
+                "opt-level=2",
+                "-C",
+                "linker-plugin-lto",
+                "src/lib.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "giant_ws",
+                "--crate-type",
+                "proc-macro",
+                "-C",
+                "opt-level=2",
+                "-C",
+                "linker-plugin-lto",
+                "src/lib.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "giant_ws",
+                "--crate-type",
+                "lib",
+                "--test",
+                "-C",
+                "opt-level=2",
+                "-C",
+                "linker-plugin-lto",
+                "src/lib.rs",
+            ]),
+            vec_args(&[&rsp_flag, "-C", "opt-level=2", "-C", "linker-plugin-lto"]),
+            vec_args(&[
+                "--crate-name",
+                "build_script_build",
+                "--crate-type",
+                "lib",
+                "-C",
+                "opt-level=2",
+                "-C",
+                "linker-plugin-lto",
+                "build.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "giant_ws",
+                "--crate-type",
+                "lib",
+                "-C",
+                "prefer-dynamic",
+                "-C",
+                "opt-level=2",
+                "-C",
+                "linker-plugin-lto",
+                "src/lib.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "giant_ws",
+                "--crate-type",
+                "lib",
+                "--emit=dep-info,metadata",
+                "-C",
+                "opt-level=2",
+                "-C",
+                "linker-plugin-lto",
+                "src/lib.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "giant_ws",
+                "--crate-type",
+                "lib",
+                "--emit=asm",
+                "-C",
+                "opt-level=2",
+                "-C",
+                "linker-plugin-lto",
+                "src/lib.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "giant_ws",
+                "--crate-type",
+                "lib",
+                "--emit=llvm-ir",
+                "-C",
+                "opt-level=2",
+                "-C",
+                "linker-plugin-lto",
+                "src/lib.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "giant_ws",
+                "--crate-type",
+                "lib",
+                "--emit=obj",
+                "-C",
+                "opt-level=2",
+                "-C",
+                "linker-plugin-lto",
+                "src/lib.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "giant_ws",
+                "--crate-type",
+                "lib",
+                "--emit=link,asm",
+                "-C",
+                "opt-level=2",
+                "-C",
+                "linker-plugin-lto",
+                "src/lib.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "giant_ws",
+                "--crate-type",
+                "lib",
+                "-C",
+                "opt-level=0",
+                "-C",
+                "linker-plugin-lto",
+                "src/lib.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "giant_ws",
+                "--crate-type",
+                "lib",
+                "-C",
+                "opt-level=2",
+                "-C",
+                "linker-plugin-lto",
+                "-Z",
+                "codegen-backend=cranelift",
+                "src/lib.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "giant_ws",
+                "--crate-type",
+                "lib",
+                "-C",
+                "opt-level=2",
+                "-C",
+                "linker-plugin-lto",
+                "-Z",
+                "codegen-backend=gcc",
+                "src/lib.rs",
+            ]),
+        ];
+        for case in &ineligible_cases {
+            assert_eq!(
+                rewrite_thinlto_no_prepopulate_passes_args(
+                    case,
+                    &auto_cfg,
+                    Some(&ws_manifest),
+                    None,
+                    &env,
+                    true,
+                ),
+                None,
+                "expected None for ineligible case {case:?}"
+            );
+        }
+
+        // 8. Explicit no-prepopulate-passes or incompatible pass/instrumentation flags -> None.
+        let explicit_or_incompatible: Vec<Vec<String>> = vec![
+            vec_args(&[
+                "--crate-name",
+                "giant_ws",
+                "--crate-type",
+                "lib",
+                "-C",
+                "opt-level=2",
+                "-C",
+                "linker-plugin-lto",
+                "-C",
+                "no-prepopulate-passes",
+                "src/lib.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "giant_ws",
+                "--crate-type",
+                "lib",
+                "-C",
+                "opt-level=2",
+                "-C",
+                "linker-plugin-lto",
+                "-Cno_prepopulate_passes=no",
+                "src/lib.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "giant_ws",
+                "--crate-type",
+                "lib",
+                "-C",
+                "opt-level=2",
+                "-C",
+                "linker-plugin-lto",
+                "-C",
+                "passes=default<O2>",
+                "src/lib.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "giant_ws",
+                "--crate-type",
+                "lib",
+                "-C",
+                "opt-level=2",
+                "-C",
+                "linker-plugin-lto",
+                "-C",
+                "llvm-args=-print-after-all",
+                "src/lib.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "giant_ws",
+                "--crate-type",
+                "lib",
+                "-C",
+                "opt-level=2",
+                "-C",
+                "linker-plugin-lto",
+                "-C",
+                "remark=all",
+                "src/lib.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "giant_ws",
+                "--crate-type",
+                "lib",
+                "-C",
+                "opt-level=2",
+                "-C",
+                "linker-plugin-lto",
+                "-C",
+                "save-temps",
+                "src/lib.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "giant_ws",
+                "--crate-type",
+                "lib",
+                "-C",
+                "opt-level=2",
+                "-C",
+                "linker-plugin-lto",
+                "-C",
+                "instrument-coverage",
+                "src/lib.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "giant_ws",
+                "--crate-type",
+                "lib",
+                "-C",
+                "opt-level=2",
+                "-C",
+                "linker-plugin-lto",
+                "-C",
+                "profile-generate=/tmp/prof",
+                "src/lib.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "giant_ws",
+                "--crate-type",
+                "lib",
+                "-C",
+                "opt-level=2",
+                "-C",
+                "linker-plugin-lto",
+                "-Z",
+                "sanitizer=address",
+                "src/lib.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "giant_ws",
+                "--crate-type",
+                "lib",
+                "-C",
+                "opt-level=2",
+                "-C",
+                "linker-plugin-lto",
+                "-Z",
+                "instrument-xray",
+                "src/lib.rs",
+            ]),
+            vec_args(&[
+                "--crate-name",
+                "giant_ws",
+                "--crate-type",
+                "lib",
+                "-C",
+                "opt-level=2",
+                "-C",
+                "linker-plugin-lto",
+                "-Z",
+                "profile",
+                "src/lib.rs",
+            ]),
+        ];
+        for case in &explicit_or_incompatible {
+            assert_eq!(
+                rewrite_thinlto_no_prepopulate_passes_args(
+                    case,
+                    &auto_cfg,
+                    Some(&ws_manifest),
+                    None,
+                    &env,
+                    true,
+                ),
+                None,
+                "expected None for explicit/incompatible case {case:?}"
+            );
+        }
+
+        // 9. Rewritten args classify as RemoteEligible and pass coordinator ExecuteRequest validation.
+        let classify_input = vec_args(&[
+            "--crate-name",
+            "giant_ws",
+            "--crate-type",
+            "lib",
+            "--emit=dep-info,link",
+            "--out-dir",
+            &emit_dir.to_string_lossy(),
+            "-C",
+            "opt-level=s",
+            "-C",
+            "linker-plugin-lto",
+            "src/lib.rs",
+        ]);
+        let rewritten = rewrite_thinlto_no_prepopulate_passes_args(
+            &classify_input,
+            &auto_cfg,
+            Some(&ws_manifest),
+            None,
+            &env,
+            true,
+        )
+        .expect("giant workspace lplto crate should rewrite");
+        let Classification::RemoteEligible(classified) = crate::client::classify::classify_rustc_args(
+            &rewritten,
+            &ws_manifest,
+            Some(&ws_manifest),
+            None,
+            None,
+            &[],
+        ) else {
+            panic!("expected RemoteEligible for rewritten args: {rewritten:?}");
+        };
+        assert!(
+            classified
+                .normalized_args
+                .windows(2)
+                .any(|w| w == ["-C", "no-prepopulate-passes"])
+        );
+        let req = ExecuteRequest {
+            protocol_version: PROTOCOL_VERSION,
+            rustc_release: "1.88.0".to_string(),
+            rustc_commit_hash: "0123456789abcdef".to_string(),
+            host_triple: "x86_64-unknown-linux-gnu".to_string(),
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            llvm_version: "20.1.0".to_string(),
+            normalized_args: classified.normalized_args,
+            normalized_env: vec![crate::proto::EnvVar {
+                key: "CARGO_MANIFEST_DIR".to_string(),
+                value: "/__shardc__/ws".to_string(),
+            }],
+            link_mode: LinkMode::None as i32,
+            ..Default::default()
+        };
+        crate::coordinator::validate::validate_execute_request_args_and_env(&req)
+            .expect("coordinator validation should accept -C no-prepopulate-passes");
+    }
+
+    #[test]
     fn crate_rs_source_bytes_reaches_symlinks_order_overlap_and_cap() {
         let tmp = TempDir::new().unwrap();
 
@@ -28381,6 +30658,7 @@ exit 0
                             binary_delta: None,
                             assigned_parallel_frontend_threads: 0,
                             assigned_cpu_slots: 0,
+                            fast_rmeta_mismatch: false,
                         }))
                         .await;
                 });
@@ -28847,5 +31125,814 @@ exec "{real_rustc}" "$@"
         let _ = shutdown_tx.send(());
         let _ = daemon_task.await;
         server_task.abort();
+    }
+
+    #[test]
+    fn extract_build_script_binary_path_parses_crate_name_out_dir_and_extra_filename() {
+        let dir = TempDir::new().unwrap();
+        let out_dir = dir.path().join("target/debug/build/demo-abc");
+        fs::create_dir_all(&out_dir).unwrap();
+
+        let bin_with_extra = out_dir.join("build_script_build-0123456789abcdef");
+        fs::write(&bin_with_extra, b"\x7fELFdummy").unwrap();
+
+        // Attached & separated forms with -C extra-filename=...
+        let args_sep: Vec<String> = vec![
+            "--crate-name".into(),
+            "build_script_build".into(),
+            "--crate-type".into(),
+            "bin".into(),
+            "--emit=dep-info,link".into(),
+            "--out-dir".into(),
+            "target/debug/build/demo-abc".into(),
+            "-C".into(),
+            "extra-filename=-0123456789abcdef".into(),
+        ];
+        assert_eq!(
+            extract_build_script_binary_path(&args_sep, dir.path()),
+            Some(bin_with_extra.clone())
+        );
+
+        // Attached forms (-Cextra-filename=..., --crate-name=..., --codegen=...)
+        let args_attached: Vec<String> = vec![
+            "--crate-name=build_script_build".into(),
+            "--crate-type=bin".into(),
+            "--emit".into(),
+            "link".into(),
+            "--out-dir=target/debug/build/demo-abc".into(),
+            "-Cextra-filename=-0123456789abcdef".into(),
+        ];
+        assert_eq!(
+            extract_build_script_binary_path(&args_attached, dir.path()),
+            Some(bin_with_extra.clone())
+        );
+
+        let args_codegen: Vec<String> = vec![
+            "--crate-name=build_script_build".into(),
+            "--crate-type=lib,bin".into(),
+            "--emit=dep-info,metadata,link".into(),
+            "--out-dir=target/debug/build/demo-abc".into(),
+            "--codegen".into(),
+            "extra-filename=-0123456789abcdef".into(),
+        ];
+        assert_eq!(
+            extract_build_script_binary_path(&args_codegen, dir.path()),
+            Some(bin_with_extra.clone())
+        );
+
+        // Binary without extra-filename.
+        let bin_no_extra = out_dir.join("build_script_custom");
+        fs::write(&bin_no_extra, b"\x7fELFdummy").unwrap();
+        let args_no_extra: Vec<String> = vec![
+            "--crate-name=build_script_custom".into(),
+            "--crate-type=bin".into(),
+            "--emit=link".into(),
+            "--out-dir=target/debug/build/demo-abc".into(),
+            "--".into(),
+            "--crate-name=not_parsed".into(),
+        ];
+        assert_eq!(
+            extract_build_script_binary_path(&args_no_extra, dir.path()),
+            Some(bin_no_extra.clone())
+        );
+
+        // Non-build_script crate name rejected.
+        let non_bs: Vec<String> = vec![
+            "--crate-name=my_bin".into(),
+            "--crate-type=bin".into(),
+            "--emit=link".into(),
+            "--out-dir=target/debug/build/demo-abc".into(),
+        ];
+        assert_eq!(extract_build_script_binary_path(&non_bs, dir.path()), None);
+
+        // Missing bin crate-type or link emit rejected.
+        let no_link: Vec<String> = vec![
+            "--crate-name=build_script_custom".into(),
+            "--crate-type=bin".into(),
+            "--emit=metadata".into(),
+            "--out-dir=target/debug/build/demo-abc".into(),
+        ];
+        assert_eq!(extract_build_script_binary_path(&no_link, dir.path()), None);
+
+        let no_bin: Vec<String> = vec![
+            "--crate-name=build_script_custom".into(),
+            "--crate-type=lib".into(),
+            "--emit=link".into(),
+            "--out-dir=target/debug/build/demo-abc".into(),
+        ];
+        assert_eq!(extract_build_script_binary_path(&no_bin, dir.path()), None);
+
+        // Already-stubbed binary rejected.
+        fs::write(
+            &bin_no_extra,
+            format!("#!/usr/bin/shardc-exec-stub\n{}\n", crate::stub::BUILD_SCRIPT_STUB_HEADER),
+        )
+        .unwrap();
+        assert_eq!(
+            extract_build_script_binary_path(&args_no_extra, dir.path()),
+            None
+        );
+    }
+
+    #[test]
+    fn parse_stage1_speculative_eligibility_accepts_pure_lib_rlib_and_rejects_mixed_or_bin() {
+        let cwd = Path::new("/ws/crate");
+        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+
+        let ok_lib = parse_stage1_speculative_eligibility(
+            &s(&[
+                "--crate-name",
+                "tikv_jemalloc_sys",
+                "--crate-type",
+                "lib",
+                "--emit=dep-info,metadata,link",
+                "--out-dir",
+                "target/debug/deps",
+                "--json=diagnostic-rendered-ansi,artifacts,future-incompat",
+                "-l",
+                "static:+bundle=jemalloc_pic",
+                "-l",
+                "dylib=pthread",
+                "src/lib.rs",
+            ]),
+            cwd,
+        )
+        .expect("pure lib with dep-info,metadata,link must be eligible");
+        assert_eq!(ok_lib.real_out_dir, PathBuf::from("/ws/crate/target/debug/deps"));
+        assert_eq!(ok_lib.static_lib_filenames, vec!["libjemalloc_pic.a"]);
+        assert!(ok_lib.json_artifacts_requested);
+
+        let ok_rlib_verbatim = parse_stage1_speculative_eligibility(
+            &s(&[
+                "--crate-type=rlib",
+                "--emit",
+                "dep-info,metadata,link",
+                "--out-dir=/abs/deps",
+                "-lstatic:+verbatim=foo.lib",
+                "--",
+                "--test",
+                "-o",
+                "ignored_after_double_dash",
+            ]),
+            cwd,
+        )
+        .expect("pure rlib with verbatim static lib must be eligible");
+        assert_eq!(ok_rlib_verbatim.real_out_dir, PathBuf::from("/abs/deps"));
+        assert_eq!(ok_rlib_verbatim.static_lib_filenames, vec!["foo.lib"]);
+        assert!(!ok_rlib_verbatim.json_artifacts_requested);
+
+        let ok_lib_and_rlib = parse_stage1_speculative_eligibility(
+            &s(&[
+                "--crate-type=lib,rlib",
+                "--emit=dep-info,metadata,link",
+                "--out-dir=target/deps",
+            ]),
+            cwd,
+        );
+        assert!(ok_lib_and_rlib.is_some());
+
+        // Rejects bin, proc-macro, cdylib, mixed cdylib+rlib, dylib, staticlib.
+        for ct in ["bin", "proc-macro", "cdylib", "cdylib,rlib", "dylib", "staticlib"] {
+            assert_eq!(
+                parse_stage1_speculative_eligibility(
+                    &s(&[
+                        "--crate-type",
+                        ct,
+                        "--emit=dep-info,metadata,link",
+                        "--out-dir=target/deps",
+                    ]),
+                    cwd,
+                ),
+                None,
+                "crate-type={ct} must be rejected"
+            );
+        }
+
+        // Rejects --test, -o, attached -ofoo.
+        for bad_flag in [
+            &["--crate-type=lib", "--emit=dep-info,metadata,link", "--out-dir=d", "--test"][..],
+            &["--crate-type=lib", "--emit=dep-info,metadata,link", "--out-dir=d", "-o", "out.rlib"],
+            &["--crate-type=lib", "--emit=dep-info,metadata,link", "--out-dir=d", "-oout.rlib"],
+        ] {
+            assert_eq!(
+                parse_stage1_speculative_eligibility(&s(bad_flag), cwd),
+                None,
+                "flag set {bad_flag:?} must be rejected"
+            );
+        }
+
+        // Rejects missing emit kinds or explicit emit=path.
+        for bad_emit in [
+            "dep-info,metadata",
+            "metadata,link",
+            "dep-info,link",
+            "dep-info,metadata=foo.rmeta,link",
+        ] {
+            assert_eq!(
+                parse_stage1_speculative_eligibility(
+                    &s(&[
+                        "--crate-type=lib",
+                        "--emit",
+                        bad_emit,
+                        "--out-dir=target/deps",
+                    ]),
+                    cwd,
+                ),
+                None,
+                "emit={bad_emit} must be rejected"
+            );
+        }
+
+        // Rejects missing --out-dir and unsafe -l names.
+        assert_eq!(
+            parse_stage1_speculative_eligibility(
+                &s(&["--crate-type=lib", "--emit=dep-info,metadata,link"]),
+                cwd,
+            ),
+            None
+        );
+        assert_eq!(
+            parse_stage1_speculative_eligibility(
+                &s(&[
+                    "--crate-type=lib",
+                    "--emit=dep-info,metadata,link",
+                    "--out-dir=target/deps",
+                    "-l",
+                    "static=../evil",
+                ]),
+                cwd,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn dep_info_references_out_dir_detects_out_dir_paths_and_env_dep() {
+        let out_norm = Path::new("/ws/target/debug/build/jemalloc-abc/out");
+        let out_canon = Path::new("/real/ws/target/debug/build/jemalloc-abc/out");
+
+        // Clean dep-info (including /out2 sibling) must not trigger.
+        let clean = b"/ws/target/debug/deps/libjemalloc_sys.rmeta: src/lib.rs /ws/target/debug/build/jemalloc-abc/out2/extra.rs\n\nsrc/lib.rs:\n# env-dep:CARGO_PKG_NAME=tikv-jemalloc-sys\n";
+        assert!(!dep_info_references_out_dir(clean, out_norm, out_canon));
+
+        // # env-dep:OUT_DIR= must trigger.
+        let env_dep = b"/ws/target/debug/deps/libjemalloc_sys.rmeta: src/lib.rs\n# env-dep:OUT_DIR=/ws/target/debug/build/jemalloc-abc/out\n";
+        assert!(dep_info_references_out_dir(env_dep, out_norm, out_canon));
+
+        // Dep path inside out_norm must trigger.
+        let direct_out = b"/ws/target/debug/deps/libjemalloc_sys.rmeta: src/lib.rs /ws/target/debug/build/jemalloc-abc/out/bindings.rs\n";
+        assert!(dep_info_references_out_dir(direct_out, out_norm, out_canon));
+
+        // Escaped space path inside out_norm must trigger.
+        let space_out_norm = Path::new("/ws/my out/build/out");
+        let space_out_canon = Path::new("/real/my out/build/out");
+        let escaped_space = b"/ws/deps/libfoo.rmeta: /ws/my\\ out/build/out/gen.rs\n";
+        assert!(dep_info_references_out_dir(
+            escaped_space,
+            space_out_norm,
+            space_out_canon
+        ));
+
+        // Phony rule target with trailing colon inside canonical_out_dir must trigger.
+        let phony_canon = b"/ws/target/debug/deps/libjemalloc_sys.rmeta: src/lib.rs\n/real/ws/target/debug/build/jemalloc-abc/out/gen.rs:\n";
+        assert!(dep_info_references_out_dir(phony_canon, out_norm, out_canon));
+    }
+
+    #[test]
+    fn rewrite_stage1_native_search_args_rewrites_out_dir_only() {
+        let cwd = Path::new("/ws");
+        let out_norm = Path::new("/ws/target/debug/build/jemalloc-abc/out");
+        let out_canon = Path::new("/real/ws/target/debug/build/jemalloc-abc/out");
+        let fake_native = Path::new("/ws/target/debug/deps/.shardc-spec-s1-123/fake_native");
+        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+
+        let args = s(&[
+            "-L",
+            "native=target/debug/build/jemalloc-abc/out/build/lib",
+            "-Lall=/real/ws/target/debug/build/jemalloc-abc/out/lib",
+            "-L",
+            "/ws/target/debug/build/jemalloc-abc/out",
+            "-L",
+            "dependency=/ws/target/debug/build/jemalloc-abc/out/deps",
+            "-Lcrate=/ws/target/debug/build/jemalloc-abc/out",
+            "-Lframework=/ws/target/debug/build/jemalloc-abc/out",
+            "-L",
+            "native=/ws/target/debug/build/jemalloc-abc/out2/lib",
+            "--",
+            "-L",
+            "native=/ws/target/debug/build/jemalloc-abc/out/after_dd",
+        ]);
+
+        let rewritten =
+            rewrite_stage1_native_search_args(&args, cwd, out_norm, out_canon, fake_native);
+        assert_eq!(
+            rewritten,
+            s(&[
+                "-L",
+                "native=/ws/target/debug/deps/.shardc-spec-s1-123/fake_native",
+                "-Lnative=/ws/target/debug/deps/.shardc-spec-s1-123/fake_native",
+                "-L",
+                "native=/ws/target/debug/deps/.shardc-spec-s1-123/fake_native",
+                "-L",
+                "dependency=/ws/target/debug/build/jemalloc-abc/out/deps",
+                "-Lcrate=/ws/target/debug/build/jemalloc-abc/out",
+                "-Lframework=/ws/target/debug/build/jemalloc-abc/out",
+                "-L",
+                "native=/ws/target/debug/build/jemalloc-abc/out2/lib",
+                "--",
+                "-L",
+                "native=/ws/target/debug/build/jemalloc-abc/out/after_dd",
+            ])
+        );
+    }
+
+    #[test]
+    fn can_skip_unused_out_dir_rejects_non_libc_externs_and_proc_macro() {
+        use crate::client::classify::{CrateTimeKind, DirectExtern, RemoteLinkKind};
+        use crate::client::env::CollectedEnvResult;
+
+        let base_classified = ClassifiedRemote {
+            input_rs_abs: PathBuf::from("/pkg/src/lib.rs"),
+            input_rs_arg_idx: 0,
+            input_rs_is_relative: true,
+            client_out_dir: PathBuf::from("/target/debug/deps"),
+            derived_target_root: None,
+            cargo_target_dir: None,
+            target_triple: None,
+            crate_name: Some("tikv_jemalloc_sys".to_string()),
+            opt_level: "0".to_string(),
+            split_debuginfo: None,
+            is_metadata_only: false,
+            is_proc_macro_crate: false,
+            crate_time_kind: CrateTimeKind::Lib,
+            remote_link_kind: RemoteLinkKind::None,
+            json_artifacts_requested: false,
+            direct_externs: Vec::new(),
+            dep_search_dirs: Vec::new(),
+            native_search_dirs: Vec::new(),
+            verbatim_static_files: Vec::new(),
+            cli_native_libs: Vec::new(),
+            external_native_search_dirs: Vec::new(),
+            external_framework_search_dirs: Vec::new(),
+            requires_external_native_linking: false,
+            has_user_src_remap: false,
+            has_any_user_remap_prefix: false,
+            debuginfo_enabled: false,
+            linker_plugin_lto: false,
+            transparent_thinlto_eligible_args: false,
+            extra_filename: None,
+            normalized_args: vec!["src/lib.rs".to_string()],
+        };
+        let clean_env = CollectedEnvResult {
+            rs_scan_completed: true,
+            ..Default::default()
+        };
+
+        // 1. Empty direct_externs -> true.
+        assert!(can_skip_unused_out_dir(&base_classified, &clean_env));
+
+        // 2. libc-only direct_externs -> true.
+        let mut with_libc = base_classified.clone();
+        with_libc.direct_externs.push(DirectExtern {
+            arg_idx: 1,
+            attached_eq: false,
+            prefix_with_eq: "--extern".to_string(),
+            crate_name: "libc".to_string(),
+            path: PathBuf::from("/target/debug/deps/liblibc.rlib"),
+        });
+        assert!(can_skip_unused_out_dir(&with_libc, &clean_env));
+
+        // 3. Non-libc direct_extern (e.g. tonic) -> false.
+        let mut with_tonic = with_libc.clone();
+        with_tonic.direct_externs.push(DirectExtern {
+            arg_idx: 2,
+            attached_eq: false,
+            prefix_with_eq: "--extern".to_string(),
+            crate_name: "tonic".to_string(),
+            path: PathBuf::from("/target/debug/deps/libtonic.rlib"),
+        });
+        assert!(!can_skip_unused_out_dir(&with_tonic, &clean_env));
+
+        // 4. is_proc_macro_crate == true -> false.
+        let mut proc_macro = base_classified;
+        proc_macro.is_proc_macro_crate = true;
+        assert!(!can_skip_unused_out_dir(&proc_macro, &clean_env));
+    }
+
+    #[test]
+    fn parse_stage1_speculative_eligibility_rejects_split_debuginfo_packed_and_unpacked() {
+        let cwd = Path::new("/ws/crate");
+        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+
+        for flag_pair in [
+            &["-C", "split-debuginfo=packed"][..],
+            &["-C", "split-debuginfo=unpacked"],
+            &["-C", "split_debuginfo=packed"],
+            &["-C", "split_debuginfo=unpacked"],
+            &["-Csplit-debuginfo=packed"],
+            &["-Csplit-debuginfo=unpacked"],
+            &["--codegen", "split-debuginfo=packed"],
+            &["--codegen", "split-debuginfo=unpacked"],
+            &["--codegen=split-debuginfo=packed"],
+            &["--codegen=split-debuginfo=unpacked"],
+            &["--codegen=split_debuginfo=unpacked"],
+        ] {
+            let mut args = s(&[
+                "--crate-type=lib",
+                "--emit=dep-info,metadata,link",
+                "--out-dir=target/deps",
+            ]);
+            args.extend(s(flag_pair));
+            assert_eq!(
+                parse_stage1_speculative_eligibility(&args, cwd),
+                None,
+                "split-debuginfo flag {flag_pair:?} must be rejected"
+            );
+        }
+
+        // -C split-debuginfo=off is still eligible.
+        assert!(
+            parse_stage1_speculative_eligibility(
+                &s(&[
+                    "--crate-type=lib",
+                    "--emit=dep-info,metadata,link",
+                    "--out-dir=target/deps",
+                    "-C",
+                    "split-debuginfo=off",
+                ]),
+                cwd,
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn parse_stage1_speculative_eligibility_allows_linux_unpacked_with_debuginfo() {
+        let cwd = Path::new("/ws/crate");
+        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+
+        let linux_unpacked = parse_stage1_speculative_eligibility(
+            &s(&[
+                "--crate-type=lib",
+                "--emit=dep-info,metadata,link",
+                "--out-dir=target/release/deps",
+                "--target=x86_64-unknown-linux-gnu",
+                "-C",
+                "debuginfo=line-tables-only",
+                "-C",
+                "split-debuginfo=unpacked",
+            ]),
+            cwd,
+        )
+        .expect("Linux debuginfo + split-debuginfo=unpacked must be eligible");
+        assert!(
+            linux_unpacked.emit_remap_override.is_some(),
+            "Linux unpacked must populate emit_remap_override"
+        );
+
+        assert_eq!(
+            parse_stage1_speculative_eligibility(
+                &s(&[
+                    "--crate-type=lib",
+                    "--emit=dep-info,metadata,link",
+                    "--out-dir=target/release/deps",
+                    "--target=aarch64-apple-darwin",
+                    "-g",
+                    "-C",
+                    "split-debuginfo=unpacked",
+                ]),
+                cwd,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn stage1_tikv_jemalloc_sys_exact_args_classify_remote_eligible() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cwd = tmp.path();
+        let real_out_dir = cwd.join("target/release/build/tikv-jemalloc-sys/75a1a3c7a67716ec/out");
+        let bs_out_dir = cwd.join("target/release/build/tikv-jemalloc-sys/8e1248560920c151/out");
+        let libc_rmeta = cwd.join("target/release/build/libc/637236424f45e572/out/liblibc-637236424f45e572.rmeta");
+        let lib_rs = cwd.join("src/lib.rs");
+        std::fs::create_dir_all(&real_out_dir).unwrap();
+        std::fs::create_dir_all(libc_rmeta.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(lib_rs.parent().unwrap()).unwrap();
+        std::fs::write(&libc_rmeta, b"dummy").unwrap();
+        std::fs::write(&lib_rs, b"pub fn f() {}\n").unwrap();
+
+        let raw_args: Vec<String> = vec![
+            "--crate-name".into(), "tikv_jemalloc_sys".into(),
+            "--edition=2018".into(),
+            lib_rs.to_string_lossy().into_owned(),
+            "--error-format=json".into(),
+            "--json=diagnostic-rendered-ansi,artifacts,future-incompat,unused-externs-silent".into(),
+            "--crate-type".into(), "lib".into(),
+            "--emit=dep-info,metadata,link".into(),
+            "-Z".into(), "embed-metadata=no".into(),
+            "-C".into(), "opt-level=s".into(),
+            "-C".into(), "linker-plugin-lto".into(),
+            "-C".into(), "codegen-units=1".into(),
+            "-C".into(), "debuginfo=line-tables-only".into(),
+            "-C".into(), "split-debuginfo=unpacked".into(),
+            "-C".into(), "metadata=9f357fe5e1730a9b".into(),
+            "-C".into(), "extra-filename=-75a1a3c7a67716ec".into(),
+            "--out-dir".into(), real_out_dir.to_string_lossy().into_owned(),
+            "-C".into(), "linker=clang".into(),
+            "--extern".into(), format!("libc={}", libc_rmeta.display()),
+            "--cap-lints".into(), "warn".into(),
+            "-C".into(), "link-arg=-fuse-ld=mold".into(),
+            "--force-warn=unused_crate_dependencies".into(),
+            "-L".into(), format!("native={}/build/lib", bs_out_dir.display()),
+            "-l".into(), "static=jemalloc_pic".into(),
+            "-C".into(), "link-arg=-pthread".into(),
+            "--cfg".into(), "prefixed".into(),
+        ];
+
+        let elig = parse_stage1_speculative_eligibility(&raw_args, cwd)
+            .expect("tikv_jemalloc_sys exact args must be Stage 1 eligible");
+        assert!(elig.json_artifacts_requested);
+        assert_eq!(elig.static_lib_filenames, vec!["libjemalloc_pic.a"]);
+        assert!(elig.emit_remap_override.is_some());
+
+        let stage1_tmp = tempfile::Builder::new()
+            .prefix(".shardc-spec-s1-")
+            .tempdir_in(&elig.real_out_dir)
+            .unwrap();
+        let temp_out_dir = stage1_tmp.path().join("out");
+        let fake_native_dir = stage1_tmp.path().join("fake_native");
+        std::fs::create_dir_all(&temp_out_dir).unwrap();
+        std::fs::create_dir_all(&fake_native_dir).unwrap();
+        std::fs::write(fake_native_dir.join("libjemalloc_pic.a"), b"!<arch>\n").unwrap();
+
+        let staged = rewrite_args_for_staging_out_dir(&raw_args, cwd, &temp_out_dir).unwrap();
+        let stage1_args = rewrite_stage1_native_search_args(
+            &staged,
+            cwd,
+            &bs_out_dir,
+            &bs_out_dir,
+            &fake_native_dir,
+        );
+        let empty_out_dir = stage1_tmp.path().join("empty_out");
+        std::fs::create_dir_all(&empty_out_dir).unwrap();
+        let target_root = crate::client::classify::derive_target_root_from_out_dir(&elig.real_out_dir);
+        let cls = crate::client::classify::classify_rustc_args(
+            &stage1_args,
+            cwd,
+            Some(cwd),
+            Some(&empty_out_dir),
+            target_root.as_deref(),
+            &[],
+        );
+        match cls {
+            crate::client::classify::Classification::RemoteEligible(c) => {
+                assert!(!c.is_metadata_only, "Stage 1 must keep link emit for optimized MIR");
+            }
+            other => panic!("expected RemoteEligible for Stage 1 tikv_jemalloc_sys, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dep_info_references_out_dir_detects_canonical_shardc_out() {
+        let out_norm = Path::new("/ws/target/debug/build/jemalloc-abc/out");
+        let out_canon = Path::new("/real/ws/target/debug/build/jemalloc-abc/out");
+
+        let shardc_out =
+            b"/ws/target/debug/deps/libjemalloc_sys.rmeta: src/lib.rs /__shardc__/out/gen.rs\n";
+        assert!(dep_info_references_out_dir(shardc_out, out_norm, out_canon));
+
+        let shardc_out_phony = b"/__shardc__/out/gen.rs:\n";
+        assert!(dep_info_references_out_dir(
+            shardc_out_phony,
+            out_norm,
+            out_canon
+        ));
+    }
+
+    #[test]
+    fn stage1_rmeta_stub_digest_extraction_preserves_real_digest() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let stub_path = dir.path().join("libjemalloc_sys.rmeta");
+        let expected_digest =
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string();
+        let meta = crate::stub::StubMetadata {
+            digest: expected_digest.clone(),
+            size_bytes: 123456,
+            is_executable: false,
+            artifact_kind: crate::stub::StubArtifactKind::Rmeta,
+            linked_glibc: None,
+        };
+        crate::stub::write_stub_atomic(&stub_path, &meta).expect("write_stub_atomic");
+        assert_eq!(
+            std::fs::metadata(&stub_path).expect("metadata").len(),
+            crate::stub::STUB_FILE_LEN as u64
+        );
+
+        let stub_hash = DagStore::hash_file(&stub_path).expect("hash_file");
+        assert_ne!(stub_hash, expected_digest);
+
+        let read_back = crate::stub::read_stub_file(&stub_path)
+            .expect("read_stub_file")
+            .expect("should decode stub");
+        assert_eq!(read_back.digest, expected_digest);
+    }
+
+    #[test]
+    fn fast_rmeta_disabled_when_env_zero_or_build_id_missing() {
+        let mut env = HashMap::new();
+        assert!(!fast_rmeta_disabled_by_env(&env));
+        assert!(should_disable_fast_rmeta(&env));
+
+        env.insert("SHARDC_BUILD_ID".to_string(), "   ".to_string());
+        assert!(should_disable_fast_rmeta(&env));
+
+        env.insert("SHARDC_BUILD_ID".to_string(), "bld-123".to_string());
+        assert!(!should_disable_fast_rmeta(&env));
+
+        for falsy in ["0", "false", "FALSE", "no", "NO", "off", "Off", " 0 "] {
+            env.insert("SHARDC_FAST_RMETA".to_string(), falsy.to_string());
+            assert!(
+                fast_rmeta_disabled_by_env(&env),
+                "expected {falsy:?} to disable fast-rmeta"
+            );
+            assert!(should_disable_fast_rmeta(&env));
+        }
+
+        for enabled in ["1", "true", "yes", ""] {
+            env.insert("SHARDC_FAST_RMETA".to_string(), enabled.to_string());
+            assert!(
+                !fast_rmeta_disabled_by_env(&env),
+                "expected {enabled:?} to keep fast-rmeta enabled"
+            );
+            assert!(!should_disable_fast_rmeta(&env));
+        }
+    }
+
+    #[test]
+    fn fast_rmeta_mismatch_overwrites_rmeta_only_when_pipelined_emitted() {
+        let tmp = TempDir::new().unwrap();
+        let src_root = tmp.path().join("src");
+        let emit_root = tmp.path().join("emit");
+        fs::create_dir_all(&src_root).unwrap();
+        fs::create_dir_all(&emit_root).unwrap();
+
+        let dag_store = DagStore::new(tmp.path().join("dag"));
+        let fast_rmeta_bytes = b"speculative-fast-rmeta".to_vec();
+        let stock_rmeta_bytes = b"canonical-stock-rmeta".to_vec();
+        let stock_rlib_bytes = b"canonical-stock-rlib".to_vec();
+
+        let fast_digest = blake3::hash(&fast_rmeta_bytes).to_hex().to_string();
+        let stock_rmeta_digest = blake3::hash(&stock_rmeta_bytes).to_hex().to_string();
+        let stock_rlib_digest = blake3::hash(&stock_rlib_bytes).to_hex().to_string();
+
+        let rmeta_emit_path = emit_root.join("libmismatched.rmeta");
+        fs::write(&rmeta_emit_path, &fast_rmeta_bytes).unwrap();
+        let pipelined_emitted = EmittedPipelinedMetadata {
+            rel_path: PathBuf::from("libmismatched.rmeta"),
+            digest: fast_digest,
+            rewritten_artifact_path: rmeta_emit_path.display().to_string(),
+            local_fallback_remap_args: Vec::new(),
+            forced_split_debuginfo: None,
+            stripped_user_remap_prefixes: Vec::new(),
+        };
+
+        let mut output_blobs = HashMap::new();
+        output_blobs.insert(stock_rmeta_digest.clone(), stock_rmeta_bytes.clone());
+        output_blobs.insert(stock_rlib_digest.clone(), stock_rlib_bytes.clone());
+
+        let mapping = PathMapping {
+            src_root: src_root.clone(),
+            out_dir_root: None,
+            emit_root: emit_root.clone(),
+            dep_dirs: Vec::new(),
+            native_dirs: Vec::new(),
+            canonical_manifest_dir: None,
+            canonical_ws_root: None,
+            ws_manifest_host_path: None,
+            clippy_conf_root: None,
+            synthetic_clippy_conf_dir: None,
+            emit_renames: Vec::new(),
+        };
+        let client_env = HashMap::new();
+
+        let make_remote_res = || {
+            Ok(RemoteDaemonOutcome::Completed {
+                result: ActionResult {
+                    exit_code: 0,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    outputs: vec![
+                        OutputFile {
+                            rel_path: "libmismatched.rmeta".to_string(),
+                            digest: stock_rmeta_digest.clone(),
+                            size_bytes: stock_rmeta_bytes.len() as u64,
+                            is_executable: false,
+                        },
+                        OutputFile {
+                            rel_path: "libmismatched.rlib".to_string(),
+                            digest: stock_rlib_digest.clone(),
+                            size_bytes: stock_rlib_bytes.len() as u64,
+                            is_executable: false,
+                        },
+                    ],
+                    linked_glibc: None,
+                    orig_compile_ms: 0,
+                    orig_worker_speed_score: 0.0,
+                    embeds_canonical_src_path: false,
+                    embeds_canonical_out_path: false,
+                },
+                output_blobs: output_blobs.clone(),
+                staged_output_files: HashMap::new(),
+                cas_pinned_digests: HashSet::new(),
+                uds_claim_guard: None,
+                from_action_cache: false,
+                was_sharded: false,
+                cas_retained: false,
+                stats: Default::default(),
+                disk_skipped_rel_paths: HashSet::new(),
+                fast_rmeta_mismatch: true,
+            })
+        };
+
+        // 1. When pipelined_emitted is None (deferred), fast_rmeta_mismatch stays false.
+        let deferred = try_finalize_remote(
+            make_remote_res(),
+            &mapping,
+            Some(&src_root),
+            &src_root,
+            &client_env,
+            &dag_store,
+            &[],
+            &[],
+            None,
+            false,
+            false,
+            None,
+            false,
+            false,
+            false,
+            false,
+            false,
+            None,
+            None,
+            false,
+            false,
+            &HashMap::new(),
+            None,
+            None,
+        );
+        match deferred {
+            FinalizeRemoteOutcome::Completed {
+                output,
+                fast_rmeta_mismatch,
+                ..
+            } => {
+                assert_eq!(output.exit_code, 0);
+                assert!(!fast_rmeta_mismatch);
+                assert_eq!(fs::read(&rmeta_emit_path).unwrap(), stock_rmeta_bytes);
+            }
+            _ => panic!("expected Completed when deferred"),
+        }
+
+        // 2. When pipelined_emitted is Some, .rmeta is overwritten with stock and mismatch is true.
+        fs::write(&rmeta_emit_path, &fast_rmeta_bytes).unwrap();
+        let emitted = try_finalize_remote(
+            make_remote_res(),
+            &mapping,
+            Some(&src_root),
+            &src_root,
+            &client_env,
+            &dag_store,
+            &[],
+            &[],
+            Some(&pipelined_emitted),
+            false,
+            false,
+            None,
+            false,
+            false,
+            false,
+            false,
+            false,
+            None,
+            None,
+            false,
+            false,
+            &HashMap::new(),
+            None,
+            None,
+        );
+        match emitted {
+            FinalizeRemoteOutcome::Completed {
+                output,
+                fast_rmeta_mismatch,
+                ..
+            } => {
+                assert_eq!(output.exit_code, 0);
+                assert!(fast_rmeta_mismatch);
+                assert_eq!(fs::read(&rmeta_emit_path).unwrap(), stock_rmeta_bytes);
+            }
+            _ => panic!("expected Completed when pipelined_emitted is Some"),
+        }
     }
 }

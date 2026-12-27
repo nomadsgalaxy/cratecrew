@@ -24,6 +24,7 @@ pub(crate) const MAX_LOOKUP_INPUT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 pub struct CollectOptions {
     pub use_tree_bundles: bool,
     pub out_dir_hygiene: bool,
+    pub skip_unused_out_dir: bool,
 }
 
 impl Default for CollectOptions {
@@ -31,6 +32,7 @@ impl Default for CollectOptions {
         Self {
             use_tree_bundles: false,
             out_dir_hygiene: true,
+            skip_unused_out_dir: false,
         }
     }
 }
@@ -1205,6 +1207,27 @@ fn build_out_dir_tree_exclusions(
     }
 }
 
+fn cli_args_reference_out_dir(odir: &Path, classified: &ClassifiedRemote) -> bool {
+    let canonical_out_prefix = format!("{}/out", crate::proto::CANONICAL_PREFIX);
+    let odir_norm = lexical_normalize(odir);
+    let odir_norm_str = odir_norm.to_string_lossy();
+    let odir_canon_str = crate::platform::canonicalize_clean(&odir_norm)
+        .ok()
+        .map(|p| p.to_string_lossy().into_owned());
+
+    iter_cli_path_tokens(&classified.normalized_args)
+        .into_iter()
+        .any(|tok| {
+        tok.contains(&canonical_out_prefix)
+            || (!odir_norm_str.is_empty()
+                && odir_norm_str != "/"
+                && tok.contains(odir_norm_str.as_ref()))
+            || odir_canon_str
+                .as_deref()
+                .is_some_and(|c| !c.is_empty() && c != "/" && tok.contains(c))
+    })
+}
+
 fn extract_native_dir_cli_referenced_files(
     dir: &SearchDir,
     classified: &ClassifiedRemote,
@@ -1277,6 +1300,48 @@ fn native_dir_entry_allowed(
         .any(|v| v.eq_ignore_ascii_case(filename));
     let is_cli_ref = out_dir_hygiene && cli_ref_files.contains(filename);
     is_archive_ext || is_verbatim || is_cli_ref
+}
+
+/// Returns `true` when `dir` is a transitive `-L native=<other_crate_out_dir>` search path
+/// propagated by Cargo to a non-linking `lib`/`rlib` crate that does not request any native
+/// libraries on its CLI (`-l ...`, verbatim static files, or `-C link-arg=` file refs) and
+/// does not own `dir` under its own `OUT_DIR`.
+///
+/// Skipping these unused archives prevents hashing/uploading transitive static libraries
+/// into pure-Rust `.rlib` action keys (and ensures Run 1A speculative `build.rs` builds and
+/// Run 1D cached `build.rs` builds produce identical `input_manifest`s for downstream crates).
+fn can_skip_transitive_native_search_dir(
+    dir: &SearchDir,
+    classified: &ClassifiedRemote,
+    out_dir_env_norm: Option<&Path>,
+    out_dir_hygiene: bool,
+) -> bool {
+    if !out_dir_hygiene {
+        return false;
+    }
+    if classified.remote_link_kind != crate::client::classify::RemoteLinkKind::None {
+        return false;
+    }
+    if !classified.cli_native_libs.is_empty() || !classified.verbatim_static_files.is_empty() {
+        return false;
+    }
+    if !extract_native_dir_cli_referenced_files(dir, classified).is_empty() {
+        return false;
+    }
+    if let Some(own_out_dir) = out_dir_env_norm {
+        let dir_norm = lexical_normalize(&dir.path);
+        if dir_norm.starts_with(own_out_dir) {
+            return false;
+        }
+        if let (Ok(dir_c), Ok(out_c)) = (
+            crate::platform::canonicalize_clean(&dir.path),
+            crate::platform::canonicalize_clean(own_out_dir),
+        ) && dir_c.starts_with(&out_c)
+        {
+            return false;
+        }
+    }
+    true
 }
 
 /// Collects and sorts all allowed regular files in `dir` for deterministic emission.
@@ -1402,6 +1467,7 @@ pub fn collect_cargo_inputs_with_mode(
         CollectOptions {
             use_tree_bundles,
             out_dir_hygiene: true,
+            skip_unused_out_dir: false,
         },
     )
 }
@@ -1580,54 +1646,60 @@ pub fn try_collect_cargo_inputs_with_options(
                     classified,
                     options.out_dir_hygiene,
                 );
-                let portable = crate::generated_paths::portable_out_dir(odir, &client_src_root)
-                    .map_err(|_| InputCollectionError::IoError)?;
-                let odir = portable.as_deref().unwrap_or(odir);
-                if bundle_dirs {
-                    let out_max_bytes = max_source_bytes.saturating_sub(src_file_bytes);
-                    let packed = crate::tree_bundle::pack_directory(
-                        odir,
-                        &out_exclusions,
-                        None,
-                        out_max_bytes,
-                    )
-                    .map_err(|_| InputCollectionError::IoError)?
-                    .ok_or(InputCollectionError::OutDirBudgetExceeded)?;
-                    if packed.entry_count > 0 {
-                        let byte_len = packed.bytes.len() as u64;
-                        blob_bytes
-                            .entry(packed.digest.clone())
-                            .or_insert(packed.bytes);
-                        tree_bundle_specs
-                            .entry(packed.digest.clone())
-                            .or_insert(TreeBundleSpec {
-                                root: odir.to_path_buf(),
-                                exclusions: out_exclusions,
-                                max_bytes: out_max_bytes,
-                                byte_len,
+                let skip_out_dir = options.out_dir_hygiene
+                    && options.skip_unused_out_dir
+                    && out_exclusions.keep_rel_paths.is_empty()
+                    && !cli_args_reference_out_dir(odir, classified);
+                if !skip_out_dir {
+                    let portable = crate::generated_paths::portable_out_dir(odir, &client_src_root)
+                        .map_err(|_| InputCollectionError::IoError)?;
+                    let odir = portable.as_deref().unwrap_or(odir);
+                    if bundle_dirs {
+                        let out_max_bytes = max_source_bytes.saturating_sub(src_file_bytes);
+                        let packed = crate::tree_bundle::pack_directory(
+                            odir,
+                            &out_exclusions,
+                            None,
+                            out_max_bytes,
+                        )
+                        .map_err(|_| InputCollectionError::IoError)?
+                        .ok_or(InputCollectionError::OutDirBudgetExceeded)?;
+                        if packed.entry_count > 0 {
+                            let byte_len = packed.bytes.len() as u64;
+                            blob_bytes
+                                .entry(packed.digest.clone())
+                                .or_insert(packed.bytes);
+                            tree_bundle_specs
+                                .entry(packed.digest.clone())
+                                .or_insert(TreeBundleSpec {
+                                    root: odir.to_path_buf(),
+                                    exclusions: out_exclusions,
+                                    max_bytes: out_max_bytes,
+                                    byte_len,
+                                });
+                            input_manifest.push(InputFile {
+                                canonical_path: "out".to_string(),
+                                kind: InputKind::TreeBundle as i32,
+                                is_executable: false,
+                                digest: packed.digest,
+                                symlink_target: String::new(),
                             });
-                        input_manifest.push(InputFile {
-                            canonical_path: "out".to_string(),
-                            kind: InputKind::TreeBundle as i32,
-                            is_executable: false,
-                            digest: packed.digest,
-                            symlink_target: String::new(),
-                        });
+                        }
+                    } else {
+                        walk_source_tree(
+                            odir,
+                            "out",
+                            |e| crate::tree_bundle::tree_dir_allowed(odir, e, &out_exclusions),
+                            Some(&out_exclusions),
+                            None,
+                            &mut source_bytes,
+                            max_source_bytes,
+                            &mut input_manifest,
+                            &mut blob_bytes,
+                            &mut blob_paths,
+                        )
+                        .map_err(|e| e.into_input_error(InputCollectionError::OutDirBudgetExceeded))?;
                     }
-                } else {
-                    walk_source_tree(
-                        odir,
-                        "out",
-                        |e| crate::tree_bundle::tree_dir_allowed(odir, e, &out_exclusions),
-                        Some(&out_exclusions),
-                        None,
-                        &mut source_bytes,
-                        max_source_bytes,
-                        &mut input_manifest,
-                        &mut blob_bytes,
-                        &mut blob_paths,
-                    )
-                    .map_err(|e| e.into_input_error(InputCollectionError::OutDirBudgetExceeded))?;
                 }
             }
             Ok(_) => {}
@@ -1668,6 +1740,14 @@ pub fn try_collect_cargo_inputs_with_options(
         .or_else(|| crate::toolchain::native_host_default_target_triple())
         .unwrap_or("");
     for dir in &classified.native_search_dirs {
+        if can_skip_transitive_native_search_dir(
+            dir,
+            classified,
+            out_dir_env_norm.as_deref(),
+            options.out_dir_hygiene,
+        ) {
+            continue;
+        }
         let dir_entries =
             collect_allowed_native_dir_entries(dir, classified, options.out_dir_hygiene)?;
         if dir_entries.is_empty() {
@@ -1770,6 +1850,7 @@ pub async fn collect_cargo_inputs_with_daemon_mode(
         CollectOptions {
             use_tree_bundles,
             out_dir_hygiene: true,
+            skip_unused_out_dir: false,
         },
     )
     .await
@@ -1935,46 +2016,52 @@ pub async fn try_collect_cargo_inputs_with_daemon_options(
                     classified,
                     options.out_dir_hygiene,
                 );
-                let portable = crate::generated_paths::portable_out_dir(odir, &client_src_root)
-                    .map_err(|_| InputCollectionError::IoError)?;
-                let odir = portable.as_deref().unwrap_or(odir);
-                if bundle_dirs {
-                    let out_max_bytes = max_source_bytes.saturating_sub(src_file_bytes);
-                    let packed = daemon
-                        .pack_tree_bundle(odir, &out_exclusions, None, out_max_bytes)
-                        .await
-                        .map_err(|_| InputCollectionError::IoError)?
-                        .ok_or(InputCollectionError::OutDirBudgetExceeded)?;
-                    if packed.entry_count > 0 {
-                        tree_bundle_specs
-                            .entry(packed.digest.clone())
-                            .or_insert(TreeBundleSpec {
-                                root: odir.to_path_buf(),
-                                exclusions: out_exclusions,
-                                max_bytes: out_max_bytes,
-                                byte_len: packed.byte_len,
+                let skip_out_dir = options.out_dir_hygiene
+                    && options.skip_unused_out_dir
+                    && out_exclusions.keep_rel_paths.is_empty()
+                    && !cli_args_reference_out_dir(odir, classified);
+                if !skip_out_dir {
+                    let portable = crate::generated_paths::portable_out_dir(odir, &client_src_root)
+                        .map_err(|_| InputCollectionError::IoError)?;
+                    let odir = portable.as_deref().unwrap_or(odir);
+                    if bundle_dirs {
+                        let out_max_bytes = max_source_bytes.saturating_sub(src_file_bytes);
+                        let packed = daemon
+                            .pack_tree_bundle(odir, &out_exclusions, None, out_max_bytes)
+                            .await
+                            .map_err(|_| InputCollectionError::IoError)?
+                            .ok_or(InputCollectionError::OutDirBudgetExceeded)?;
+                        if packed.entry_count > 0 {
+                            tree_bundle_specs
+                                .entry(packed.digest.clone())
+                                .or_insert(TreeBundleSpec {
+                                    root: odir.to_path_buf(),
+                                    exclusions: out_exclusions,
+                                    max_bytes: out_max_bytes,
+                                    byte_len: packed.byte_len,
+                                });
+                            input_manifest.push(InputFile {
+                                canonical_path: "out".to_string(),
+                                kind: InputKind::TreeBundle as i32,
+                                is_executable: false,
+                                digest: packed.digest,
+                                symlink_target: String::new(),
                             });
-                        input_manifest.push(InputFile {
-                            canonical_path: "out".to_string(),
-                            kind: InputKind::TreeBundle as i32,
-                            is_executable: false,
-                            digest: packed.digest,
-                            symlink_target: String::new(),
-                        });
+                        }
+                    } else {
+                        walk_source_tree_pending(
+                            odir,
+                            "out",
+                            |e| crate::tree_bundle::tree_dir_allowed(odir, e, &out_exclusions),
+                            Some(&out_exclusions),
+                            None,
+                            &mut source_bytes,
+                            max_source_bytes,
+                            &mut input_manifest,
+                            &mut pending_files,
+                        )
+                        .map_err(|e| e.into_input_error(InputCollectionError::OutDirBudgetExceeded))?;
                     }
-                } else {
-                    walk_source_tree_pending(
-                        odir,
-                        "out",
-                        |e| crate::tree_bundle::tree_dir_allowed(odir, e, &out_exclusions),
-                        Some(&out_exclusions),
-                        None,
-                        &mut source_bytes,
-                        max_source_bytes,
-                        &mut input_manifest,
-                        &mut pending_files,
-                    )
-                    .map_err(|e| e.into_input_error(InputCollectionError::OutDirBudgetExceeded))?;
                 }
             }
             Ok(_) => {}
@@ -1989,6 +2076,14 @@ pub async fn try_collect_cargo_inputs_with_daemon_options(
         .or_else(|| crate::toolchain::native_host_default_target_triple())
         .unwrap_or("");
     for dir in &classified.native_search_dirs {
+        if can_skip_transitive_native_search_dir(
+            dir,
+            classified,
+            out_dir_env_norm.as_deref(),
+            options.out_dir_hygiene,
+        ) {
+            continue;
+        }
         let dir_entries =
             collect_allowed_native_dir_entries(dir, classified, options.out_dir_hygiene)?;
         if dir_entries.is_empty() {
@@ -2242,6 +2337,8 @@ pub fn append_in_target_native_so_stubs_sync(
     Ok(())
 }
 
+const MAX_GIT_CHECKOUT_HASH_FILES: usize = 32_768;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CratesIoPackageInfo {
     pub crate_name: String,
@@ -2249,16 +2346,25 @@ pub struct CratesIoPackageInfo {
     pub package_sha256: String,
 }
 
-/// Verifies all 4 strict `crates.io` invariants (exact mirror of `detect_crates_io_hint`)
-/// and computes `package_sha256` without requiring or packing a source `TreeBundle`.
-pub fn detect_crates_io_package_sha256(
-    manifest_dir: &Path,
-    client_env: &HashMap<String, String>,
-    max_source_bytes: u64,
-) -> Option<CratesIoPackageInfo> {
-    let crate_name = client_env.get("CARGO_PKG_NAME").filter(|s| !s.is_empty())?;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CargoGitCheckoutRoot {
+    /// Lexical normalized `<cargo_home>/git/checkouts/<repo>-<16hex>/<rev>` directory.
+    pub checkout_root: PathBuf,
+    /// Relative path from `checkout_root` to `manifest_dir` using `/` separators
+    /// (empty string `""` when `manifest_dir == checkout_root`, e.g. `"sys"` or `"geozero"` for subdirs).
+    pub rel_subdir: String,
+}
+
+fn extract_validated_cargo_pkg_name_version<'a>(
+    client_env: &'a HashMap<String, String>,
+) -> Option<(&'a str, &'a str)> {
+    let crate_name = client_env
+        .get("CARGO_PKG_NAME")
+        .map(String::as_str)
+        .filter(|s| !s.is_empty())?;
     let crate_version = client_env
         .get("CARGO_PKG_VERSION")
+        .map(String::as_str)
         .filter(|s| !s.is_empty())?;
 
     if crate_name.len() > 128
@@ -2279,6 +2385,18 @@ pub fn detect_crates_io_package_sha256(
     {
         return None;
     }
+
+    Some((crate_name, crate_version))
+}
+
+/// Verifies all 4 strict `crates.io` invariants (exact mirror of `detect_crates_io_hint`)
+/// and computes `package_sha256` without requiring or packing a source `TreeBundle`.
+pub fn detect_crates_io_package_sha256(
+    manifest_dir: &Path,
+    client_env: &HashMap<String, String>,
+    max_source_bytes: u64,
+) -> Option<CratesIoPackageInfo> {
+    let (crate_name, crate_version) = extract_validated_cargo_pkg_name_version(client_env)?;
 
     let mdir_norm = lexical_normalize(manifest_dir);
     let expected_dir_name = format!("{crate_name}-{crate_version}");
@@ -2347,10 +2465,237 @@ pub fn detect_crates_io_package_sha256(
     }
 
     Some(CratesIoPackageInfo {
-        crate_name: crate_name.clone(),
-        crate_version: crate_version.clone(),
+        crate_name: crate_name.to_string(),
+        crate_version: crate_version.to_string(),
         package_sha256,
     })
+}
+
+/// Detects whether `manifest_dir` lies inside a verified Cargo git checkout
+/// (`.../git/checkouts/<repo>-<16hex>/<rev>[/<subdir>]`) with `<rev>/.cargo-ok`
+/// present as a regular file and canonical containment inside `<rev>`.
+pub fn detect_cargo_git_checkout_root(manifest_dir: &Path) -> Option<CargoGitCheckoutRoot> {
+    let mdir_norm = lexical_normalize(manifest_dir);
+    if !fs::symlink_metadata(&mdir_norm)
+        .ok()?
+        .file_type()
+        .is_dir()
+    {
+        return None;
+    }
+
+    for cur in mdir_norm.ancestors() {
+        let Some(rev_name) = cur.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !(7..=40).contains(&rev_name.len())
+            || !rev_name
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+        {
+            continue;
+        }
+        let Some(repo_dir) = cur.parent() else {
+            continue;
+        };
+        let Some(repo_name) = repo_dir.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some((prefix, hash16)) = repo_name.rsplit_once('-') else {
+            continue;
+        };
+        if prefix.is_empty()
+            || hash16.len() != 16
+            || !hash16
+                .bytes()
+                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+        {
+            continue;
+        }
+        let Some(checkouts_dir) = repo_dir.parent() else {
+            continue;
+        };
+        if checkouts_dir.file_name().and_then(|n| n.to_str()) != Some("checkouts") {
+            continue;
+        }
+        let Some(git_dir) = checkouts_dir.parent() else {
+            continue;
+        };
+        if git_dir.file_name().and_then(|n| n.to_str()) != Some("git") {
+            continue;
+        }
+        if !fs::symlink_metadata(cur).is_ok_and(|m| m.file_type().is_dir()) {
+            continue;
+        }
+        if !fs::symlink_metadata(cur.join(".cargo-ok")).is_ok_and(|m| m.file_type().is_file()) {
+            continue;
+        }
+
+        let rel = mdir_norm.strip_prefix(cur).ok()?;
+        let mut rel_segments = Vec::new();
+        for comp in rel.components() {
+            let Component::Normal(seg) = comp else {
+                return None;
+            };
+            let s = seg.to_str()?;
+            if s.is_empty()
+                || s == ".git"
+                || s.contains(['=', '\\'])
+                || s.chars().any(|c| c.is_ascii_control())
+                || s.contains("__shardc__")
+            {
+                return None;
+            }
+            rel_segments.push(s);
+        }
+        let rel_subdir = rel_segments.join("/");
+
+        let root_canon = crate::platform::canonicalize_clean(cur).ok()?;
+        if !root_canon.is_dir() {
+            return None;
+        }
+        let mdir_canon = crate::platform::canonicalize_clean(&mdir_norm).ok()?;
+        if !mdir_canon.starts_with(&root_canon) {
+            return None;
+        }
+
+        return Some(CargoGitCheckoutRoot {
+            checkout_root: cur.to_path_buf(),
+            rel_subdir,
+        });
+    }
+
+    None
+}
+
+/// Computes a deterministic SHA-256 package fingerprint for a verified Cargo git
+/// checkout crate's `manifest_dir` (for local build-script cache eligibility).
+/// Returns `None` if `manifest_dir` is not a verified Cargo git checkout, if
+/// `CARGO_PKG_NAME`/`CARGO_PKG_VERSION` are missing/invalid, or if hashing fails
+/// closed (symlink escaping `manifest_dir` or targeting `.git`, special
+/// file, WalkDir/IO error, or size/file-count budget exceeded).
+pub fn detect_cargo_git_checkout_package_sha256(
+    manifest_dir: &Path,
+    client_env: &HashMap<String, String>,
+    max_source_bytes: u64,
+) -> Option<CratesIoPackageInfo> {
+    let (crate_name, crate_version) = extract_validated_cargo_pkg_name_version(client_env)?;
+    let checkout = detect_cargo_git_checkout_root(manifest_dir)?;
+    let mdir_norm = lexical_normalize(manifest_dir);
+    let mdir_canon = crate::platform::canonicalize_clean(&mdir_norm).ok()?;
+
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(b"shardc-cargo-git-checkout-v1\0");
+    hasher.update(crate_name.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(crate_version.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(checkout.rel_subdir.as_bytes());
+    hasher.update(b"\0");
+
+    let mut entry_count: usize = 0;
+    let mut total_bytes: u64 = 0;
+    let mut buf = [0u8; 16 * 1024];
+
+    for entry_res in WalkDir::new(&mdir_norm)
+        .follow_links(false)
+        .sort_by_file_name()
+        .into_iter()
+        .filter_entry(|e| e.depth() == 0 || e.file_name() != ".git")
+    {
+        let entry = entry_res.ok()?;
+        if entry.depth() == 0 {
+            continue;
+        }
+        entry_count = entry_count.checked_add(1)?;
+        if entry_count > MAX_GIT_CHECKOUT_HASH_FILES {
+            return None;
+        }
+
+        let rel_path = entry.path().strip_prefix(&mdir_norm).ok()?;
+        let rel_str = all_normal_components(rel_path)?;
+        let ft = entry.file_type();
+        if ft.is_dir() {
+            hasher.update(b"D\0");
+            hasher.update(rel_str.as_bytes());
+            hasher.update(b"\0");
+        } else if ft.is_file() {
+            let meta = fs::symlink_metadata(entry.path()).ok()?;
+            if !meta.file_type().is_file() {
+                return None;
+            }
+            let file_len = meta.len();
+            let remaining = max_source_bytes.checked_sub(total_bytes)?;
+            if file_len > remaining {
+                return None;
+            }
+            let exec_bit: u8 = u8::from(crate::platform::metadata_is_unix_executable(&meta));
+            hasher.update(b"F\0");
+            hasher.update(rel_str.as_bytes());
+            hasher.update(b"\0");
+            hasher.update([exec_bit]);
+            hasher.update(file_len.to_le_bytes());
+
+            let file = fs::File::open(entry.path()).ok()?;
+            let mut reader = file.take(file_len.saturating_add(1));
+            let mut bytes_read: u64 = 0;
+            loop {
+                let n = reader.read(&mut buf).ok()?;
+                if n == 0 {
+                    break;
+                }
+                bytes_read = bytes_read.checked_add(n as u64)?;
+                hasher.update(&buf[..n]);
+            }
+            if bytes_read != file_len {
+                return None;
+            }
+            total_bytes = total_bytes.checked_add(bytes_read)?;
+        } else if ft.is_symlink() {
+            let target = fs::read_link(entry.path()).ok()?;
+            if target.is_absolute() || target.has_root() {
+                return None;
+            }
+            let canon_target = crate::platform::canonicalize_clean(entry.path()).ok()?;
+            let canon_rel = canon_target.strip_prefix(&mdir_canon).ok()?;
+            if canon_rel
+                .components()
+                .any(|c| matches!(c, Component::Normal(s) if s == ".git"))
+            {
+                return None;
+            }
+            hasher.update(b"L\0");
+            hasher.update(rel_str.as_bytes());
+            hasher.update(b"\0");
+            hasher.update(target.as_os_str().as_encoded_bytes());
+            hasher.update(b"\0");
+        } else {
+            return None;
+        }
+    }
+
+    let digest = hasher.finalize();
+    let mut package_sha256 = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(package_sha256, "{byte:02x}");
+    }
+
+    Some(CratesIoPackageInfo {
+        crate_name: crate_name.to_string(),
+        crate_version: crate_version.to_string(),
+        package_sha256,
+    })
+}
+
+/// Returns a verified package fingerprint for local build-script caching: tries
+/// `detect_crates_io_package_sha256` first, then `detect_cargo_git_checkout_package_sha256`.
+pub fn detect_build_script_cacheable_package_sha256(
+    manifest_dir: &Path,
+    client_env: &HashMap<String, String>,
+    max_source_bytes: u64,
+) -> Option<CratesIoPackageInfo> {
+    detect_crates_io_package_sha256(manifest_dir, client_env, max_source_bytes)
+        .or_else(|| detect_cargo_git_checkout_package_sha256(manifest_dir, client_env, max_source_bytes))
 }
 
 /// Emits a `CratesIoHint` ONLY when ALL strict `crates.io`-only invariants hold:
@@ -3104,6 +3449,161 @@ exclude = ["crates"]
         assert!(detect_crates_io_hint(&valid_mdir, "not-a-digest", &env, 64 * 1024).is_none());
     }
 
+    #[test]
+    fn detect_cargo_git_checkout_root_accepts_root_and_subdir_and_rejects_invalid() {
+        let tmp = TempDir::new().unwrap();
+        let cargo_home = tmp.path().join("cargo-home");
+
+        // 1. Subdir crate inside verified git checkout: .../git/checkouts/rquickjs-908a74ff20076c6a/908a74f/sys
+        let rev_dir = cargo_home.join("git/checkouts/rquickjs-908a74ff20076c6a/908a74f");
+        let sys_dir = rev_dir.join("sys");
+        fs::create_dir_all(&sys_dir).unwrap();
+        fs::write(rev_dir.join(".cargo-ok"), "").unwrap();
+
+        let sys_root = detect_cargo_git_checkout_root(&sys_dir)
+            .expect("verified git checkout subdir should be accepted");
+        assert_eq!(sys_root.checkout_root, lexical_normalize(&rev_dir));
+        assert_eq!(sys_root.rel_subdir, "sys");
+
+        // 2. Single-crate root: .../git/checkouts/foo-0123456789abcdef/abcdef0
+        let foo_rev = cargo_home.join("git/checkouts/foo-0123456789abcdef/abcdef0");
+        fs::create_dir_all(&foo_rev).unwrap();
+        fs::write(foo_rev.join(".cargo-ok"), "").unwrap();
+
+        let foo_root = detect_cargo_git_checkout_root(&foo_rev)
+            .expect("verified git checkout root should be accepted");
+        assert_eq!(foo_root.checkout_root, lexical_normalize(&foo_rev));
+        assert_eq!(foo_root.rel_subdir, "");
+
+        // 3. Subdir crate named `target` inside `<rev>/target`.
+        let target_subdir = rev_dir.join("target");
+        fs::create_dir_all(&target_subdir).unwrap();
+        let target_root = detect_cargo_git_checkout_root(&target_subdir)
+            .expect("subdir crate named target should be accepted");
+        assert_eq!(target_root.checkout_root, lexical_normalize(&rev_dir));
+        assert_eq!(target_root.rel_subdir, "target");
+
+        // 4. Rejects a regular file inside <rev> (<rev>/README.md).
+        let readme = rev_dir.join("README.md");
+        fs::write(&readme, "hello").unwrap();
+        assert!(detect_cargo_git_checkout_root(&readme).is_none());
+
+        // 5. Rejects missing .cargo-ok.
+        let no_ok_rev = cargo_home.join("git/checkouts/bar-0123456789abcdef/1234567");
+        fs::create_dir_all(no_ok_rev.join("sub")).unwrap();
+        assert!(detect_cargo_git_checkout_root(&no_ok_rev).is_none());
+        assert!(detect_cargo_git_checkout_root(&no_ok_rev.join("sub")).is_none());
+
+        // 6. Rejects non-hex rev, too-short/too-long/uppercase rev, non-16-hex repo suffix, non-git/checkouts path.
+        for bad_path in [
+            cargo_home.join("git/checkouts/bar-0123456789abcdef/nothex1"),
+            cargo_home.join("git/checkouts/bar-0123456789abcdef/123456"),
+            cargo_home.join("git/checkouts/bar-0123456789abcdef/12345678901234567890123456789012345678901"),
+            cargo_home.join("git/checkouts/bar-0123456789abcdef/ABCDEF0"),
+            cargo_home.join("git/checkouts/bar-0123456789abcde/abcdef0"),
+            cargo_home.join("git/checkouts/-0123456789abcdef/abcdef0"),
+            cargo_home.join("git/other/bar-0123456789abcdef/abcdef0"),
+            cargo_home.join("other/checkouts/bar-0123456789abcdef/abcdef0"),
+        ] {
+            fs::create_dir_all(&bad_path).unwrap();
+            fs::write(bad_path.join(".cargo-ok"), "").unwrap();
+            assert!(
+                detect_cargo_git_checkout_root(&bad_path).is_none(),
+                "invalid path {} must be rejected",
+                bad_path.display()
+            );
+        }
+
+        // 7. Rejects symlinked <rev> directory and symlink escaping checkout root.
+        #[cfg(unix)]
+        {
+            let real_outside = tmp.path().join("outside_rev");
+            fs::create_dir_all(real_outside.join("sub")).unwrap();
+            fs::write(real_outside.join(".cargo-ok"), "").unwrap();
+            let sym_rev = cargo_home.join("git/checkouts/sym-0123456789abcdef/abcdef0");
+            fs::create_dir_all(sym_rev.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&real_outside, &sym_rev).unwrap();
+            assert!(detect_cargo_git_checkout_root(&sym_rev).is_none());
+            assert!(detect_cargo_git_checkout_root(&sym_rev.join("sub")).is_none());
+
+            let outside_mid = tmp.path().join("outside_mid");
+            fs::create_dir_all(outside_mid.join("crate_dir")).unwrap();
+            let mid_link = rev_dir.join("mid_link");
+            std::os::unix::fs::symlink(&outside_mid, &mid_link).unwrap();
+            assert!(detect_cargo_git_checkout_root(&mid_link.join("crate_dir")).is_none());
+        }
+    }
+
+    #[test]
+    fn detect_cargo_git_checkout_package_sha256_hashes_deterministically_skips_git_and_fails_closed()
+    {
+        let tmp = TempDir::new().unwrap();
+        let rev_dir = tmp
+            .path()
+            .join("cargo-home/git/checkouts/rquickjs-908a74ff20076c6a/908a74f");
+        let sys_dir = rev_dir.join("sys");
+        let sibling_dir = rev_dir.join("core");
+        fs::create_dir_all(sys_dir.join("src/target")).unwrap();
+        fs::create_dir_all(sys_dir.join(".git")).unwrap();
+        fs::create_dir_all(&sibling_dir).unwrap();
+        fs::write(rev_dir.join(".cargo-ok"), "").unwrap();
+        fs::write(sys_dir.join("build.rs"), "fn main() {}\n").unwrap();
+        fs::write(sys_dir.join("src/target/arch.c"), "int x = 1;\n").unwrap();
+        fs::write(sys_dir.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(sibling_dir.join("lib.rs"), "pub fn sibling() {}\n").unwrap();
+
+        let mut env = HashMap::new();
+        env.insert("CARGO_PKG_NAME".to_string(), "rquickjs-sys".to_string());
+        env.insert("CARGO_PKG_VERSION".to_string(), "0.9.0".to_string());
+
+        // 1. Produces stable 64-hex SHA-256 and keeps detect_crates_io_hint None.
+        let info1 = detect_cargo_git_checkout_package_sha256(&sys_dir, &env, 64 * 1024)
+            .expect("verified git checkout subdir should hash");
+        assert_eq!(info1.crate_name, "rquickjs-sys");
+        assert_eq!(info1.crate_version, "0.9.0");
+        assert_eq!(info1.package_sha256.len(), 64);
+        assert!(info1
+            .package_sha256
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f')));
+
+        let info_via_cacheable =
+            detect_build_script_cacheable_package_sha256(&sys_dir, &env, 64 * 1024)
+                .expect("cacheable helper should accept verified git checkout");
+        assert_eq!(info_via_cacheable, info1);
+
+        let bundle_digest = blake3::hash(b"git-checkout-bundle").to_hex().to_string();
+        assert!(detect_crates_io_hint(&sys_dir, &bundle_digest, &env, 64 * 1024).is_none());
+
+        // 2. Ignores changes in sys/.git/HEAD and sibling dirs outside sys/.
+        fs::write(sys_dir.join(".git/HEAD"), "ref: refs/heads/other\n").unwrap();
+        fs::write(sibling_dir.join("lib.rs"), "pub fn sibling_changed() {}\n").unwrap();
+        let info2 = detect_cargo_git_checkout_package_sha256(&sys_dir, &env, 64 * 1024).unwrap();
+        assert_eq!(info2.package_sha256, info1.package_sha256);
+
+        // 3. Changes hash when a file under sys/src/target/ changes (target is NOT skipped).
+        fs::write(sys_dir.join("src/target/arch.c"), "int x = 2;\n").unwrap();
+        let info3 = detect_cargo_git_checkout_package_sha256(&sys_dir, &env, 64 * 1024).unwrap();
+        assert_ne!(info3.package_sha256, info1.package_sha256);
+
+        // 4. Fails closed when max_source_bytes is exceeded.
+        assert!(detect_cargo_git_checkout_package_sha256(&sys_dir, &env, 10).is_none());
+
+        // 5. Fails closed on symlink escaping sys/ or targeting sys/.git/...
+        #[cfg(unix)]
+        {
+            let escape_link = sys_dir.join("escape_link");
+            std::os::unix::fs::symlink("../core/lib.rs", &escape_link).unwrap();
+            assert!(detect_cargo_git_checkout_package_sha256(&sys_dir, &env, 64 * 1024).is_none());
+            fs::remove_file(&escape_link).unwrap();
+
+            let git_link = sys_dir.join("git_link");
+            std::os::unix::fs::symlink(".git/HEAD", &git_link).unwrap();
+            assert!(detect_cargo_git_checkout_package_sha256(&sys_dir, &env, 64 * 1024).is_none());
+            fs::remove_file(&git_link).unwrap();
+        }
+    }
+
     #[tokio::test]
     async fn collect_separates_stub_inputs_from_uploadable_blobs() {
         use crate::client::daemon::run_daemon_with_shutdown;
@@ -3490,6 +3990,7 @@ exclude = ["crates"]
             CollectOptions {
                 use_tree_bundles: false,
                 out_dir_hygiene: true,
+                skip_unused_out_dir: false,
             },
         )
         .expect("direct non-bundle collection should fit under tight budget");
@@ -3516,6 +4017,7 @@ exclude = ["crates"]
             CollectOptions {
                 use_tree_bundles: true,
                 out_dir_hygiene: true,
+                skip_unused_out_dir: false,
             },
         )
         .expect("direct tree-bundle collection should fit under tight budget");
@@ -3573,6 +4075,7 @@ exclude = ["crates"]
             CollectOptions {
                 use_tree_bundles: false,
                 out_dir_hygiene: true,
+                skip_unused_out_dir: false,
             },
         )
         .await
@@ -3589,6 +4092,7 @@ exclude = ["crates"]
             CollectOptions {
                 use_tree_bundles: true,
                 out_dir_hygiene: true,
+                skip_unused_out_dir: false,
             },
         )
         .await
@@ -3655,6 +4159,7 @@ exclude = ["crates"]
                     CollectOptions {
                         use_tree_bundles,
                         out_dir_hygiene: false,
+                        skip_unused_out_dir: false,
                     },
                 )
                 .is_none()
@@ -3671,6 +4176,7 @@ exclude = ["crates"]
             CollectOptions {
                 use_tree_bundles: false,
                 out_dir_hygiene: false,
+                skip_unused_out_dir: false,
             },
         )
         .expect("large budget non-bundle should succeed");
@@ -3709,6 +4215,7 @@ exclude = ["crates"]
             CollectOptions {
                 use_tree_bundles: true,
                 out_dir_hygiene: false,
+                skip_unused_out_dir: false,
             },
         )
         .expect("large budget bundle should succeed");
@@ -3793,6 +4300,7 @@ exclude = ["crates"]
             CollectOptions {
                 use_tree_bundles: false,
                 out_dir_hygiene: true,
+                skip_unused_out_dir: false,
             },
         )
         .expect("non-bundle collection should succeed");
@@ -3819,6 +4327,7 @@ exclude = ["crates"]
             CollectOptions {
                 use_tree_bundles: true,
                 out_dir_hygiene: true,
+                skip_unused_out_dir: false,
             },
         )
         .expect("bundle collection should succeed");
@@ -3886,6 +4395,7 @@ exclude = ["crates"]
             CollectOptions {
                 use_tree_bundles: false,
                 out_dir_hygiene: true,
+                skip_unused_out_dir: false,
             },
         )
         .expect("collection should succeed");
@@ -3944,6 +4454,7 @@ exclude = ["crates"]
             CollectOptions {
                 use_tree_bundles: false,
                 out_dir_hygiene: true,
+                skip_unused_out_dir: false,
             },
         )
         .expect("non-bundle collection should succeed");
@@ -3958,6 +4469,7 @@ exclude = ["crates"]
             CollectOptions {
                 use_tree_bundles: true,
                 out_dir_hygiene: true,
+                skip_unused_out_dir: false,
             },
         )
         .expect("bundle collection should succeed");
@@ -3995,6 +4507,7 @@ exclude = ["crates"]
                 CollectOptions {
                     use_tree_bundles,
                     out_dir_hygiene: true,
+                    skip_unused_out_dir: false,
                 },
             )
             .expect("standalone collection should succeed");
@@ -4500,6 +5013,7 @@ const COLLIDE_MEMBER: &str = include_str!("../../../../src/cmd/inside.txt");
                 CollectOptions {
                     use_tree_bundles,
                     out_dir_hygiene: true,
+                    skip_unused_out_dir: false,
                 },
             )
             .unwrap_err();
@@ -4520,6 +5034,7 @@ const COLLIDE_MEMBER: &str = include_str!("../../../../src/cmd/inside.txt");
             CollectOptions {
                 use_tree_bundles: false,
                 out_dir_hygiene: true,
+                skip_unused_out_dir: false,
             },
         )
         .unwrap_err();
@@ -4537,6 +5052,7 @@ const COLLIDE_MEMBER: &str = include_str!("../../../../src/cmd/inside.txt");
                 CollectOptions {
                     use_tree_bundles,
                     out_dir_hygiene: true,
+                    skip_unused_out_dir: false,
                 },
             )
             .unwrap_err();
@@ -4558,6 +5074,7 @@ const COLLIDE_MEMBER: &str = include_str!("../../../../src/cmd/inside.txt");
                 CollectOptions {
                     use_tree_bundles,
                     out_dir_hygiene: true,
+                    skip_unused_out_dir: false,
                 },
             )
             .unwrap_err();
@@ -4683,6 +5200,7 @@ const COLLIDE_MEMBER: &str = include_str!("../../../../src/cmd/inside.txt");
                     CollectOptions {
                         use_tree_bundles: false,
                         out_dir_hygiene: true,
+                        skip_unused_out_dir: false,
                     },
                 )
                 .await
@@ -4697,6 +5215,7 @@ const COLLIDE_MEMBER: &str = include_str!("../../../../src/cmd/inside.txt");
                     CollectOptions {
                         use_tree_bundles: false,
                         out_dir_hygiene: true,
+                        skip_unused_out_dir: false,
                     },
                 )
                 .unwrap()
@@ -4729,6 +5248,7 @@ const COLLIDE_MEMBER: &str = include_str!("../../../../src/cmd/inside.txt");
             CollectOptions {
                 use_tree_bundles: false,
                 out_dir_hygiene: false,
+                skip_unused_out_dir: false,
             },
         )
         .unwrap();
@@ -4744,5 +5264,178 @@ const COLLIDE_MEMBER: &str = include_str!("../../../../src/cmd/inside.txt");
                 .iter()
                 .any(|f| f.canonical_path == "native/0/skip.txt")
         );
+    }
+
+    #[tokio::test]
+    async fn collect_skips_out_dir_tree_bundle_when_skip_unused_out_dir_and_keeps_native_lib_and_symlink_check()
+    {
+        let tmp = TempDir::new().unwrap();
+        let pkg = tmp.path().join("pkg");
+        let target_dir = tmp.path().join("target");
+        let deps_dir = target_dir.join("debug/deps");
+        let out_dir = target_dir.join("debug/build/jemalloc-abc/out");
+        let native_lib_dir = out_dir.join("build/lib");
+        let sym_out = target_dir.join("symlink_out");
+        fs::create_dir_all(pkg.join("src")).unwrap();
+        fs::create_dir_all(&deps_dir).unwrap();
+        fs::create_dir_all(&native_lib_dir).unwrap();
+        std::os::unix::fs::symlink(&out_dir, &sym_out).unwrap();
+
+        fs::write(pkg.join("src/lib.rs"), "pub fn init() {}\n").unwrap();
+        fs::write(out_dir.join("Makefile"), "OUT = /abs/old/path\n").unwrap();
+        fs::write(out_dir.join("extra.txt"), b"extra").unwrap();
+        fs::write(native_lib_dir.join("libjemalloc.a"), b"jemalloc-archive").unwrap();
+
+        let base_args = vec![
+            "--crate-name".to_string(),
+            "tikv_jemalloc_sys".to_string(),
+            "--crate-type".to_string(),
+            "rlib".to_string(),
+            "--out-dir".to_string(),
+            deps_dir.to_string_lossy().into_owned(),
+            "-L".to_string(),
+            format!("native={}", native_lib_dir.display()),
+            "src/lib.rs".to_string(),
+        ];
+        let Classification::RemoteEligible(classified) = classify_rustc_args(
+            &base_args,
+            &pkg,
+            Some(&pkg),
+            Some(&out_dir),
+            Some(&target_dir),
+            &[],
+        ) else {
+            panic!("expected RemoteEligible");
+        };
+
+        let unused_daemon = DaemonClient::for_socket(tmp.path().join("unused.sock"));
+
+        // 1. With skip_unused_out_dir: true and out_dir_hygiene: true (both bundled and non-bundled,
+        //    sync and daemon): "out" / "out/*" is omitted, while native/0/libjemalloc.a IS collected.
+        for use_tree_bundles in [false, true] {
+            let sync_res = try_collect_cargo_inputs_with_options(
+                &classified,
+                &empty_resolved_deps(),
+                Some(&pkg),
+                Some(&out_dir),
+                1024 * 1024,
+                CollectOptions {
+                    use_tree_bundles,
+                    out_dir_hygiene: true,
+                    skip_unused_out_dir: true,
+                },
+            )
+            .unwrap();
+            assert!(
+                !sync_res
+                    .input_manifest
+                    .iter()
+                    .any(|f| f.canonical_path == "out" || f.canonical_path.starts_with("out/"))
+            );
+            assert!(
+                sync_res
+                    .input_manifest
+                    .iter()
+                    .any(|f| f.canonical_path == "native/0/libjemalloc.a")
+            );
+        }
+
+        // Daemon non-bundled path skips "out" as well (bundled daemon path uses the same gate).
+        let daemon_nonbundled = try_collect_cargo_inputs_with_daemon_options(
+            &classified,
+            &empty_resolved_deps(),
+            Some(&pkg),
+            Some(&out_dir),
+            1024 * 1024,
+            &unused_daemon,
+            CollectOptions {
+                use_tree_bundles: false,
+                out_dir_hygiene: true,
+                skip_unused_out_dir: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            !daemon_nonbundled
+                .input_manifest
+                .iter()
+                .any(|f| f.canonical_path == "out" || f.canonical_path.starts_with("out/"))
+        );
+        assert!(
+            daemon_nonbundled
+                .input_manifest
+                .iter()
+                .any(|f| f.canonical_path == "native/0/libjemalloc.a")
+        );
+
+        // 2. When CLI args reference OUT_DIR via -C link-arg=-T/__shardc__/out/link.x or
+        //    <OUT_DIR>/extra.txt, "out" IS still packed.
+        let mut classified_link_arg = classified.clone();
+        classified_link_arg.normalized_args.splice(
+            0..0,
+            [
+                "-C".to_string(),
+                "link-arg=-T/__shardc__/out/link.x".to_string(),
+            ],
+        );
+
+        let mut args_with_cfg = base_args.clone();
+        args_with_cfg.splice(
+            0..0,
+            [
+                "--cfg".to_string(),
+                format!("extra_file={}", out_dir.join("extra.txt").display()),
+            ],
+        );
+        let Classification::RemoteEligible(classified_cfg) = classify_rustc_args(
+            &args_with_cfg,
+            &pkg,
+            Some(&pkg),
+            Some(&out_dir),
+            Some(&target_dir),
+            &[],
+        ) else {
+            panic!("expected RemoteEligible");
+        };
+
+        for classified_ref in [classified_link_arg, classified_cfg] {
+            let res_ref = try_collect_cargo_inputs_with_options(
+                &classified_ref,
+                &empty_resolved_deps(),
+                Some(&pkg),
+                Some(&out_dir),
+                1024 * 1024,
+                CollectOptions {
+                    use_tree_bundles: true,
+                    out_dir_hygiene: true,
+                    skip_unused_out_dir: true,
+                },
+            )
+            .unwrap();
+            assert!(
+                res_ref
+                    .input_manifest
+                    .iter()
+                    .any(|f| f.canonical_path == "out"),
+                "expected out TreeBundle when CLI references OUT_DIR"
+            );
+        }
+
+        // 3. When OUT_DIR is a symlink, still returns Err(InputCollectionError::OutDirSymlink).
+        let err = try_collect_cargo_inputs_with_options(
+            &classified,
+            &empty_resolved_deps(),
+            Some(&pkg),
+            Some(&sym_out),
+            1024 * 1024,
+            CollectOptions {
+                use_tree_bundles: true,
+                out_dir_hygiene: true,
+                skip_unused_out_dir: true,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err, InputCollectionError::OutDirSymlink);
     }
 }

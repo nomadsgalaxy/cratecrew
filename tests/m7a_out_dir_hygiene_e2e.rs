@@ -1552,7 +1552,11 @@ fn main() {
 }
 "#,
     );
-    write_file(&ws2.path().join("src/lib.rs"), "pub fn ok() -> bool { true }\n");
+    // The crate has to read OUT_DIR, because a folder it never uses isn't collected.
+    write_file(
+        &ws2.path().join("src/lib.rs"),
+        "pub static DATA: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/oversized.dat\"));\n",
+    );
 
     let cfg2 = write_client_config(ws2.path(), &client_proxy.proxy_url);
     let p2_out = env

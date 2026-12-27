@@ -72,9 +72,12 @@ use crate::transport::{
     CoordinatorChannel, CoordinatorClientTransport, WAN_HTTP2_CONN_WINDOW_BYTES,
     WAN_HTTP2_STREAM_WINDOW_BYTES,
 };
-use crate::tree_bundle::{TreePackExclusions, fingerprint_directory, pack_directory};
+use crate::tree_bundle::{
+    TreePackExclusions, fingerprint_directory, pack_directory, pack_directory_with_pre_fingerprint,
+};
 
 const MAX_UDS_FRAME_BYTES: usize = MAX_GRPC_MESSAGE_BYTES;
+const UDS_KEEPALIVE_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_BLOB_DIGEST_BYTES: usize = 1024;
 const MAX_BINARY_BLOB_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const FILE_HASH_CACHE_MAX_ENTRIES: usize = 50_000;
@@ -86,6 +89,21 @@ const MAX_CONCURRENT_WAN_UPLOADS: usize = 16;
 const CAS_TRANSPORT_RETRY_ATTEMPTS: usize = 2; // 1 initial attempt + 1 retry after channel eviction
 const DOWNLOAD_TRANSPORT_RETRY_ATTEMPTS: usize = 3; // 1 initial attempt + 2 retries (worker already compiled!)
 const TRANSPORT_RETRY_BASE_BACKOFF: Duration = Duration::from_millis(250);
+const CIRCUIT_BREAKER_BASE_COOLDOWN: Duration = Duration::from_secs(15);
+const CIRCUIT_BREAKER_MAX_COOLDOWN: Duration = Duration::from_secs(60);
+pub(crate) const COORDINATOR_OFFLINE_ERR_MARKER: &str = "coordinator offline (circuit breaker open)";
+
+#[derive(Debug, Clone)]
+struct CoordinatorCircuitState {
+    offline_until: Instant,
+    consecutive_failures: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct ClusterStatusQueryResult {
+    pub status: Option<ClusterStatus>,
+    pub offline: bool,
+}
 
 fn coordinator_connect_timeout(coordinator_url: &str) -> Duration {
     if crate::transport::is_https_url(coordinator_url) {
@@ -115,6 +133,11 @@ const BG_C_PUT_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_BG_BS_PUT_CONCURRENCY: usize = 4;
 const BG_BS_PUT_FINISH_DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
 const BG_BS_PUT_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_QUEUED_BG_LOCAL_AC_PUTS: usize = 256;
+const BG_LOCAL_AC_PUT_FINISH_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+const BG_LOCAL_AC_PUT_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+const LOCAL_AC_TOUCH_BATCH_DELAY: Duration = Duration::from_millis(250);
+const MAX_PENDING_LOCAL_AC_TOUCHES: usize = 8192;
 const BUILD_TELEMETRY_RPC_TIMEOUT: Duration = Duration::from_secs(2);
 const BUILD_TELEMETRY_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 const IMPLICIT_BUILD_IDLE_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
@@ -132,6 +155,10 @@ const MAX_CONCURRENT_VERIFY_CHUNKS: usize = 4;
 const CLIENT_CAS_PIN_GRACE: Duration = Duration::ZERO;
 const MAX_LOCAL_CAS_BLOB_BYTES: u64 = 256 * 1024 * 1024;
 const FIND_MISSING_BLOBS_CHUNK_SIZE: usize = 4_096;
+const PRESIGNED_RANGE_GET_MIN_RAW_BYTES: u64 = 64 * 1024 * 1024;
+const PRESIGNED_RANGE_GET_CHUNK_BYTES: u64 = 32 * 1024 * 1024;
+const PRESIGNED_RANGE_GET_MAX_CONCURRENCY: usize = 8;
+const PRESIGNED_RANGE_GET_MAX_ATTEMPTS: usize = 3;
 
 pub(crate) fn parse_trial_limit_notice(status: &tonic::Status) -> Option<String> {
     if status.code() != Code::ResourceExhausted {
@@ -380,6 +407,21 @@ impl Drop for BgBsPutInFlightGuard {
         let prev = self.state.bg_bs_puts_in_flight.fetch_sub(1, Ordering::AcqRel);
         if prev == 1 {
             self.state.bg_bs_puts_notify.notify_waiters();
+        }
+    }
+}
+
+struct BgLocalAcPutInFlightGuard {
+    in_flight: Arc<AtomicUsize>,
+    notify: Arc<Notify>,
+    _queue_permit: OwnedSemaphorePermit,
+}
+
+impl Drop for BgLocalAcPutInFlightGuard {
+    fn drop(&mut self) {
+        let prev = self.in_flight.fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 {
+            self.notify.notify_waiters();
         }
     }
 }
@@ -692,6 +734,12 @@ pub enum DaemonRequest {
     InspectDepFiles {
         paths: Vec<PathBuf>,
     },
+    ResolveTransitiveDeps {
+        dag_root: PathBuf,
+        direct_extern_paths: Vec<PathBuf>,
+        dep_search_dirs: Vec<crate::client::classify::SearchDir>,
+        prefer_rmeta: bool,
+    },
     ExecuteRemote {
         coordinator_url: String,
         request: SerializedExecuteRequest,
@@ -774,6 +822,9 @@ pub enum DaemonRequest {
         cas_eviction_seq: u64,
     },
     TakeBuildMissingStubs {
+        build_id: String,
+    },
+    TakeBuildOfflineStubs {
         build_id: String,
     },
     RecordCrateTime {
@@ -1001,6 +1052,38 @@ pub enum DaemonRequest {
         #[serde(default)]
         meta: Option<BuildScriptEventMeta>,
     },
+    RecordBuildScriptHint {
+        hint_key: String,
+        hint: crate::client::build_script_hints::BuildScriptHintRecord,
+    },
+    LookupBuildScriptHint {
+        hint_key: String,
+    },
+    PoisonBuildScriptHint {
+        hint_key: String,
+    },
+    StartSpeculativeBuildScript {
+        build_id: String,
+        canonical_out_dir: PathBuf,
+        hint_key: String,
+        predicted_canonical_directives: Vec<String>,
+        req: Box<crate::client::build_script_speculative::InternalRunObservedRequest>,
+    },
+    LookupSpeculativeBuildScript {
+        canonical_out_dir: PathBuf,
+    },
+    WaitSpeculativeBuildScript {
+        canonical_out_dir: PathBuf,
+    },
+    WaitSpeculativeBuildScriptDep {
+        dep_paths: Vec<PathBuf>,
+    },
+    HoldBuildLease {
+        build_id: String,
+    },
+    MarkFastRmetaMismatchRetry {
+        build_id: String,
+    },
     GetInfo,
     Shutdown,
 }
@@ -1045,13 +1128,126 @@ pub struct CrateSpanWire {
     pub dtlto_telemetry: Option<DtltoTelemetry>,
 }
 
+/// Compact RFC 4648 base64 serde codec for local IPC `prost_bytes`, accepting legacy JSON byte arrays on deserialize.
+mod serde_base64_bytes {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+    pub fn serialize<S: serde::Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        if bytes.is_empty() {
+            return s.serialize_str("");
+        }
+        let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+        let mut chunks = bytes.chunks_exact(3);
+        for c in &mut chunks {
+            out.push(TABLE[(c[0] >> 2) as usize] as char);
+            out.push(TABLE[(((c[0] & 0x03) << 4) | (c[1] >> 4)) as usize] as char);
+            out.push(TABLE[(((c[1] & 0x0f) << 2) | (c[2] >> 6)) as usize] as char);
+            out.push(TABLE[(c[2] & 0x3f) as usize] as char);
+        }
+        match chunks.remainder() {
+            [b0] => {
+                out.push(TABLE[(b0 >> 2) as usize] as char);
+                out.push(TABLE[((b0 & 0x03) << 4) as usize] as char);
+                out.push('=');
+                out.push('=');
+            }
+            [b0, b1] => {
+                out.push(TABLE[(b0 >> 2) as usize] as char);
+                out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+                out.push(TABLE[((b1 & 0x0f) << 2) as usize] as char);
+                out.push('=');
+            }
+            [] => {}
+            _ => unreachable!(),
+        }
+        s.serialize_str(&out)
+    }
+
+    fn decode_char(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        struct BytesVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for BytesVisitor {
+            type Value = Vec<u8>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a standard base64 string or a legacy byte array")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                let bytes = v.as_bytes();
+                if bytes.len() % 4 != 0 {
+                    return Err(E::custom("invalid base64 length"));
+                }
+                if bytes.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+                let num_chunks = bytes.len() / 4;
+                for (idx, chunk) in bytes.chunks_exact(4).enumerate() {
+                    let is_last = idx + 1 == num_chunks;
+                    let v0 = decode_char(chunk[0])
+                        .ok_or_else(|| E::custom("invalid base64 character"))?;
+                    let v1 = decode_char(chunk[1])
+                        .ok_or_else(|| E::custom("invalid base64 character"))?;
+                    if is_last && chunk[2] == b'=' {
+                        if chunk[3] != b'=' {
+                            return Err(E::custom("misplaced base64 padding"));
+                        }
+                        out.push((v0 << 2) | (v1 >> 4));
+                    } else if is_last && chunk[3] == b'=' {
+                        let v2 = decode_char(chunk[2])
+                            .ok_or_else(|| E::custom("invalid base64 character"))?;
+                        out.push((v0 << 2) | (v1 >> 4));
+                        out.push(((v1 & 0x0f) << 4) | (v2 >> 2));
+                    } else {
+                        let v2 = decode_char(chunk[2])
+                            .ok_or_else(|| E::custom("invalid base64 character"))?;
+                        let v3 = decode_char(chunk[3])
+                            .ok_or_else(|| E::custom("invalid base64 character"))?;
+                        out.push((v0 << 2) | (v1 >> 4));
+                        out.push(((v1 & 0x0f) << 4) | (v2 >> 2));
+                        out.push(((v2 & 0x03) << 6) | v3);
+                    }
+                }
+                Ok(out)
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                while let Some(byte) = seq.next_element::<u8>()? {
+                    out.push(byte);
+                }
+                Ok(out)
+            }
+        }
+
+        d.deserialize_any(BytesVisitor)
+    }
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SerializedExecuteRequest {
+    #[serde(with = "serde_base64_bytes")]
     pub prost_bytes: Vec<u8>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SerializedActionResult {
+    #[serde(with = "serde_base64_bytes")]
     pub prost_bytes: Vec<u8>,
 }
 
@@ -1063,6 +1259,7 @@ pub struct WireRemapOverride {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SerializedShardObjectsEvent {
+    #[serde(with = "serde_base64_bytes")]
     pub prost_bytes: Vec<u8>,
 }
 
@@ -1111,6 +1308,8 @@ pub enum RemoteDaemonOutcomeWire {
         stats: RemoteTraceStats,
         #[serde(default)]
         disk_skipped_rel_paths: HashSet<String>,
+        #[serde(default)]
+        fast_rmeta_mismatch: bool,
     },
     Fallback {
         reason: String,
@@ -1148,6 +1347,9 @@ pub enum DaemonResponse {
     },
     HashedFiles { digests: Vec<Option<String>> },
     InspectedDepFiles { entries: Vec<Option<DepFileInfo>> },
+    TransitiveDepsResolved {
+        resolved: Option<crate::client::dag::ResolvedDepsWire>,
+    },
     ExecuteRemotePipelinedMetadata {
         rel_path: String,
         digest: String,
@@ -1155,6 +1357,8 @@ pub enum DaemonResponse {
         json_artifact_line: Vec<u8>,
         #[serde(default)]
         is_stub: bool,
+        #[serde(default)]
+        is_speculative_fast_rmeta: bool,
     },
     ExecuteRemoteSpillover,
     ExecuteRemoteEstimate {
@@ -1204,7 +1408,11 @@ pub enum DaemonResponse {
         keys: Vec<String>,
     },
     LearnedEnvRecorded,
-    ClusterStatusResult { prost_bytes: Option<Vec<u8>> },
+    ClusterStatusResult {
+        prost_bytes: Option<Vec<u8>>,
+        #[serde(default)]
+        offline: bool,
+    },
     MatchingHostWorker {
         has_worker: bool,
         #[serde(default)]
@@ -1351,6 +1559,17 @@ pub enum DaemonResponse {
         local_stored: bool,
         remote_stored: bool,
     },
+    BuildScriptHintLookup {
+        hint: Option<crate::client::build_script_hints::BuildScriptHintRecord>,
+    },
+    SpeculativeBuildScriptLookup {
+        active: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hint_key: Option<String>,
+    },
+    SpeculativeBuildScriptWait {
+        outcome: Option<crate::client::build_script_speculative::SpeculativeJobOutcome>,
+    },
     MissingCasBlobs {
         missing_digests: Vec<String>,
     },
@@ -1360,14 +1579,34 @@ pub enum DaemonResponse {
     BuildMissingStubs {
         missing_stubs_count: u32,
     },
+    BuildOfflineStubs {
+        offline_stubs_count: u32,
+    },
     BuildFinished {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         dtlto_summary: Option<DtltoTelemetry>,
+        #[serde(default)]
+        speculative_mismatch_retry_needed: bool,
+        #[serde(default)]
+        fast_rmeta_mismatch_retry_needed: bool,
+        #[serde(default)]
+        fast_rmeta_hits: u32,
+        #[serde(default)]
+        fast_rmeta_mismatches: u32,
     },
     Ack,
     Info(DaemonInfo),
     ShutdownAck,
     Error { message: String },
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct FinishBuildOutcome {
+    pub dtlto_summary: Option<DtltoTelemetry>,
+    pub speculative_mismatch_retry_needed: bool,
+    pub fast_rmeta_mismatch_retry_needed: bool,
+    pub fast_rmeta_hits: u32,
+    pub fast_rmeta_mismatches: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -1533,6 +1772,7 @@ pub struct PipelinedMetadataDelivery {
     pub is_stub: bool,
     pub data: Vec<u8>,
     pub json_artifact_line: Vec<u8>,
+    pub is_speculative_fast_rmeta: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1560,6 +1800,7 @@ pub enum RemoteDaemonOutcome {
         cas_retained: bool,
         stats: RemoteTraceStats,
         disk_skipped_rel_paths: HashSet<String>,
+        fast_rmeta_mismatch: bool,
     },
     Fallback {
         reason: String,
@@ -1635,9 +1876,13 @@ where
     R: AsyncRead + Unpin,
     T: serde::de::DeserializeOwned,
 {
-    read_json_frame_opt(reader)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("unexpected EOF reading UDS frame"))
+    read_json_frame_opt(reader).await?.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "unexpected EOF reading UDS frame",
+        )
+        .into()
+    })
 }
 
 async fn write_binary_blobs<W>(
@@ -2589,38 +2834,48 @@ fn pack_tree_bundle_with_cache(
     max_bytes: u64,
 ) -> anyhow::Result<Option<PackedTreeMeta>> {
     let root_norm = lexical_normalize(root);
-    let Some(pre_fp) =
-        fingerprint_directory(&root_norm, exclusions, track_rel_path, max_bytes)?
-    else {
-        return Ok(None);
-    };
-
     let meta_key = (root_norm.clone(), TreeBundleCache::exclusions_hash(exclusions));
-    if !pre_fp.is_racy
-        && let Some(cached) = tree_cache.get_meta(&meta_key)
-        && cached.fingerprint == pre_fp.fingerprint
-    {
-        #[cfg(all(test, unix))]
-        tree_cache.meta_hits.fetch_add(1, Ordering::Relaxed);
-        return Ok(Some(PackedTreeMeta {
-            digest: cached.digest,
-            byte_len: cached.byte_len,
-            total_file_bytes: cached.total_file_bytes,
-            entry_count: cached.entry_count,
-            saw_tracked_path: pre_fp.saw_tracked_path,
-        }));
-    }
 
-    #[cfg(all(test, unix))]
-    tree_cache.pack_calls.fetch_add(1, Ordering::Relaxed);
-    let Some(packed) = pack_directory(&root_norm, exclusions, track_rel_path, max_bytes)? else {
-        return Ok(None);
+    let (packed, pre_fp) = if let Some(cached) = tree_cache.get_meta(&meta_key) {
+        let Some(pre_fp) =
+            fingerprint_directory(&root_norm, exclusions, track_rel_path, max_bytes)?
+        else {
+            return Ok(None);
+        };
+        if !pre_fp.is_racy && cached.fingerprint == pre_fp.fingerprint {
+            #[cfg(all(test, unix))]
+            tree_cache.meta_hits.fetch_add(1, Ordering::Relaxed);
+            return Ok(Some(PackedTreeMeta {
+                digest: cached.digest,
+                byte_len: cached.byte_len,
+                total_file_bytes: cached.total_file_bytes,
+                entry_count: cached.entry_count,
+                saw_tracked_path: pre_fp.saw_tracked_path,
+            }));
+        }
+
+        #[cfg(all(test, unix))]
+        tree_cache.pack_calls.fetch_add(1, Ordering::Relaxed);
+        let Some(packed) = pack_directory(&root_norm, exclusions, track_rel_path, max_bytes)? else {
+            return Ok(None);
+        };
+        (packed, pre_fp)
+    } else {
+        #[cfg(all(test, unix))]
+        tree_cache.pack_calls.fetch_add(1, Ordering::Relaxed);
+        let Some((packed, pre_fp)) =
+            pack_directory_with_pre_fingerprint(&root_norm, exclusions, track_rel_path, max_bytes)?
+        else {
+            return Ok(None);
+        };
+        (packed, pre_fp)
     };
 
     let byte_len = packed.bytes.len() as u64;
-    if let Some(post_fp) = fingerprint_directory(&root_norm, exclusions, None, max_bytes)?
-        && post_fp.fingerprint == pre_fp.fingerprint
+    if !pre_fp.is_racy
+        && let Some(post_fp) = fingerprint_directory(&root_norm, exclusions, None, max_bytes)?
         && !post_fp.is_racy
+        && post_fp.fingerprint == pre_fp.fingerprint
     {
         tree_cache.insert_meta(
             meta_key,
@@ -3746,6 +4001,7 @@ fn build_report_request_from_spans(
                         fleet_compute_ms: t.fleet_compute_ms,
                         slowest_task_ms: t.slowest_task_ms,
                         slowest_bc_name,
+                        stage_breakdown: String::new(),
                     })
                 }
             }),
@@ -3855,6 +4111,7 @@ fn build_report_request_from_spans(
             fleet_compute_ms: dtlto_fleet_compute_ms,
             slowest_task_ms: dtlto_slowest_task_ms,
             slowest_bc_name: dtlto_slowest_bc_name,
+            stage_breakdown: String::new(),
         })
     };
 
@@ -4359,9 +4616,15 @@ pub struct UdsClaimGuard {
     _stream: IpcStream,
 }
 
+#[derive(Debug)]
+pub struct BuildLeaseGuard {
+    _stream: crate::client::ipc::IpcStream,
+}
+
 struct DaemonState {
     jobserver: LocalSlotBroker,
     hash_cache: Arc<FileHashCache>,
+    dag_cache: Arc<crate::client::dag::DagReadCache>,
     probe_cache: ProbeCache,
     transport: CoordinatorClientTransport,
     channels: Mutex<HashMap<(String, String), (u64, CoordinatorChannel)>>,
@@ -4393,6 +4656,11 @@ struct DaemonState {
     bg_bs_put_queue_sem: Arc<Semaphore>,
     bg_bs_puts_in_flight: AtomicUsize,
     bg_bs_puts_notify: Notify,
+    bg_local_ac_puts_in_flight: Arc<AtomicUsize>,
+    bg_local_ac_puts_notify: Arc<tokio::sync::Notify>,
+    bg_local_ac_put_queue_sem: Arc<tokio::sync::Semaphore>,
+    local_ac_touch_queue: Arc<std::sync::Mutex<Vec<(String, String, String, String)>>>,
+    local_ac_touch_flusher_active: Arc<AtomicBool>,
     tree_cache: Arc<TreeBundleCache>,
     batch_cas_unsupported: Arc<std::sync::Mutex<HashMap<String, u64>>>,
     session_leases: Arc<Mutex<HashMap<String, CoordinatorSessionLease>>>,
@@ -4433,7 +4701,13 @@ struct DaemonState {
     overlays_dir: PathBuf,
     in_flight_downloads: InFlightDownloadMap,
     missing_stubs_builds: std::sync::Mutex<HashMap<String, (Instant, u32)>>,
+    offline_stubs_builds: std::sync::Mutex<HashMap<String, (Instant, u32)>>,
+    coordinator_circuits: std::sync::Mutex<HashMap<String, CoordinatorCircuitState>>,
     swept_target_epochs: std::sync::Mutex<HashMap<(String, PathBuf), (String, u64)>>,
+    fast_rmeta_mismatch_retry_builds: std::sync::Mutex<HashSet<String>>,
+    fast_rmeta_build_stats: std::sync::Mutex<HashMap<String, (Instant, u32, u32)>>,
+    pub(crate) speculative_bs:
+        Arc<crate::client::build_script_speculative::SpeculativeBuildScriptManager>,
 }
 
 type ShadowNegativeCache = std::sync::Mutex<HashMap<(String, String, String), (String, Instant)>>;
@@ -4496,6 +4770,65 @@ impl DaemonState {
             }
         })
         .await;
+    }
+
+    pub(crate) async fn drain_bg_local_ac_puts(&self, timeout: Duration) {
+        let _ = tokio::time::timeout(timeout, async {
+            loop {
+                let notified = self.bg_local_ac_puts_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.bg_local_ac_puts_in_flight.load(Ordering::Acquire) == 0 {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await;
+    }
+
+    fn enqueue_local_ac_touch_hit(
+        &self,
+        local_ac: Arc<crate::client::local_ac::LocalActionCache>,
+        coordinator_url: String,
+        tenant_scope: String,
+        workspace_key: String,
+        action_key: String,
+    ) {
+        let should_spawn = {
+            let mut q = self
+                .local_ac_touch_queue
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if q.len() < MAX_PENDING_LOCAL_AC_TOUCHES {
+                q.push((coordinator_url, tenant_scope, workspace_key, action_key));
+            }
+            self.local_ac_touch_flusher_active
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        };
+        if should_spawn {
+            let queue = Arc::clone(&self.local_ac_touch_queue);
+            let flusher_active = Arc::clone(&self.local_ac_touch_flusher_active);
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(LOCAL_AC_TOUCH_BATCH_DELAY).await;
+                    let batch = {
+                        let mut q = queue.lock().unwrap_or_else(|p| p.into_inner());
+                        if q.is_empty() {
+                            flusher_active.store(false, Ordering::Release);
+                            break;
+                        }
+                        std::mem::take(&mut *q)
+                    };
+                    let lac_batch = Arc::clone(&local_ac);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = lac_batch.touch_hit_batch(&batch);
+                    })
+                    .await;
+                }
+            });
+        }
     }
 
     async fn drain_background_telemetry(&self, timeout: Duration) {
@@ -4587,6 +4920,7 @@ impl DaemonState {
         &self,
         coordinator_url: &str,
     ) -> anyhow::Result<(u64, CoordinatorChannel)> {
+        self.check_coordinator_circuit_open(coordinator_url)?;
         let key = self.channel_cache_key(coordinator_url);
         {
             let guard = self.channels.lock().await;
@@ -4595,14 +4929,24 @@ impl DaemonState {
             }
         }
 
-        let channel = self
+        let channel = match self
             .transport
             .connect_channel(
                 coordinator_url,
                 coordinator_connect_timeout(coordinator_url),
                 Some(self.preferred_http2_windows(coordinator_url)),
             )
-            .await?;
+            .await
+        {
+            Ok(ch) => {
+                self.record_coordinator_success(coordinator_url);
+                ch
+            }
+            Err(err) => {
+                self.record_coordinator_transport_failure(coordinator_url, Instant::now());
+                return Err(err);
+            }
+        };
 
         let mut guard = self.channels.lock().await;
         let (channel_gen, ch) = guard.entry(key).or_insert_with(|| {
@@ -4616,6 +4960,7 @@ impl DaemonState {
         &self,
         coordinator_url: &str,
     ) -> anyhow::Result<Arc<CasChannelPool>> {
+        self.check_coordinator_circuit_open(coordinator_url)?;
         let key = self.channel_cache_key(coordinator_url);
         {
             let guard = self.cas_channels.lock().await;
@@ -4632,15 +4977,21 @@ impl DaemonState {
         )?;
         let mut channels = Vec::with_capacity(pool_size);
         for _ in 0..pool_size {
-            let channel = endpoint
-                .connect()
-                .await
-                .with_context(|| format!("failed to connect to coordinator at {coordinator_url}"))?;
+            let channel = match endpoint.connect().await {
+                Ok(ch) => ch,
+                Err(err) => {
+                    self.record_coordinator_transport_failure(coordinator_url, Instant::now());
+                    return Err(err).with_context(|| {
+                        format!("failed to connect to coordinator at {coordinator_url}")
+                    });
+                }
+            };
             channels.push(tonic::service::interceptor::InterceptedService::new(
                 channel,
                 interceptor.clone(),
             ));
         }
+        self.record_coordinator_success(coordinator_url);
 
         let mut guard = self.cas_channels.lock().await;
         let pool = guard.entry(key).or_insert_with(|| {
@@ -4687,6 +5038,7 @@ impl DaemonState {
         &self,
         coordinator_url: &str,
     ) -> anyhow::Result<(u64, CoordinatorChannel, bool)> {
+        self.check_coordinator_circuit_open(coordinator_url)?;
         let key = self.channel_cache_key(coordinator_url);
         {
             let guard = self.control_channels.lock().await;
@@ -4695,14 +5047,24 @@ impl DaemonState {
             }
         }
 
-        let channel = self
+        let channel = match self
             .transport
             .connect_channel(
                 coordinator_url,
                 coordinator_connect_timeout(coordinator_url),
                 None,
             )
-            .await?;
+            .await
+        {
+            Ok(ch) => {
+                self.record_coordinator_success(coordinator_url);
+                ch
+            }
+            Err(err) => {
+                self.record_coordinator_transport_failure(coordinator_url, Instant::now());
+                return Err(err);
+            }
+        };
 
         let mut guard = self.control_channels.lock().await;
         let (channel_gen, ch) = guard.entry(key).or_insert_with(|| {
@@ -4843,17 +5205,196 @@ impl DaemonState {
     }
 
     fn reap_stale_registered_builds(&self, max_age: Duration) {
-        let mut guard = self
-            .registered_builds
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        guard.retain(|_, b| b.last_activity_at.elapsed() < max_age);
-        drop(guard);
+        let mut reaped_ids = Vec::new();
+        {
+            let mut guard = self
+                .registered_builds
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            guard.retain(|id, b| {
+                let keep = b.last_activity_at.elapsed() < max_age;
+                if !keep {
+                    reaped_ids.push(id.clone());
+                }
+                keep
+            });
+        }
+        for id in reaped_ids {
+            self.speculative_bs.cancel_build(&id);
+            let _ = self.speculative_bs.take_mismatch_retry_needed(&id);
+            let _ = self.take_fast_rmeta_mismatch_retry(&id);
+        }
         let mut missing_guard = self
             .missing_stubs_builds
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         missing_guard.retain(|_, (started, _)| started.elapsed() < max_age);
+        drop(missing_guard);
+        let mut offline_guard = self
+            .offline_stubs_builds
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        offline_guard.retain(|_, (started, _)| started.elapsed() < max_age);
+        drop(offline_guard);
+        let mut fast_rmeta_guard = self
+            .fast_rmeta_build_stats
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        fast_rmeta_guard.retain(|_, (started, _, _)| started.elapsed() < max_age);
+    }
+
+    fn record_fast_rmeta_hit(&self, build_id: &str) {
+        let trimmed = build_id.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .fast_rmeta_build_stats
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let entry = guard
+            .entry(trimmed.to_string())
+            .or_insert_with(|| (Instant::now(), 0, 0));
+        entry.0 = Instant::now();
+        entry.1 = entry.1.saturating_add(1);
+    }
+
+    fn record_fast_rmeta_mismatch(&self, build_id: &str) {
+        let trimmed = build_id.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .fast_rmeta_build_stats
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let entry = guard
+            .entry(trimmed.to_string())
+            .or_insert_with(|| (Instant::now(), 0, 0));
+        entry.0 = Instant::now();
+        entry.2 = entry.2.saturating_add(1);
+    }
+
+    fn take_fast_rmeta_stats(&self, build_id: &str) -> (u32, u32) {
+        let trimmed = build_id.trim();
+        if trimmed.is_empty() {
+            return (0, 0);
+        }
+        let mut guard = self
+            .fast_rmeta_build_stats
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        guard
+            .remove(trimmed)
+            .map(|(_, hits, mismatches)| (hits, mismatches))
+            .unwrap_or((0, 0))
+    }
+
+    fn mark_fast_rmeta_mismatch_retry(&self, build_id: &str) {
+        let trimmed = build_id.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        {
+            let mut guard = self
+                .fast_rmeta_mismatch_retry_builds
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            guard.insert(trimmed.to_string());
+        }
+        self.record_fast_rmeta_mismatch(trimmed);
+    }
+
+    fn take_fast_rmeta_mismatch_retry(&self, build_id: &str) -> bool {
+        let trimmed = build_id.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let mut guard = self
+            .fast_rmeta_mismatch_retry_builds
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        guard.remove(trimmed)
+    }
+
+    fn circuit_cooldown_for_failures(consecutive_failures: u32) -> Duration {
+        let shift = consecutive_failures.saturating_sub(1).min(2);
+        let secs = CIRCUIT_BREAKER_BASE_COOLDOWN
+            .as_secs()
+            .saturating_mul(1u64 << shift)
+            .min(CIRCUIT_BREAKER_MAX_COOLDOWN.as_secs());
+        Duration::from_secs(secs)
+    }
+
+    fn is_coordinator_circuit_open(&self, coordinator_url: &str, now: Instant) -> bool {
+        let guard = self
+            .coordinator_circuits
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        guard
+            .get(coordinator_url)
+            .is_some_and(|st| now < st.offline_until)
+    }
+
+    fn check_coordinator_circuit_open(&self, coordinator_url: &str) -> anyhow::Result<()> {
+        if self.is_coordinator_circuit_open(coordinator_url, Instant::now()) {
+            anyhow::bail!("{COORDINATOR_OFFLINE_ERR_MARKER}: {coordinator_url}");
+        }
+        Ok(())
+    }
+
+    fn record_coordinator_transport_failure(&self, coordinator_url: &str, now: Instant) {
+        let mut guard = self
+            .coordinator_circuits
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let entry = guard
+            .entry(coordinator_url.to_string())
+            .or_insert_with(|| CoordinatorCircuitState {
+                offline_until: now,
+                consecutive_failures: 0,
+            });
+        entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+        let cooldown = Self::circuit_cooldown_for_failures(entry.consecutive_failures);
+        entry.offline_until = now + cooldown;
+    }
+
+    fn record_coordinator_success(&self, coordinator_url: &str) {
+        let mut guard = self
+            .coordinator_circuits
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        guard.remove(coordinator_url);
+    }
+
+    fn record_build_offline_stubs(&self, build_id: Option<&str>, count: usize) {
+        let Some(build_id) = build_id.filter(|s| !s.is_empty()) else {
+            return;
+        };
+        if count == 0 {
+            return;
+        }
+        let add = u32::try_from(count).unwrap_or(u32::MAX);
+        let mut map = self
+            .offline_stubs_builds
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let entry = map
+            .entry(build_id.to_string())
+            .or_insert_with(|| (Instant::now(), 0));
+        entry.0 = Instant::now();
+        entry.1 = entry.1.saturating_add(add);
+    }
+
+    fn take_build_offline_stubs(&self, build_id: &str) -> u32 {
+        if build_id.is_empty() {
+            return 0;
+        }
+        let mut map = self
+            .offline_stubs_builds
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        map.remove(build_id).map(|(_, count)| count).unwrap_or(0)
     }
 
     fn record_build_missing_stubs(&self, build_id: Option<&str>, count: usize) {
@@ -6984,6 +7525,7 @@ pub async fn run_daemon_with_shutdown(
     let state = Arc::new(DaemonState {
         jobserver,
         hash_cache: Arc::new(FileHashCache::new(FILE_HASH_CACHE_MAX_ENTRIES)),
+        dag_cache: Arc::new(crate::client::dag::DagReadCache::default()),
         probe_cache: ProbeCache::new(PROBE_CACHE_TTL),
         transport,
         channels: Mutex::new(HashMap::new()),
@@ -7028,6 +7570,11 @@ pub async fn run_daemon_with_shutdown(
         bg_bs_put_queue_sem: Arc::new(Semaphore::new(MAX_BG_BS_PUT_CONCURRENCY)),
         bg_bs_puts_in_flight: AtomicUsize::new(0),
         bg_bs_puts_notify: Notify::new(),
+        bg_local_ac_puts_in_flight: Arc::new(AtomicUsize::new(0)),
+        bg_local_ac_puts_notify: Arc::new(tokio::sync::Notify::new()),
+        bg_local_ac_put_queue_sem: Arc::new(tokio::sync::Semaphore::new(MAX_QUEUED_BG_LOCAL_AC_PUTS)),
+        local_ac_touch_queue: Arc::new(std::sync::Mutex::new(Vec::new())),
+        local_ac_touch_flusher_active: Arc::new(AtomicBool::new(false)),
         tree_cache: Arc::new(TreeBundleCache::new(
             TREE_BUNDLE_META_CACHE_MAX_ENTRIES,
             TREE_BUNDLE_BYTE_CACHE_MAX_BYTES,
@@ -7073,7 +7620,14 @@ pub async fn run_daemon_with_shutdown(
         overlays_dir,
         in_flight_downloads: Arc::new(std::sync::Mutex::new(HashMap::new())),
         missing_stubs_builds: std::sync::Mutex::new(HashMap::new()),
+        offline_stubs_builds: std::sync::Mutex::new(HashMap::new()),
+        coordinator_circuits: std::sync::Mutex::new(HashMap::new()),
         swept_target_epochs: std::sync::Mutex::new(HashMap::new()),
+            fast_rmeta_mismatch_retry_builds: std::sync::Mutex::new(HashSet::new()),
+            fast_rmeta_build_stats: std::sync::Mutex::new(HashMap::new()),
+        speculative_bs: Arc::new(
+            crate::client::build_script_speculative::SpeculativeBuildScriptManager::new(),
+        ),
     });
 
     let tick_interval = idle_timeout
@@ -7097,13 +7651,9 @@ pub async fn run_daemon_with_shutdown(
             accept_res = listener.accept() => {
                 match accept_res {
                     Ok(stream) => {
-                        let mut guard = ConnGuard::new(state.clone());
                         let conn_state = state.clone();
                         tokio::spawn(async move {
-                            if let Err(err) =
-                                handle_connection_with_guard(conn_state, stream, Some(&mut guard))
-                                    .await
-                            {
+                            if let Err(err) = handle_connection_loop(conn_state, stream, true).await {
                                 tracing::debug!(error = %err, "daemon UDS connection closed");
                             }
                         });
@@ -7144,6 +7694,7 @@ pub async fn run_daemon_with_shutdown(
                     }
                     if state.bg_c_puts_in_flight.load(Ordering::Acquire) == 0
                         && state.bg_bs_puts_in_flight.load(Ordering::Acquire) == 0
+                        && state.bg_local_ac_puts_in_flight.load(Ordering::Acquire) == 0
                         && state.bg_telemetry_in_flight.load(Ordering::Acquire) == 0
                     {
                         let elapsed = state
@@ -7195,6 +7746,7 @@ pub async fn run_daemon_with_shutdown(
                 if (state.active_conns.load(Ordering::SeqCst) > 0
                     || state.bg_c_puts_in_flight.load(Ordering::Acquire) > 0
                     || state.bg_bs_puts_in_flight.load(Ordering::Acquire) > 0
+                    || state.bg_local_ac_puts_in_flight.load(Ordering::Acquire) > 0
                     || state.has_active_registered_builds()
                     || last_elapsed < Duration::from_secs(60))
                     && lease_renew_in_flight
@@ -7218,9 +7770,14 @@ pub async fn run_daemon_with_shutdown(
         }
     }
 
+    let _ = state.rpc_shutdown_tx.send(true);
+
+    state.speculative_bs.cancel_all();
+
     tokio::join!(
         state.drain_background_c_puts(BG_C_PUT_SHUTDOWN_DRAIN_TIMEOUT),
         state.drain_bg_bs_puts(BG_BS_PUT_SHUTDOWN_DRAIN_TIMEOUT),
+        state.drain_bg_local_ac_puts(BG_LOCAL_AC_PUT_SHUTDOWN_DRAIN_TIMEOUT),
     );
 
     flush_all_pending_telemetry_and_drain(&state, BUILD_TELEMETRY_SHUTDOWN_DRAIN_TIMEOUT).await;
@@ -7282,6 +7839,26 @@ async fn serve_granted_local_permit(
     Ok(())
 }
 
+fn is_keepalive_eligible_request(req: &DaemonRequest) -> bool {
+    !matches!(
+        req,
+        DaemonRequest::AcquireLocalPermit
+            | DaemonRequest::AcquireSpeculativePermit
+            | DaemonRequest::HoldBuildLease { .. }
+            | DaemonRequest::ExecuteShards { .. }
+            | DaemonRequest::ExecuteRemote { .. }
+            | DaemonRequest::LookupActionCache(_)
+            | DaemonRequest::HydrateStubs { .. }
+            | DaemonRequest::EnsureCasBlobs { .. }
+            | DaemonRequest::GetCObject { .. }
+            | DaemonRequest::ExecuteCRemote { .. }
+            | DaemonRequest::GetLocalCasBlob { .. }
+            | DaemonRequest::LookupBuildScriptManifest { .. }
+            | DaemonRequest::FetchBuildScriptResult { .. }
+            | DaemonRequest::Shutdown
+    )
+}
+
 #[cfg(all(test, unix))]
 async fn handle_connection(
     state: Arc<DaemonState>,
@@ -7290,26 +7867,49 @@ async fn handle_connection(
     handle_connection_with_guard(state, stream, None).await
 }
 
+#[cfg(test)]
 async fn handle_connection_with_guard(
     state: Arc<DaemonState>,
     stream: impl Into<IpcStream>,
     conn_guard: Option<&mut ConnGuard>,
 ) -> anyhow::Result<()> {
-    let (mut read_half, mut write_half) = stream.into().into_split();
-    let Some(req) = read_json_frame_opt::<_, DaemonRequest>(&mut read_half).await? else {
-        return Ok(());
-    };
-    let (req, cache_only) = match req {
-        DaemonRequest::LookupActionCache(inner) => (*inner, true),
-        req => (req, false),
-    };
-    if !matches!(req, DaemonRequest::GetInfo)
-        && let Some(g) = conn_guard
-    {
-        g.mark_active();
-    }
+    debug_assert!(conn_guard.is_none());
+    let _ = conn_guard;
+    handle_connection_loop(state, stream, false).await
+}
 
-    match req {
+async fn handle_connection_loop(
+    state: Arc<DaemonState>,
+    stream: impl Into<IpcStream>,
+    track_conn: bool,
+) -> anyhow::Result<()> {
+    let (mut read_half, mut write_half) = stream.into().into_split();
+    let mut shutdown_rx = state.rpc_shutdown_tx.subscribe();
+    loop {
+        let req = tokio::select! {
+            biased;
+            _ = shutdown_rx.wait_for(|&v| v) => return Ok(()),
+            res = read_json_frame_opt::<_, DaemonRequest>(&mut read_half) => {
+                match res? {
+                    Some(req) => req,
+                    None => return Ok(()),
+                }
+            }
+            _ = tokio::time::sleep(UDS_KEEPALIVE_IDLE_TIMEOUT) => return Ok(()),
+        };
+        let keep_alive = is_keepalive_eligible_request(&req);
+        let (req, cache_only) = match req {
+            DaemonRequest::LookupActionCache(inner) => (*inner, true),
+            req => (req, false),
+        };
+        let mut req_guard = track_conn.then(|| ConnGuard::new(Arc::clone(&state)));
+        if !matches!(req, DaemonRequest::GetInfo)
+            && let Some(g) = req_guard.as_mut()
+        {
+            g.mark_active();
+        }
+
+        match req {
         DaemonRequest::LookupActionCache(_) => anyhow::bail!("nested LookupActionCache"),
 
         DaemonRequest::AcquireLocalPermit => {
@@ -7486,6 +8086,34 @@ async fn handle_connection_with_guard(
             .await?;
         }
 
+        DaemonRequest::ResolveTransitiveDeps {
+            dag_root,
+            direct_extern_paths,
+            dep_search_dirs,
+            prefer_rmeta,
+        } => {
+            let hash_cache = state.hash_cache.clone();
+            let dag_cache = Arc::clone(&state.dag_cache);
+            let resolved = tokio::task::spawn_blocking(move || {
+                let dag_store = crate::client::dag::DagStore::with_read_cache(dag_root, dag_cache);
+                dag_store
+                    .resolve_transitive_closure_in_process(
+                        &direct_extern_paths,
+                        &dep_search_dirs,
+                        prefer_rmeta,
+                        |p| hash_cache.inspect_dep_file(p).ok(),
+                    )
+                    .map(crate::client::dag::ResolvedDepsWire::from)
+            })
+            .await
+            .context("ResolveTransitiveDeps blocking task failed")?;
+            write_json_frame(
+                &mut write_half,
+                &DaemonResponse::TransitiveDepsResolved { resolved },
+            )
+            .await?;
+        }
+
         DaemonRequest::ExecuteRemote {
             coordinator_url,
             request,
@@ -7607,12 +8235,18 @@ async fn handle_connection_with_guard(
                     res = &mut pipeline_fut => break SelectOutcome::Finished(Box::new(res)),
                     msg = event_rx.recv(), if !event_closed => match msg {
                         Some(ExecuteRemoteStreamEvent::PipelinedMetadata(pm)) => {
+                            if pm.is_speculative_fast_rmeta
+                                && let Some(bid) = build_id.as_deref()
+                            {
+                                state.record_fast_rmeta_hit(bid);
+                            }
                             let resp = DaemonResponse::ExecuteRemotePipelinedMetadata {
                                 rel_path: pm.rel_path,
                                 digest: pm.digest.clone(),
                                 size_bytes: pm.size_bytes,
                                 json_artifact_line: pm.json_artifact_line,
                                 is_stub: pm.is_stub,
+                                is_speculative_fast_rmeta: pm.is_speculative_fast_rmeta,
                             };
                             if write_json_frame(&mut write_half, &resp).await.is_err() {
                                 return Ok(());
@@ -7689,6 +8323,7 @@ async fn handle_connection_with_guard(
                     executed_speed_score,
                     stats,
                     disk_skipped_rel_paths,
+                    fast_rmeta_mismatch,
                 } => {
                     if !from_action_cache
                         && !was_sharded
@@ -7719,6 +8354,7 @@ async fn handle_connection_with_guard(
                             cas_retained,
                             stats,
                             disk_skipped_rel_paths,
+                            fast_rmeta_mismatch,
                         },
                     };
                     write_json_frame(&mut write_half, &resp).await?;
@@ -7955,10 +8591,28 @@ async fn handle_connection_with_guard(
                             .await?;
                         }
                         Err(err) => {
-                            let message = err
+                            let trial_notice = err
                                 .chain()
                                 .find_map(|c| c.downcast_ref::<tonic::Status>())
-                                .and_then(parse_trial_limit_notice)
+                                .and_then(parse_trial_limit_notice);
+                            if trial_notice.is_none() {
+                                if is_coordinator_offline_or_transport_error(&err) {
+                                    state.record_build_offline_stubs(
+                                        build_id.as_deref(),
+                                        targets.len(),
+                                    );
+                                }
+                                if err.chain().any(|c| {
+                                    c.downcast_ref::<tonic::Status>()
+                                        .is_some_and(is_transport_status)
+                                }) {
+                                    state.record_coordinator_transport_failure(
+                                        &coordinator_url,
+                                        Instant::now(),
+                                    );
+                                }
+                            }
+                            let message = trial_notice
                                 .unwrap_or_else(|| format!("HydrateStubs failed: {err:#}"));
                             write_json_frame(
                                 &mut write_half,
@@ -8040,6 +8694,7 @@ async fn handle_connection_with_guard(
                 return Ok(());
             }
 
+            let unique_reqs_count = unique_reqs.len();
             let ensure_fut = async {
                 let mut pinned: Vec<PinnedCasBlob> = Vec::with_capacity(unique_reqs.len());
                 let mut pin_guards: Vec<PinGuard> = Vec::with_capacity(unique_reqs.len());
@@ -8196,10 +8851,28 @@ async fn handle_connection_with_guard(
                             pin_guards
                         }
                         Err(err) => {
-                            let message = err
+                            let trial_notice = err
                                 .chain()
                                 .find_map(|c| c.downcast_ref::<tonic::Status>())
-                                .and_then(parse_trial_limit_notice)
+                                .and_then(parse_trial_limit_notice);
+                            if trial_notice.is_none() {
+                                if is_coordinator_offline_or_transport_error(&err) {
+                                    state.record_build_offline_stubs(
+                                        build_id.as_deref(),
+                                        unique_reqs_count,
+                                    );
+                                }
+                                if err.chain().any(|c| {
+                                    c.downcast_ref::<tonic::Status>()
+                                        .is_some_and(is_transport_status)
+                                }) {
+                                    state.record_coordinator_transport_failure(
+                                        &coordinator_url,
+                                        Instant::now(),
+                                    );
+                                }
+                            }
+                            let message = trial_notice
                                 .unwrap_or_else(|| format!("EnsureCasBlobs failed: {err:#}"));
                             write_json_frame(
                                 &mut write_half,
@@ -8250,7 +8923,7 @@ async fn handle_connection_with_guard(
             host_triple,
             timeout_ms,
         } => {
-            let prost_bytes = match fetch_cluster_status_once_or_retry(
+            let (prost_bytes, offline) = match fetch_cluster_status_once_or_retry(
                 &state,
                 &coordinator_url,
                 host_triple,
@@ -8260,7 +8933,7 @@ async fn handle_connection_with_guard(
             {
                 ClusterStatusProbeOutcome::Ok(status) => {
                     let _ = state.record_cluster_status(&coordinator_url, &status);
-                    Some(status.encode_to_vec())
+                    (Some(status.encode_to_vec()), false)
                 }
                 ClusterStatusProbeOutcome::TimedOut => {
                     tracing::debug!(
@@ -8268,22 +8941,32 @@ async fn handle_connection_with_guard(
                         timeout_ms,
                         "GetClusterStatus timed out"
                     );
-                    None
+                    (None, true)
                 }
-                ClusterStatusProbeOutcome::TransportError(err)
-                | ClusterStatusProbeOutcome::NonTransportError(err) => {
+                ClusterStatusProbeOutcome::TransportError(err) => {
                     tracing::debug!(
                         %coordinator_url,
                         error = %err,
                         "GetClusterStatus RPC failed"
                     );
-                    None
+                    (None, true)
+                }
+                ClusterStatusProbeOutcome::NonTransportError(err) => {
+                    tracing::debug!(
+                        %coordinator_url,
+                        error = %err,
+                        "GetClusterStatus RPC failed"
+                    );
+                    (None, false)
                 }
             };
 
             write_json_frame(
                 &mut write_half,
-                &DaemonResponse::ClusterStatusResult { prost_bytes },
+                &DaemonResponse::ClusterStatusResult {
+                    prost_bytes,
+                    offline,
+                },
             )
             .await?;
         }
@@ -8925,6 +9608,12 @@ async fn handle_connection_with_guard(
             exit_code,
             wall_ms,
         } => {
+            state.speculative_bs.cancel_build(&build_id);
+            let speculative_mismatch_retry_needed =
+                state.speculative_bs.take_mismatch_retry_needed(&build_id);
+            let fast_rmeta_mismatch_retry_needed =
+                state.take_fast_rmeta_mismatch_retry(&build_id);
+            let (fast_rmeta_hits, fast_rmeta_mismatches) = state.take_fast_rmeta_stats(&build_id);
             {
                 let mut reg = state
                     .registered_builds
@@ -8933,6 +9622,7 @@ async fn handle_connection_with_guard(
                 reg.remove(&build_id);
             }
             state.take_build_missing_stubs(&build_id);
+            state.take_build_offline_stubs(&build_id);
             let finalized = {
                 let mut guard = state.build_telemetry.lock().await;
                 guard.finish_build(&build_id, exit_code, wall_ms, state.local_speed_score)
@@ -8962,14 +9652,25 @@ async fn handle_connection_with_guard(
                 });
                 upload_build_report(&state, &coordinator_url, req).await;
             }
-            state
-                .drain_bg_bs_puts(BG_BS_PUT_FINISH_DRAIN_TIMEOUT)
-                .await;
-            let resp = match dtlto_summary {
-                Some(s) => DaemonResponse::BuildFinished {
-                    dtlto_summary: Some(s),
-                },
-                None => DaemonResponse::Ack,
+            tokio::join!(
+                state.drain_bg_bs_puts(BG_BS_PUT_FINISH_DRAIN_TIMEOUT),
+                state.drain_bg_local_ac_puts(BG_LOCAL_AC_PUT_FINISH_DRAIN_TIMEOUT),
+            );
+            let resp = if dtlto_summary.is_some()
+                || speculative_mismatch_retry_needed
+                || fast_rmeta_mismatch_retry_needed
+                || fast_rmeta_hits > 0
+                || fast_rmeta_mismatches > 0
+            {
+                DaemonResponse::BuildFinished {
+                    dtlto_summary,
+                    speculative_mismatch_retry_needed,
+                    fast_rmeta_mismatch_retry_needed,
+                    fast_rmeta_hits,
+                    fast_rmeta_mismatches,
+                }
+            } else {
+                DaemonResponse::Ack
             };
             write_json_frame(&mut write_half, &resp).await?;
         }
@@ -9465,6 +10166,140 @@ async fn handle_connection_with_guard(
             write_json_frame(&mut write_half, &DaemonResponse::Ack).await?;
         }
 
+        DaemonRequest::RecordBuildScriptHint { hint_key, hint } => {
+            if let Some(local_ac) = state.local_ac.clone() {
+                match tokio::task::spawn_blocking(move || {
+                    local_ac.put_build_script_hint(&hint_key, &hint)
+                })
+                .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        tracing::debug!(error = %err, "put_build_script_hint failed");
+                    }
+                    Err(err) => {
+                        tracing::debug!(error = %err, "put_build_script_hint task failed");
+                    }
+                }
+            }
+            write_json_frame(&mut write_half, &DaemonResponse::Ack).await?;
+        }
+
+        DaemonRequest::LookupBuildScriptHint { hint_key } => {
+            let hint = match state.local_ac.clone() {
+                None => None,
+                Some(local_ac) => {
+                    match tokio::task::spawn_blocking(move || {
+                        local_ac.get_build_script_hint(&hint_key)
+                    })
+                    .await
+                    {
+                        Ok(Ok(hint)) => hint,
+                        Ok(Err(err)) => {
+                            tracing::debug!(error = %err, "get_build_script_hint failed");
+                            None
+                        }
+                        Err(err) => {
+                            tracing::debug!(error = %err, "get_build_script_hint task failed");
+                            None
+                        }
+                    }
+                }
+            };
+            write_json_frame(&mut write_half, &DaemonResponse::BuildScriptHintLookup { hint })
+                .await?;
+        }
+
+        DaemonRequest::PoisonBuildScriptHint { hint_key } => {
+            if let Some(local_ac) = state.local_ac.clone() {
+                match tokio::task::spawn_blocking(move || {
+                    local_ac.poison_build_script_hint(&hint_key)
+                })
+                .await
+                {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        tracing::debug!(error = %err, "poison_build_script_hint failed");
+                    }
+                    Err(err) => {
+                        tracing::debug!(error = %err, "poison_build_script_hint task failed");
+                    }
+                }
+            }
+            write_json_frame(&mut write_half, &DaemonResponse::Ack).await?;
+        }
+
+        DaemonRequest::StartSpeculativeBuildScript {
+            build_id,
+            canonical_out_dir,
+            hint_key,
+            predicted_canonical_directives,
+            req,
+        } => {
+            let Some(helper_exe) = state
+                .runtime_meta
+                .exe_path
+                .clone()
+                .or_else(|| std::env::current_exe().ok())
+            else {
+                write_json_frame(
+                    &mut write_half,
+                    &DaemonResponse::Error {
+                        message: "unable to resolve shardc executable path".to_string(),
+                    },
+                )
+                .await?;
+                return Ok(());
+            };
+            let resp = match state.speculative_bs.start_job(
+                build_id,
+                canonical_out_dir,
+                hint_key,
+                predicted_canonical_directives,
+                helper_exe,
+                *req,
+                state.local_ac.clone(),
+            ) {
+                Ok(()) => DaemonResponse::Ack,
+                Err(err) => DaemonResponse::Error {
+                    message: format!("StartSpeculativeBuildScript failed: {err:#}"),
+                },
+            };
+            write_json_frame(&mut write_half, &resp).await?;
+        }
+
+        DaemonRequest::LookupSpeculativeBuildScript { canonical_out_dir } => {
+            let hint_key = state.speculative_bs.active_hint_key(&canonical_out_dir);
+            let active = hint_key.is_some();
+            write_json_frame(
+                &mut write_half,
+                &DaemonResponse::SpeculativeBuildScriptLookup { active, hint_key },
+            )
+            .await?;
+        }
+
+        DaemonRequest::WaitSpeculativeBuildScript { canonical_out_dir } => {
+            let outcome = tokio::select! {
+                outcome = state.speculative_bs.wait_for_out_dir(&canonical_out_dir) => outcome,
+                _ = wait_for_uds_eof(&mut read_half) => return Ok(()),
+            };
+            write_json_frame(
+                &mut write_half,
+                &DaemonResponse::SpeculativeBuildScriptWait { outcome },
+            )
+            .await?;
+        }
+
+        DaemonRequest::WaitSpeculativeBuildScriptDep { dep_paths } => {
+            for dep_path in dep_paths {
+                tokio::select! {
+                    _ = state.speculative_bs.wait_for_dep_prefix(&dep_path) => {}
+                    _ = wait_for_uds_eof(&mut read_half) => return Ok(()),
+                }
+            }
+            write_json_frame(&mut write_half, &DaemonResponse::Ack).await?;
+        }
+
         DaemonRequest::FindMissingCasBlobs {
             coordinator_url,
             digests,
@@ -9619,6 +10454,47 @@ async fn handle_connection_with_guard(
             .await?;
         }
 
+        DaemonRequest::HoldBuildLease { build_id } => {
+            if write_json_frame(&mut write_half, &DaemonResponse::Ack)
+                .await
+                .is_err()
+            {
+                state.speculative_bs.cancel_build(&build_id);
+                let _ = state.take_fast_rmeta_mismatch_retry(&build_id);
+                let _ = state.take_fast_rmeta_stats(&build_id);
+                return Ok(());
+            }
+            let mut shutdown_rx = state.rpc_shutdown_tx.subscribe();
+            tokio::select! {
+                _ = wait_for_uds_eof(&mut read_half) => {
+                    state.speculative_bs.cancel_build(&build_id);
+                    let _ = state.take_fast_rmeta_mismatch_retry(&build_id);
+                    let _ = state.take_fast_rmeta_stats(&build_id);
+                }
+                _ = shutdown_rx.wait_for(|&v| v) => {
+                    state.speculative_bs.cancel_build(&build_id);
+                    let _ = state.take_fast_rmeta_mismatch_retry(&build_id);
+                    let _ = state.take_fast_rmeta_stats(&build_id);
+                }
+            }
+        }
+
+        DaemonRequest::MarkFastRmetaMismatchRetry { build_id } => {
+            state.mark_fast_rmeta_mismatch_retry(&build_id);
+            write_json_frame(&mut write_half, &DaemonResponse::Ack).await?;
+        }
+
+        DaemonRequest::TakeBuildOfflineStubs { build_id } => {
+            let offline_stubs_count = state.take_build_offline_stubs(&build_id);
+            write_json_frame(
+                &mut write_half,
+                &DaemonResponse::BuildOfflineStubs {
+                    offline_stubs_count,
+                },
+            )
+            .await?;
+        }
+
         DaemonRequest::GetInfo => {
             let mut connected_urls = BTreeSet::new();
             {
@@ -9707,9 +10583,11 @@ async fn handle_connection_with_guard(
         }
 
         DaemonRequest::Shutdown => {
+            state.speculative_bs.cancel_all();
             tokio::join!(
                 state.drain_background_c_puts(BG_C_PUT_SHUTDOWN_DRAIN_TIMEOUT),
                 state.drain_bg_bs_puts(BG_BS_PUT_SHUTDOWN_DRAIN_TIMEOUT),
+                state.drain_bg_local_ac_puts(BG_LOCAL_AC_PUT_SHUTDOWN_DRAIN_TIMEOUT),
             );
             flush_all_pending_telemetry_and_drain(
                 &state,
@@ -9729,6 +10607,12 @@ async fn handle_connection_with_guard(
             .await;
             let _ = write_json_frame(&mut write_half, &DaemonResponse::ShutdownAck).await;
             let _ = state.rpc_shutdown_tx.send(true);
+        }
+    }
+
+        drop(req_guard);
+        if !keep_alive {
+            break;
         }
     }
 
@@ -10906,6 +11790,24 @@ async fn try_decode_and_pin_local_bs_result(
     }
 }
 
+fn spawn_bg_local_ac_write(state: &DaemonState, f: impl FnOnce() + Send + 'static) {
+    let Ok(queue_permit) = state.bg_local_ac_put_queue_sem.clone().try_acquire_owned() else {
+        return;
+    };
+    state
+        .bg_local_ac_puts_in_flight
+        .fetch_add(1, Ordering::AcqRel);
+    let bg_guard = BgLocalAcPutInFlightGuard {
+        in_flight: Arc::clone(&state.bg_local_ac_puts_in_flight),
+        notify: Arc::clone(&state.bg_local_ac_puts_notify),
+        _queue_permit: queue_permit,
+    };
+    tokio::spawn(async move {
+        let _bg_guard = bg_guard;
+        let _ = tokio::task::spawn_blocking(f).await;
+    });
+}
+
 async fn handle_lookup_build_script_manifest(
     state: &DaemonState,
     coordinator_url: String,
@@ -11142,24 +12044,30 @@ async fn handle_lookup_build_script_manifest(
     if !resp.cache_epoch.is_empty()
         && let Some(local_ac) = state.local_ac.clone()
     {
-        let coord = coordinator_url.clone();
-        let scope = tenant_scope.clone();
-        let epoch = resp.cache_epoch.clone();
-        let reconciled = tokio::task::spawn_blocking(move || {
-            local_ac.reconcile_build_script_epoch(&coord, &scope, &epoch)
-        })
-        .await;
-        match reconciled {
-            Ok(Ok(true)) => {
-                state.clear_remote_digests(&coordinator_url);
-                state.invalidate_local_ac_verify(&coordinator_url);
-            }
-            Ok(Ok(false)) => {}
-            Ok(Err(err)) => {
-                tracing::debug!(%coordinator_url, error = %err, "reconcile_build_script_epoch failed");
-            }
-            Err(err) => {
-                tracing::debug!(%coordinator_url, error = %err, "reconcile_build_script_epoch task failed");
+        let epoch_already_matches = matches!(
+            local_ac.get_scope_meta_cached(&coordinator_url, &tenant_scope),
+            Some(Some(ref meta)) if meta.cache_epoch == resp.cache_epoch
+        );
+        if !epoch_already_matches {
+            let coord = coordinator_url.clone();
+            let scope = tenant_scope.clone();
+            let epoch = resp.cache_epoch.clone();
+            let reconciled = tokio::task::spawn_blocking(move || {
+                local_ac.reconcile_build_script_epoch(&coord, &scope, &epoch)
+            })
+            .await;
+            match reconciled {
+                Ok(Ok(true)) => {
+                    state.clear_remote_digests(&coordinator_url);
+                    state.invalidate_local_ac_verify(&coordinator_url);
+                }
+                Ok(Ok(false)) => {}
+                Ok(Err(err)) => {
+                    tracing::debug!(%coordinator_url, error = %err, "reconcile_build_script_epoch failed");
+                }
+                Err(err) => {
+                    tracing::debug!(%coordinator_url, error = %err, "reconcile_build_script_epoch task failed");
+                }
             }
         }
     }
@@ -11194,7 +12102,7 @@ async fn handle_lookup_build_script_manifest(
             let epoch = resp.cache_epoch.clone();
             let t1_key = tier1_manifest_key;
             let t2_key = tier2_manifest_key;
-            let _ = tokio::task::spawn_blocking(move || {
+            spawn_bg_local_ac_write(state, move || {
                 for v in t1_to_cache {
                     if let Err(err) = local_ac.merge_build_script_manifest_variant_if_epoch_matches(
                         &coord, &scope, &epoch, &t1_key, v,
@@ -11209,8 +12117,7 @@ async fn handle_lookup_build_script_manifest(
                         tracing::debug!(error = %err, "ignoring invalid tier2 variant during local manifest write-through");
                     }
                 }
-            })
-            .await;
+            });
         }
     }
 
@@ -11246,14 +12153,13 @@ async fn handle_lookup_build_script_manifest(
             let epoch = resp.cache_epoch.clone();
             let ck = concrete_key.clone();
             let rb = result_bytes.clone();
-            let _ = tokio::task::spawn_blocking(move || {
+            spawn_bg_local_ac_write(state, move || {
                 if let Err(err) =
                     local_ac.put_build_script_result_if_epoch_matches(&coord, &scope, &epoch, &ck, &rb)
                 {
                     tracing::debug!(error = %err, "fast-path build script local result write-through failed");
                 }
-            })
-            .await;
+            });
         }
         fast_blob_size = result.out_dir_tree_size_bytes;
         fast_concrete_key = Some(concrete_key);
@@ -11467,14 +12373,13 @@ async fn handle_fetch_build_script_result(
         let epoch = cache_epoch;
         let ck = concrete_key;
         let rb = result_bytes.clone();
-        let _ = tokio::task::spawn_blocking(move || {
+        spawn_bg_local_ac_write(state, move || {
             if let Err(err) =
                 local_ac.put_build_script_result_if_epoch_matches(&coord, &scope, &epoch, &ck, &rb)
             {
                 tracing::debug!(error = %err, "remote build script result local write-through failed");
             }
-        })
-        .await;
+        });
     }
 
     (
@@ -12044,6 +12949,7 @@ async fn fetch_cluster_status_once_or_retry(
                 .await
             {
                 Ok(resp) => {
+                    state.record_coordinator_success(coordinator_url);
                     state.record_coordinator_rtt(
                         coordinator_url,
                         rtt_started.elapsed().as_secs_f64() * 1000.0,
@@ -12058,6 +12964,10 @@ async fn fetch_cluster_status_once_or_retry(
                         if attempt == 0 && was_cached {
                             continue;
                         }
+                        state.record_coordinator_transport_failure(
+                            coordinator_url,
+                            Instant::now(),
+                        );
                         return ClusterStatusProbeOutcome::TransportError(status.into());
                     }
                     return ClusterStatusProbeOutcome::NonTransportError(status.into());
@@ -12068,7 +12978,10 @@ async fn fetch_cluster_status_once_or_retry(
     };
     match tokio::time::timeout(probe_timeout, fut).await {
         Ok(outcome) => outcome,
-        Err(_elapsed) => ClusterStatusProbeOutcome::TimedOut,
+        Err(_elapsed) => {
+            state.record_coordinator_transport_failure(coordinator_url, Instant::now());
+            ClusterStatusProbeOutcome::TimedOut
+        }
     }
 }
 
@@ -12095,6 +13008,7 @@ enum RemotePipelineOutcome {
         executed_speed_score: f64,
         stats: RemoteTraceStats,
         disk_skipped_rel_paths: HashSet<String>,
+        fast_rmeta_mismatch: bool,
     },
     Fallback {
         reason: String,
@@ -12135,6 +13049,18 @@ fn is_transport_status(status: &tonic::Status) -> bool {
         || msg.contains("broken pipe")
         || msg.contains("transport error")
         || msg.contains("h2 protocol error")
+}
+
+fn is_coordinator_offline_or_transport_error(err: &anyhow::Error) -> bool {
+    if err.chain().any(|c| {
+        c.downcast_ref::<tonic::Status>()
+            .is_some_and(is_transport_status)
+    }) {
+        return true;
+    }
+    let msg = format!("{err:#}");
+    msg.contains(COORDINATOR_OFFLINE_ERR_MARKER)
+        || msg.contains("failed to connect to coordinator at ")
 }
 
 #[derive(Clone)]
@@ -12545,18 +13471,24 @@ async fn maybe_store_local_ac_entry(
     }
 
     let tenant_scope = state.transport.tenant_scope();
-    let lac_meta = Arc::clone(local_ac);
-    let coord_meta = coordinator_url.to_string();
-    let tenant_meta = tenant_scope.clone();
-    let Some(scope_meta) = tokio::task::spawn_blocking(move || {
-        lac_meta
-            .get_scope_meta(&coord_meta, &tenant_meta)
+    let scope_meta_opt =
+        if let Some(cached) = local_ac.get_scope_meta_cached(coordinator_url, &tenant_scope) {
+            cached
+        } else {
+            let lac_meta = Arc::clone(local_ac);
+            let coord_meta = coordinator_url.to_string();
+            let tenant_meta = tenant_scope.clone();
+            tokio::task::spawn_blocking(move || {
+                lac_meta
+                    .get_scope_meta(&coord_meta, &tenant_meta)
+                    .ok()
+                    .flatten()
+            })
+            .await
             .ok()
             .flatten()
-    })
-    .await
-    .ok()
-    .flatten() else {
+        };
+    let Some(scope_meta) = scope_meta_opt else {
         return;
     };
     if scope_meta.cache_epoch != epoch {
@@ -12610,6 +13542,18 @@ async fn maybe_store_local_ac_entry(
         }
     }
 
+    let Ok(queue_permit) = state.bg_local_ac_put_queue_sem.clone().try_acquire_owned() else {
+        return;
+    };
+    state
+        .bg_local_ac_puts_in_flight
+        .fetch_add(1, Ordering::AcqRel);
+    let bg_guard = BgLocalAcPutInFlightGuard {
+        in_flight: Arc::clone(&state.bg_local_ac_puts_in_flight),
+        notify: Arc::clone(&state.bg_local_ac_puts_notify),
+        _queue_permit: queue_permit,
+    };
+
     let lac_put = Arc::clone(local_ac);
     let coord_put = coordinator_url.to_string();
     let tenant_put = tenant_scope;
@@ -12617,18 +13561,21 @@ async fn maybe_store_local_ac_entry(
     let epoch_put = epoch.to_string();
     let mk_put = mk.to_string();
     let result_put = result.clone();
-    let _ = tokio::task::spawn_blocking(move || {
-        lac_put.put_if_epoch_matches(
-            &coord_put,
-            &tenant_put,
-            &ws_put,
-            &epoch_put,
-            &mk_put,
-            &result_put,
-            &small_blobs,
-        )
-    })
-    .await;
+    tokio::spawn(async move {
+        let _bg_guard = bg_guard;
+        let _ = tokio::task::spawn_blocking(move || {
+            lac_put.put_if_epoch_matches(
+                &coord_put,
+                &tenant_put,
+                &ws_put,
+                &epoch_put,
+                &mk_put,
+                &result_put,
+                &small_blobs,
+            )
+        })
+        .await;
+    });
 }
 
 fn compute_disk_skipped_dwo_outputs(
@@ -12793,6 +13740,7 @@ async fn try_complete_from_ac_hit(
                 executed_speed_score: 0.0,
                 stats: stats.clone(),
                 disk_skipped_rel_paths,
+                fast_rmeta_mismatch: false,
             })
         }
         Err(OutputDownloadError::NotFound(digest)) => {
@@ -13728,33 +14676,43 @@ async fn execute_remote_pipeline_with_delta(
         && !state.is_verify_and_pin_unsupported(coordinator_url, current_channel_gen)
     {
         let tenant_scope = state.transport.tenant_scope();
-        let local_ac_lookup = Arc::clone(local_ac);
-        let coord_owned = coordinator_url.to_string();
-        let tenant_owned = tenant_scope.clone();
-        let ak_owned = action_key.to_string();
-        let sec_owned = secondary_action_key.clone();
-        let bc_owned = bitcode_action_key.clone();
         let lookup_res: Option<(
             crate::client::local_ac::LocalAcEntry,
             crate::client::local_ac::ScopeMeta,
-        )> = tokio::task::spawn_blocking(move || {
-            let entry = local_ac_lookup
-                .get(
-                    &coord_owned,
-                    &tenant_owned,
-                    &ak_owned,
-                    sec_owned.as_deref(),
-                    bc_owned.as_deref(),
-                )
-                .ok()??;
-            let scope_meta = local_ac_lookup
-                .get_scope_meta(&coord_owned, &tenant_owned)
-                .ok()??;
-            Some((entry, scope_meta))
-        })
-        .await
-        .ok()
-        .flatten();
+        )> = if !local_ac.might_contain_any(
+            coordinator_url,
+            &tenant_scope,
+            action_key,
+            secondary_action_key.as_deref(),
+            bitcode_action_key.as_deref(),
+        ) {
+            None
+        } else {
+            let local_ac_lookup = Arc::clone(local_ac);
+            let coord_owned = coordinator_url.to_string();
+            let tenant_owned = tenant_scope.clone();
+            let ak_owned = action_key.to_string();
+            let sec_owned = secondary_action_key.clone();
+            let bc_owned = bitcode_action_key.clone();
+            tokio::task::spawn_blocking(move || {
+                let entry = local_ac_lookup
+                    .get(
+                        &coord_owned,
+                        &tenant_owned,
+                        &ak_owned,
+                        sec_owned.as_deref(),
+                        bc_owned.as_deref(),
+                    )
+                    .ok()??;
+                let scope_meta = local_ac_lookup
+                    .get_scope_meta(&coord_owned, &tenant_owned)
+                    .ok()??;
+                Some((entry, scope_meta))
+            })
+            .await
+            .ok()
+            .flatten()
+        };
         if let Some((entry, scope_meta)) = lookup_res
             && linked_glibc_compatible_for_request(&req, &entry.result)
             && (!is_linked_binary
@@ -13943,15 +14901,13 @@ async fn execute_remote_pipeline_with_delta(
                     stats.output_files = entry.result.outputs.len() as u32;
                     stats.orig_compile_ms = entry.result.orig_compile_ms;
                     stats.orig_worker_speed_score = entry.result.orig_worker_speed_score;
-                    let local_ac_touch = Arc::clone(local_ac);
-                    let coord_touch = coordinator_url.to_string();
-                    let tenant_touch = tenant_scope.clone();
-                    let ws_touch = workspace_key.clone();
-                    let ak_touch = entry.matched_action_key.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        local_ac_touch.touch_hit(&coord_touch, &tenant_touch, &ws_touch, &ak_touch)
-                    })
-                    .await;
+                    state.enqueue_local_ac_touch_hit(
+                        Arc::clone(local_ac),
+                        coordinator_url.to_string(),
+                        tenant_scope.clone(),
+                        workspace_key.clone(),
+                        entry.matched_action_key.clone(),
+                    );
                     state.mark_remote_digests_known(
                         coordinator_url,
                         required_remote,
@@ -13970,6 +14926,7 @@ async fn execute_remote_pipeline_with_delta(
                         executed_speed_score: 0.0,
                         stats,
                         disk_skipped_rel_paths,
+                        fast_rmeta_mismatch: false,
                     };
                 }
             }
@@ -13979,20 +14936,26 @@ async fn execute_remote_pipeline_with_delta(
     // Snapshot pre-RPC cache_epoch BEFORE issuing PrepareAction / GetActionResult / Execute.
     let pre_rpc_epoch: Option<String> = if local_ac_enabled && registered_build.is_some() {
         if let Some(lac) = state.local_ac.as_ref() {
-            let lac_epoch = Arc::clone(lac);
-            let coord_epoch = coordinator_url.to_string();
             let tenant_epoch = state.transport.tenant_scope();
-            tokio::task::spawn_blocking(move || {
-                lac_epoch
-                    .get_scope_meta(&coord_epoch, &tenant_epoch)
+            let scope_meta_opt =
+                if let Some(cached) = lac.get_scope_meta_cached(coordinator_url, &tenant_epoch) {
+                    cached
+                } else {
+                    let lac_epoch = Arc::clone(lac);
+                    let coord_epoch = coordinator_url.to_string();
+                    tokio::task::spawn_blocking(move || {
+                        lac_epoch
+                            .get_scope_meta(&coord_epoch, &tenant_epoch)
+                            .ok()
+                            .flatten()
+                    })
+                    .await
                     .ok()
                     .flatten()
-            })
-            .await
-            .ok()
-            .flatten()
-            .map(|m| m.cache_epoch)
-            .filter(|e| !e.is_empty())
+                };
+            scope_meta_opt
+                .map(|m| m.cache_epoch)
+                .filter(|e| !e.is_empty())
         } else {
             None
         }
@@ -14760,6 +15723,7 @@ async fn execute_remote_pipeline_with_delta(
                                         is_stub: true,
                                         data: Vec::new(),
                                         json_artifact_line: pm.json_artifact_line,
+                                        is_speculative_fast_rmeta: pm.is_speculative_fast_rmeta,
                                     },
                                 ))
                                 .await;
@@ -14823,6 +15787,7 @@ async fn execute_remote_pipeline_with_delta(
                                         is_stub: false,
                                         data,
                                         json_artifact_line: pm.json_artifact_line,
+                                        is_speculative_fast_rmeta: pm.is_speculative_fast_rmeta,
                                     },
                                 ))
                                 .await;
@@ -15219,6 +16184,7 @@ async fn execute_remote_pipeline_with_delta(
                                     executed_speed_score: ev.executed_speed_score,
                                     stats,
                                     disk_skipped_rel_paths,
+                                    fast_rmeta_mismatch: ev.fast_rmeta_mismatch,
                                 };
                             }
                             Err(OutputDownloadError::NotFound(digest)) => {
@@ -15287,6 +16253,7 @@ async fn execute_remote_pipeline_with_delta(
                             executed_speed_score: ev.executed_speed_score,
                             stats,
                             disk_skipped_rel_paths: HashSet::new(),
+                            fast_rmeta_mismatch: false,
                         };
                     }
                 }
@@ -17456,6 +18423,392 @@ fn decode_presigned_zstd_stream<W: std::io::Write>(
     Ok(bounded.inner)
 }
 
+/// Parses an HTTP `Content-Range` header of the form `bytes <start>-<end>/<total>`
+/// (trimming surrounding ASCII whitespace) and returns `(start, end, total)`.
+/// Returns `None` on malformed, unsatisfied (`bytes */N`), or invalid ranges (`start > end || end >= total`).
+fn parse_http_content_range(header_val: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = header_val.trim();
+    let rest = trimmed.strip_prefix("bytes ")?;
+    let (range_part, total_str) = rest.split_once('/')?;
+    let (start_str, end_str) = range_part.split_once('-')?;
+    let start: u64 = start_str.parse().ok()?;
+    let end: u64 = end_str.parse().ok()?;
+    let total: u64 = total_str.parse().ok()?;
+    if start > end || end >= total {
+        return None;
+    }
+    Some((start, end, total))
+}
+
+/// Returns true for transient HTTP statuses worth retrying on a presigned S3 range request.
+fn is_retryable_presigned_status(status: reqwest::StatusCode) -> bool {
+    status.is_server_error()
+        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        || status == reqwest::StatusCode::REQUEST_TIMEOUT
+}
+
+/// RAII wrapper around `VecDeque<JoinHandle<T>>` that aborts all remaining tasks on Drop
+/// (including async cancellation via `tokio::select!` or early `?` returns).
+struct AbortOnDropQueue<T>(VecDeque<tokio::task::JoinHandle<T>>);
+
+impl<T> AbortOnDropQueue<T> {
+    fn new() -> Self {
+        Self(VecDeque::new())
+    }
+
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn push_back(&mut self, handle: tokio::task::JoinHandle<T>) {
+        self.0.push_back(handle);
+    }
+
+    /// Awaits the front handle in place (so dropping the future mid-await still aborts it!),
+    /// popping it only after completion.
+    async fn join_front(&mut self) -> Option<Result<T, tokio::task::JoinError>> {
+        let res = self.0.front_mut()?.await;
+        self.0.pop_front();
+        Some(res)
+    }
+
+    fn abort_all(&mut self) {
+        while let Some(h) = self.0.pop_front() {
+            h.abort();
+        }
+    }
+}
+
+impl<T> Drop for AbortOnDropQueue<T> {
+    fn drop(&mut self) {
+        self.abort_all();
+    }
+}
+
+async fn finish_presigned_blocking_stream<T>(
+    stream_res: anyhow::Result<bool>,
+    tx: mpsc::Sender<Option<Vec<u8>>>,
+    blocking_handle: tokio::task::JoinHandle<anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    drop(tx);
+    match stream_res {
+        Err(err) => {
+            let _ = blocking_handle.await;
+            Err(err)
+        }
+        Ok(false) => match blocking_handle.await {
+            Ok(Err(e)) => Err(e),
+            Err(je) => Err(anyhow::anyhow!("presigned decode task failed: {je}")),
+            Ok(Ok(_)) => Err(anyhow::anyhow!("presigned decode task exited early")),
+        },
+        Ok(true) => blocking_handle
+            .await
+            .map_err(|je| anyhow::anyhow!("presigned decode task failed: {je}"))?,
+    }
+}
+
+async fn fetch_presigned_range_chunk(
+    http: reqwest::Client,
+    parsed_url: reqwest::Url,
+    r_start: u64,
+    r_end: u64,
+    expected_total: u64,
+) -> anyhow::Result<Vec<u8>> {
+    let expected_len: usize = usize::try_from(
+        r_end
+            .checked_sub(r_start)
+            .and_then(|d| d.checked_add(1))
+            .ok_or_else(|| anyhow::anyhow!("presigned range length overflow"))?,
+    )
+    .map_err(|_| anyhow::anyhow!("presigned range length exceeds usize"))?;
+
+    for attempt in 0..PRESIGNED_RANGE_GET_MAX_ATTEMPTS {
+        let mut resp = match http
+            .get(parsed_url.clone())
+            .header(reqwest::header::RANGE, format!("bytes={r_start}-{r_end}"))
+            .send()
+            .await
+            .map_err(|e| e.without_url())
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                if attempt + 1 < PRESIGNED_RANGE_GET_MAX_ATTEMPTS {
+                    tokio::time::sleep(Duration::from_millis(50u64 << attempt)).await;
+                    continue;
+                }
+                return Err(anyhow::Error::from(err)
+                    .context(format!("presigned HTTP range GET {r_start}-{r_end} failed")));
+            }
+        };
+
+        let status = resp.status();
+        if is_retryable_presigned_status(status) {
+            if attempt + 1 < PRESIGNED_RANGE_GET_MAX_ATTEMPTS {
+                tokio::time::sleep(Duration::from_millis(50u64 << attempt)).await;
+                continue;
+            }
+            anyhow::bail!("presigned HTTP range GET {r_start}-{r_end} returned status {status}");
+        }
+        anyhow::ensure!(
+            status == reqwest::StatusCode::PARTIAL_CONTENT,
+            "presigned HTTP range GET {r_start}-{r_end} returned unexpected status {status}"
+        );
+
+        let content_range_hdr = resp
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| {
+                anyhow::anyhow!("presigned HTTP 206 missing valid Content-Range header")
+            })?;
+        let (cr_start, cr_end, cr_total) =
+            parse_http_content_range(content_range_hdr).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "presigned HTTP 206 invalid Content-Range header: {content_range_hdr}"
+                )
+            })?;
+        anyhow::ensure!(
+            (cr_start, cr_end, cr_total) == (r_start, r_end, expected_total),
+            "presigned HTTP 206 Content-Range mismatch: expected bytes {r_start}-{r_end}/{expected_total}, got bytes {cr_start}-{cr_end}/{cr_total}"
+        );
+
+        let mut buf = Vec::with_capacity(expected_len);
+        let mut body_err: Option<anyhow::Error> = None;
+        loop {
+            match resp.chunk().await.map_err(|e| e.without_url()) {
+                Ok(Some(chunk)) => {
+                    if !buf
+                        .len()
+                        .checked_add(chunk.len())
+                        .is_some_and(|n| n <= expected_len)
+                    {
+                        anyhow::bail!(
+                            "presigned range response exceeded expected length ({expected_len} bytes)"
+                        );
+                    }
+                    buf.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    body_err = Some(anyhow::Error::from(err).context(format!(
+                        "presigned HTTP range {r_start}-{r_end} stream read failed"
+                    )));
+                    break;
+                }
+            }
+        }
+        if let Some(err) = body_err {
+            if attempt + 1 < PRESIGNED_RANGE_GET_MAX_ATTEMPTS {
+                tokio::time::sleep(Duration::from_millis(50u64 << attempt)).await;
+                continue;
+            }
+            return Err(err);
+        }
+        if buf.len() != expected_len {
+            if attempt + 1 < PRESIGNED_RANGE_GET_MAX_ATTEMPTS {
+                tokio::time::sleep(Duration::from_millis(50u64 << attempt)).await;
+                continue;
+            }
+            anyhow::bail!(
+                "presigned range response truncated: expected {expected_len} bytes, got {}",
+                buf.len()
+            );
+        }
+        return Ok(buf);
+    }
+
+    anyhow::bail!("presigned HTTP range GET {r_start}-{r_end} exhausted retries")
+}
+
+async fn stream_presigned_zstd_response_to_blocking_parallel_range<T, F>(
+    http: &reqwest::Client,
+    url: &str,
+    expected_digest: &str,
+    chunk_bytes: u64,
+    spawn_writer: F,
+) -> anyhow::Result<T>
+where
+    F: FnOnce(mpsc::Receiver<Option<Vec<u8>>>) -> tokio::task::JoinHandle<anyhow::Result<T>>,
+{
+    anyhow::ensure!(chunk_bytes > 0, "presigned range chunk_bytes must be > 0");
+    let parsed_url = validate_presigned_download_url(url)?;
+    CasStore::validate_digest(expected_digest)?;
+
+    let range0_end = chunk_bytes - 1;
+    let mut resp = {
+        let mut last_resp = None;
+        for attempt in 0..PRESIGNED_RANGE_GET_MAX_ATTEMPTS {
+            match http
+                .get(parsed_url.clone())
+                .header(reqwest::header::RANGE, format!("bytes=0-{range0_end}"))
+                .send()
+                .await
+                .map_err(|e| e.without_url())
+            {
+                Ok(r) => {
+                    if is_retryable_presigned_status(r.status()) {
+                        if attempt + 1 < PRESIGNED_RANGE_GET_MAX_ATTEMPTS {
+                            tokio::time::sleep(Duration::from_millis(50u64 << attempt)).await;
+                            continue;
+                        }
+                        anyhow::bail!("presigned HTTP GET returned status {}", r.status());
+                    }
+                    last_resp = Some(r);
+                    break;
+                }
+                Err(err) => {
+                    if attempt + 1 < PRESIGNED_RANGE_GET_MAX_ATTEMPTS {
+                        tokio::time::sleep(Duration::from_millis(50u64 << attempt)).await;
+                        continue;
+                    }
+                    return Err(anyhow::Error::from(err)
+                        .context("presigned HTTP Range 0 GET request failed"));
+                }
+            }
+        }
+        last_resp.ok_or_else(|| anyhow::anyhow!("presigned HTTP Range 0 GET exhausted retries"))?
+    };
+
+    if resp.status() == reqwest::StatusCode::OK {
+        let (tx, rx) = mpsc::channel::<Option<Vec<u8>>>(4);
+        let blocking_handle = spawn_writer(rx);
+
+        let stream_res: anyhow::Result<bool> = async {
+            loop {
+                match resp.chunk().await.map_err(|e| e.without_url()) {
+                    Ok(Some(chunk)) => {
+                        if tx.send(Some(chunk.to_vec())).await.is_err() {
+                            return Ok(false);
+                        }
+                    }
+                    Ok(None) => {
+                        let _ = tx.send(None).await;
+                        return Ok(true);
+                    }
+                    Err(e) => {
+                        return Err(
+                            anyhow::Error::from(e).context("presigned HTTP stream read failed")
+                        );
+                    }
+                }
+            }
+        }
+        .await;
+
+        return finish_presigned_blocking_stream(stream_res, tx, blocking_handle).await;
+    }
+
+    if resp.status() == reqwest::StatusCode::PARTIAL_CONTENT {
+        let content_range_hdr = resp
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| {
+                anyhow::anyhow!("presigned HTTP 206 missing valid Content-Range header")
+            })?;
+        let (r0_start, r0_end, total) =
+            parse_http_content_range(content_range_hdr).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "presigned HTTP 206 invalid Content-Range header: {content_range_hdr}"
+                )
+            })?;
+        anyhow::ensure!(
+            r0_start == 0,
+            "presigned HTTP 206 Range 0 start mismatch: expected 0, got {r0_start}"
+        );
+        let r0_expected_len = r0_end
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("presigned Range 0 end overflow"))?;
+        anyhow::ensure!(
+            r0_expected_len <= total,
+            "presigned Range 0 length {r0_expected_len} exceeds total {total}"
+        );
+
+        let (tx, rx) = mpsc::channel::<Option<Vec<u8>>>(4);
+        let blocking_handle = spawn_writer(rx);
+
+        let mut next_start: u64 = r0_expected_len;
+        let mut in_flight = AbortOnDropQueue::new();
+        let spawn_more_ranges = |in_flight: &mut AbortOnDropQueue<anyhow::Result<Vec<u8>>>,
+                                 next_start: &mut u64| {
+            while in_flight.len() < PRESIGNED_RANGE_GET_MAX_CONCURRENCY && *next_start < total {
+                let r_start = *next_start;
+                let r_end = r_start.saturating_add(chunk_bytes - 1).min(total - 1);
+                *next_start = r_end.saturating_add(1);
+                in_flight.push_back(tokio::spawn(fetch_presigned_range_chunk(
+                    http.clone(),
+                    parsed_url.clone(),
+                    r_start,
+                    r_end,
+                    total,
+                )));
+            }
+        };
+        spawn_more_ranges(&mut in_flight, &mut next_start);
+
+        let stream_res: anyhow::Result<bool> = async {
+            let mut r0_read: u64 = 0;
+            loop {
+                match resp.chunk().await.map_err(|e| e.without_url()) {
+                    Ok(Some(chunk)) => {
+                        let chunk_len = u64::try_from(chunk.len()).map_err(|_| {
+                            anyhow::anyhow!("presigned Range 0 chunk length overflow")
+                        })?;
+                        r0_read = r0_read.checked_add(chunk_len).ok_or_else(|| {
+                            anyhow::anyhow!("presigned Range 0 byte count overflow")
+                        })?;
+                        anyhow::ensure!(
+                            r0_read <= r0_expected_len,
+                            "presigned Range 0 response exceeded expected length ({r0_expected_len} bytes)"
+                        );
+                        if tx.send(Some(chunk.to_vec())).await.is_err() {
+                            return Ok(false);
+                        }
+                    }
+                    Ok(None) => {
+                        anyhow::ensure!(
+                            r0_read == r0_expected_len,
+                            "presigned Range 0 response truncated: expected {r0_expected_len} bytes, got {r0_read}"
+                        );
+                        break;
+                    }
+                    Err(e) => {
+                        return Err(anyhow::Error::from(e)
+                            .context("presigned HTTP Range 0 stream read failed"));
+                    }
+                }
+            }
+
+            while let Some(joined) = in_flight.join_front().await {
+                let range_bytes =
+                    joined.map_err(|je| anyhow::anyhow!("presigned range task failed: {je}"))??;
+                spawn_more_ranges(&mut in_flight, &mut next_start);
+                const MAX_CHANNEL_SLICE_BYTES: usize = 1024 * 1024;
+                if range_bytes.len() <= MAX_CHANNEL_SLICE_BYTES {
+                    if tx.send(Some(range_bytes)).await.is_err() {
+                        return Ok(false);
+                    }
+                } else {
+                    for slice in range_bytes.chunks(MAX_CHANNEL_SLICE_BYTES) {
+                        if tx.send(Some(slice.to_vec())).await.is_err() {
+                            return Ok(false);
+                        }
+                    }
+                }
+            }
+
+            let _ = tx.send(None).await;
+            Ok(true)
+        }
+        .await;
+
+        in_flight.abort_all();
+        return finish_presigned_blocking_stream(stream_res, tx, blocking_handle).await;
+    }
+
+    anyhow::bail!("presigned HTTP GET returned status {}", resp.status())
+}
+
 async fn stream_presigned_zstd_response_to_blocking<T, F>(
     http: &reqwest::Client,
     url: &str,
@@ -17504,21 +18857,7 @@ where
     }
     .await;
 
-    drop(tx);
-    match stream_res {
-        Err(err) => {
-            let _ = blocking_handle.await;
-            Err(err)
-        }
-        Ok(false) => match blocking_handle.await {
-            Ok(Err(e)) => Err(e),
-            Err(je) => Err(anyhow::anyhow!("presigned decode task failed: {je}")),
-            Ok(Ok(_)) => Err(anyhow::anyhow!("presigned decode task exited early")),
-        },
-        Ok(true) => blocking_handle
-            .await
-            .map_err(|je| anyhow::anyhow!("presigned decode task failed: {je}"))?,
-    }
+    finish_presigned_blocking_stream(stream_res, tx, blocking_handle).await
 }
 
 pub(crate) async fn download_verified_blob_from_presigned_url_to_staging(
@@ -17532,7 +18871,7 @@ pub(crate) async fn download_verified_blob_from_presigned_url_to_staging(
     let staging_dir = staging_dir.to_path_buf();
     let digest_owned = expected_digest.to_string();
     let tracker_owned = tracker.cloned();
-    stream_presigned_zstd_response_to_blocking(http, url, expected_digest, move |rx| {
+    let spawn_writer = move |rx| {
         tokio::task::spawn_blocking(move || -> anyhow::Result<PathBuf> {
             struct UnlinkOnDrop {
                 path: Option<PathBuf>,
@@ -17579,8 +18918,19 @@ pub(crate) async fn download_verified_blob_from_presigned_url_to_staging(
             unlink_guard.path = None;
             Ok(path)
         })
-    })
-    .await
+    };
+    if expected_size >= PRESIGNED_RANGE_GET_MIN_RAW_BYTES {
+        stream_presigned_zstd_response_to_blocking_parallel_range(
+            http,
+            url,
+            expected_digest,
+            PRESIGNED_RANGE_GET_CHUNK_BYTES,
+            spawn_writer,
+        )
+        .await
+    } else {
+        stream_presigned_zstd_response_to_blocking(http, url, expected_digest, spawn_writer).await
+    }
 }
 
 async fn download_verified_blob_from_presigned_url_to_cas(
@@ -17593,7 +18943,7 @@ async fn download_verified_blob_from_presigned_url_to_cas(
 ) -> anyhow::Result<PinGuard> {
     let cas_c = Arc::clone(cas);
     let digest_owned = expected_digest.to_string();
-    stream_presigned_zstd_response_to_blocking(http, url, expected_digest, move |rx| {
+    let spawn_writer = move |rx| {
         tokio::task::spawn_blocking(move || -> anyhow::Result<PinGuard> {
             let writer = cas_c.begin_write(digest_owned.clone(), is_executable)?;
             let io_writer = CasIoWriter {
@@ -17615,8 +18965,19 @@ async fn download_verified_blob_from_presigned_url_to_cas(
             );
             Ok(guard)
         })
-    })
-    .await
+    };
+    if expected_size >= PRESIGNED_RANGE_GET_MIN_RAW_BYTES {
+        stream_presigned_zstd_response_to_blocking_parallel_range(
+            http,
+            url,
+            expected_digest,
+            PRESIGNED_RANGE_GET_CHUNK_BYTES,
+            spawn_writer,
+        )
+        .await
+    } else {
+        stream_presigned_zstd_response_to_blocking(http, url, expected_digest, spawn_writer).await
+    }
 }
 
 async fn try_pin_local_cas_blob_or_copy_exec(
@@ -17987,6 +19348,89 @@ async fn download_action_outputs_staged(
     .await
 }
 
+/// Returns `true` when a network-miss blob should be downloaded directly to
+/// `staging_dir` (for O(1) `fs::rename` materialization) rather than written
+/// into `local_cas` and copied a second time on non-CoW filesystems (ext4).
+fn should_bypass_local_cas_for_staged_miss(
+    all_outputs_are_dwo: bool,
+    expected_size: u64,
+) -> bool {
+    all_outputs_are_dwo || (cfg!(target_os = "linux") && expected_size > MAX_LOCAL_CAS_BLOB_BYTES)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_direct_staged_output_blob(
+    client: CasServiceClient<CoordinatorChannel>,
+    http_client: reqwest::Client,
+    digest: String,
+    expected_size: u64,
+    staging_dir: PathBuf,
+    tracker: SharedStagedTracker,
+    presigned_url: Option<String>,
+    direct_attempt: Option<(DirectCasPool, (String, String))>,
+    preferred_zstd_level: u32,
+    grpc_sem: Arc<Semaphore>,
+) -> Result<PathBuf, OutputDownloadError> {
+    if let Some(url) = presigned_url {
+        match download_verified_blob_from_presigned_url_to_staging(
+            &http_client,
+            &url,
+            &digest,
+            expected_size,
+            &staging_dir,
+            Some(&tracker),
+        )
+        .await
+        {
+            Ok(path) => return Ok(path),
+            Err(err) => {
+                tracing::debug!(
+                    %digest,
+                    error = %err,
+                    "presigned HTTP staged download failed; falling back to direct/gRPC CAS"
+                );
+            }
+        }
+    }
+    let _grpc_permit = grpc_sem
+        .acquire_owned()
+        .await
+        .expect("grpc_sem not closed");
+    fetch_with_direct_fallback(
+        &digest,
+        direct_attempt,
+        |direct_client, token, header_timeout| {
+            let digest = &digest;
+            let dir = &staging_dir;
+            let tr = &tracker;
+            async move {
+                download_verified_blob_to_file_with_options(
+                    &direct_client,
+                    digest,
+                    expected_size,
+                    dir,
+                    Some(tr),
+                    Some(&token),
+                    Some(header_timeout),
+                    preferred_zstd_level,
+                )
+                .await
+            }
+        },
+        || {
+            download_verified_blob_to_file(
+                &client,
+                &digest,
+                expected_size,
+                &staging_dir,
+                Some(&tracker),
+                preferred_zstd_level,
+            )
+        },
+    )
+    .await
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn download_action_outputs_staged_with_skip(
     cas_pool: &CasChannelPool,
@@ -18003,6 +19447,7 @@ async fn download_action_outputs_staged_with_skip(
 ) -> Result<DownloadedActionOutputs, OutputDownloadError> {
     let mut expected_sizes: HashMap<String, u64> = HashMap::with_capacity(result.outputs.len());
     let mut digest_is_exec: HashMap<String, bool> = HashMap::with_capacity(result.outputs.len());
+    let mut digest_all_dwo: HashMap<String, bool> = HashMap::with_capacity(result.outputs.len());
     let mut unique_outputs: Vec<(String, u64)> = Vec::with_capacity(result.outputs.len());
     let mut skipped_digests: HashSet<&str> = HashSet::new();
     let mut thin_target_bytes_avoided: u64 = 0;
@@ -18017,6 +19462,7 @@ async fn download_action_outputs_staged_with_skip(
             }
             continue;
         }
+        let is_dwo = crate::stub::is_dwo_output(&output.rel_path);
         if let Some(&existing_size) = expected_sizes.get(&output.digest) {
             if existing_size != output.size_bytes {
                 return Err(OutputDownloadError::Other(anyhow::anyhow!(
@@ -18029,10 +19475,14 @@ async fn download_action_outputs_staged_with_skip(
             if let Some(exec_flag) = digest_is_exec.get_mut(&output.digest) {
                 *exec_flag |= output.is_executable;
             }
+            if let Some(all_dwo) = digest_all_dwo.get_mut(&output.digest) {
+                *all_dwo &= is_dwo;
+            }
             continue;
         }
         expected_sizes.insert(output.digest.clone(), output.size_bytes);
         digest_is_exec.insert(output.digest.clone(), output.is_executable);
+        digest_all_dwo.insert(output.digest.clone(), is_dwo);
         unique_outputs.push((output.digest.clone(), output.size_bytes));
     }
 
@@ -18085,7 +19535,14 @@ async fn download_action_outputs_staged_with_skip(
             }
         }
 
-        // Pass 2: deduplicate network fetches via daemon singleflight into `CasStore`.
+        // Pass 2: deduplicate network fetches via daemon singleflight into `CasStore`,
+        // bypassing `local_cas` directly to `staging_dir` for `.dwo`-only and large
+        // Linux blobs while keeping single-loop LPT dispatch order and `grpc_sem` cap.
+        enum Pass2Outcome {
+            LocalCas(LocalCasFetchResult),
+            DirectStaged(PathBuf),
+        }
+
         miss_outputs.sort_by(|a, b| b.1.cmp(&a.1));
         let miss_digests: Vec<String> = miss_outputs.iter().map(|(d, _, _)| d.clone()).collect();
         let mut presigned_urls = cas_pool.fetch_presigned_download_urls(&miss_digests).await;
@@ -18095,12 +19552,28 @@ async fn download_action_outputs_staged_with_skip(
             MAX_CONCURRENT_PRESIGNED_CLIENT_DOWNLOADS
         };
         let grpc_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CAS_TRANSFERS));
-        let mut join_set: JoinSet<Result<(String, u64, LocalCasFetchResult), OutputDownloadError>> =
+        let mut join_set: JoinSet<Result<(String, u64, Pass2Outcome), OutputDownloadError>> =
             JoinSet::new();
+        let mut record_pass2_outcome = |d: String, sz: u64, outcome: Pass2Outcome| {
+            match outcome {
+                Pass2Outcome::LocalCas(res) => {
+                    if res.fetched_from_network {
+                        bytes_downloaded = bytes_downloaded.saturating_add(sz);
+                    }
+                    staged_output_files.insert(d.clone(), res.path);
+                    cas_pinned_digests.insert(d);
+                    cas_pin_guards.push(res.pin);
+                }
+                Pass2Outcome::DirectStaged(path) => {
+                    bytes_downloaded = bytes_downloaded.saturating_add(sz);
+                    staged_output_files.insert(d, path);
+                }
+            }
+        };
 
         for (digest, expected_size, is_exec) in miss_outputs {
             while join_set.len() >= max_in_flight {
-                let (d, sz, res) = join_set
+                let (d, sz, outcome) = join_set
                     .join_next()
                     .await
                     .expect("join_set non-empty")
@@ -18109,53 +19582,67 @@ async fn download_action_outputs_staged_with_skip(
                             "output download task failed: {e}"
                         ))
                     })??;
-                if res.fetched_from_network {
-                    bytes_downloaded = bytes_downloaded.saturating_add(sz);
-                }
-                staged_output_files.insert(d.clone(), res.path);
-                cas_pinned_digests.insert(d);
-                cas_pin_guards.push(res.pin);
+                record_pass2_outcome(d, sz, outcome);
             }
-            let cas_c = Arc::clone(cas);
-            let in_flight_c = Arc::clone(&state.in_flight_downloads);
+            let all_dwo = digest_all_dwo.get(&digest).copied().unwrap_or(false);
+            let bypass_local_cas =
+                should_bypass_local_cas_for_staged_miss(all_dwo, expected_size);
             let client = cas_pool.next_client();
             let http_client = cas_pool.http_client.clone();
-            let coord_url = coordinator_url.to_string();
             let presigned_url = presigned_urls.remove(&digest);
             let direct_attempt = direct_pool_opt
                 .as_ref()
                 .and_then(|pool| direct_hints.remove(&digest).map(|hint| (pool.clone(), hint)));
             let grpc_sem_c = Arc::clone(&grpc_sem);
-            join_set.spawn(async move {
-                let res = fetch_or_pin_local_cas_blob(
-                    cas_c,
-                    in_flight_c,
-                    client,
-                    http_client,
-                    coord_url,
-                    digest.clone(),
-                    expected_size,
-                    is_exec,
-                    presigned_url,
-                    direct_attempt,
-                    preferred_zstd_level,
-                    Some(grpc_sem_c),
-                )
-                .await?;
-                Ok((digest, expected_size, res))
-            });
+            if bypass_local_cas {
+                let dir = staging_dir.to_path_buf();
+                let tr = tracker.clone();
+                join_set.spawn(async move {
+                    let path = download_direct_staged_output_blob(
+                        client,
+                        http_client,
+                        digest.clone(),
+                        expected_size,
+                        dir,
+                        tr,
+                        presigned_url,
+                        direct_attempt,
+                        preferred_zstd_level,
+                        grpc_sem_c,
+                    )
+                    .await?;
+                    Ok((digest, expected_size, Pass2Outcome::DirectStaged(path)))
+                });
+            } else {
+                let cas_c = Arc::clone(cas);
+                let in_flight_c = Arc::clone(&state.in_flight_downloads);
+                let coord_url = coordinator_url.to_string();
+                join_set.spawn(async move {
+                    let res = fetch_or_pin_local_cas_blob(
+                        cas_c,
+                        in_flight_c,
+                        client,
+                        http_client,
+                        coord_url,
+                        digest.clone(),
+                        expected_size,
+                        is_exec,
+                        presigned_url,
+                        direct_attempt,
+                        preferred_zstd_level,
+                        Some(grpc_sem_c),
+                    )
+                    .await?;
+                    Ok((digest, expected_size, Pass2Outcome::LocalCas(res)))
+                });
+            }
         }
 
         while let Some(joined) = join_set.join_next().await {
-            let (d, sz, res) = joined.map_err(|e| {
+            let (d, sz, outcome) = joined.map_err(|e| {
                 OutputDownloadError::Other(anyhow::anyhow!("output download task failed: {e}"))
             })??;
-            if res.fetched_from_network {
-                bytes_downloaded = bytes_downloaded.saturating_add(sz);
-            }
-            staged_output_files.insert(d.clone(), res.path);
-            cas_pinned_digests.insert(d);
-            cas_pin_guards.push(res.pin);
+            record_pass2_outcome(d, sz, outcome);
         }
     } else {
         pending_outputs.sort_by(|a, b| b.1.cmp(&a.1));
@@ -18195,62 +19682,17 @@ async fn download_action_outputs_staged_with_skip(
                 .and_then(|pool| direct_hints.remove(&digest).map(|hint| (pool.clone(), hint)));
             let grpc_sem_c = Arc::clone(&grpc_sem);
             join_set.spawn(async move {
-                if let Some(url) = presigned_url {
-                    match download_verified_blob_from_presigned_url_to_staging(
-                        &http_client,
-                        &url,
-                        &digest,
-                        expected_size,
-                        &dir,
-                        Some(&tr),
-                    )
-                    .await
-                    {
-                        Ok(path) => return Ok((digest, expected_size, path)),
-                        Err(err) => {
-                            tracing::debug!(
-                                %digest,
-                                error = %err,
-                                "presigned HTTP staged download failed; falling back to direct/gRPC CAS"
-                            );
-                        }
-                    }
-                }
-                let _grpc_permit = grpc_sem_c
-                    .acquire_owned()
-                    .await
-                    .expect("grpc_sem not closed");
-                let path = fetch_with_direct_fallback(
-                    &digest,
+                let path = download_direct_staged_output_blob(
+                    client,
+                    http_client,
+                    digest.clone(),
+                    expected_size,
+                    dir,
+                    tr,
+                    presigned_url,
                     direct_attempt,
-                    |direct_client, token, header_timeout| {
-                        let digest = &digest;
-                        let dir = &dir;
-                        let tr = &tr;
-                        async move {
-                            download_verified_blob_to_file_with_options(
-                                &direct_client,
-                                digest,
-                                expected_size,
-                                dir,
-                                Some(tr),
-                                Some(&token),
-                                Some(header_timeout),
-                                preferred_zstd_level,
-                            )
-                            .await
-                        }
-                    },
-                    || {
-                        download_verified_blob_to_file(
-                            &client,
-                            &digest,
-                            expected_size,
-                            &dir,
-                            Some(&tr),
-                            preferred_zstd_level,
-                        )
-                    },
+                    preferred_zstd_level,
+                    grpc_sem_c,
                 )
                 .await?;
                 Ok((digest, expected_size, path))
@@ -19086,6 +20528,7 @@ pub struct DaemonClient {
     local_ac_enabled: bool,
     build_id: Option<String>,
     cache_only: bool,
+    pool: Arc<std::sync::Mutex<Option<IpcStream>>>,
 }
 
 #[derive(Debug)]
@@ -19270,11 +20713,10 @@ impl DaemonClient {
                 socket_path.display()
             )
         })?;
-        drop(probe);
         let build_id = std::env::var("SHARDC_BUILD_ID")
             .ok()
             .filter(|s| !s.is_empty());
-        Ok(Self::for_socket(socket_path)
+        Ok(Self::for_socket_with_stream(socket_path, probe)
             .with_optimistic_execute(config.client.optimistic_execute)
             .with_local_ac_enabled(config.client.local_ac_enabled)
             .with_build_id(build_id))
@@ -19305,14 +20747,8 @@ impl DaemonClient {
         F: FnOnce(PathBuf) -> Fut,
         Fut: std::future::Future<Output = anyhow::Result<()>>,
     {
-        if IpcStream::connect(&socket_path).await.is_ok() {
-            return Ok(Self {
-                socket_path,
-                optimistic_execute: true,
-                local_ac_enabled: true,
-                build_id: None,
-                cache_only: false,
-            });
+        if let Ok(stream) = IpcStream::connect(&socket_path).await {
+            return Ok(Self::for_socket_with_stream(socket_path, stream));
         }
 
         let lock_path =
@@ -19341,14 +20777,8 @@ impl DaemonClient {
         .await
         .context("daemon lockfile task panicked")??;
 
-        if IpcStream::connect(&socket_path).await.is_ok() {
-            return Ok(Self {
-                socket_path,
-                optimistic_execute: true,
-                local_ac_enabled: true,
-                build_id: None,
-                cache_only: false,
-            });
+        if let Ok(stream) = IpcStream::connect(&socket_path).await {
+            return Ok(Self::for_socket_with_stream(socket_path, stream));
         }
 
         #[cfg(unix)]
@@ -19369,14 +20799,8 @@ impl DaemonClient {
 
         let deadline = tokio::time::Instant::now() + SPAWN_POLL_TIMEOUT;
         loop {
-            if IpcStream::connect(&socket_path).await.is_ok() {
-                return Ok(Self {
-                    socket_path,
-                    optimistic_execute: true,
-                    local_ac_enabled: true,
-                    build_id: None,
-                    cache_only: false,
-                });
+            if let Ok(stream) = IpcStream::connect(&socket_path).await {
+                return Ok(Self::for_socket_with_stream(socket_path, stream));
             }
             if tokio::time::Instant::now() >= deadline {
                 anyhow::bail!(
@@ -19388,6 +20812,17 @@ impl DaemonClient {
         }
     }
 
+    fn for_socket_with_stream(socket_path: PathBuf, stream: IpcStream) -> Self {
+        Self {
+            socket_path,
+            optimistic_execute: true,
+            local_ac_enabled: true,
+            build_id: None,
+            cache_only: false,
+            pool: Arc::new(std::sync::Mutex::new(Some(stream))),
+        }
+    }
+
     pub fn for_socket(socket_path: impl Into<PathBuf>) -> Self {
         Self {
             socket_path: socket_path.into(),
@@ -19395,6 +20830,7 @@ impl DaemonClient {
             local_ac_enabled: true,
             build_id: None,
             cache_only: false,
+            pool: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -19412,6 +20848,10 @@ impl DaemonClient {
     pub fn with_local_ac_enabled(mut self, enabled: bool) -> Self {
         self.local_ac_enabled = enabled;
         self
+    }
+
+    pub fn local_ac_enabled(&self) -> bool {
+        self.local_ac_enabled
     }
 
     pub fn with_build_id(mut self, build_id: Option<String>) -> Self {
@@ -19459,24 +20899,14 @@ impl DaemonClient {
         cwd: &Path,
         client_env: &HashMap<String, String>,
     ) -> anyhow::Result<(Option<CachedToolchainProbe>, Option<GlibcVersion>)> {
-        let mut stream = IpcStream::connect(&self.socket_path)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to connect to daemon socket {}",
-                    self.socket_path.display()
-                )
-            })?;
-        write_json_frame(
-            &mut stream,
-            &DaemonRequest::ProbeDriver {
+        match self
+            .send_request(&DaemonRequest::ProbeDriver {
                 rustc_path: rustc_path.to_path_buf(),
                 cwd: cwd.to_path_buf(),
                 client_env: client_env.clone(),
-            },
-        )
-        .await?;
-        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            })
+            .await?
+        {
             DaemonResponse::ProbeResult { toolchain, glibc } => Ok((
                 toolchain,
                 glibc.map(|(major, minor)| GlibcVersion { major, minor }),
@@ -19487,16 +20917,7 @@ impl DaemonClient {
     }
 
     pub async fn get_host_glibc(&self) -> anyhow::Result<Option<(u32, u32)>> {
-        let mut stream = IpcStream::connect(&self.socket_path)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to connect to daemon socket {}",
-                    self.socket_path.display()
-                )
-            })?;
-        write_json_frame(&mut stream, &DaemonRequest::GetHostGlibc).await?;
-        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+        match self.send_request(&DaemonRequest::GetHostGlibc).await? {
             DaemonResponse::HostGlibc { glibc } => Ok(glibc),
             DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
             other => anyhow::bail!("unexpected daemon response: {other:?}"),
@@ -19509,24 +20930,14 @@ impl DaemonClient {
         cwd: &Path,
         client_env: &HashMap<String, String>,
     ) -> anyhow::Result<Option<NativeTargetCpuResolution>> {
-        let mut stream = IpcStream::connect(&self.socket_path)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to connect to daemon socket {}",
-                    self.socket_path.display()
-                )
-            })?;
-        write_json_frame(
-            &mut stream,
-            &DaemonRequest::ProbeNativeTargetCpu {
+        match self
+            .send_request(&DaemonRequest::ProbeNativeTargetCpu {
                 rustc_path: rustc_path.to_path_buf(),
                 cwd: cwd.to_path_buf(),
                 client_env: client_env.clone(),
-            },
-        )
-        .await?;
-        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            })
+            .await?
+        {
             DaemonResponse::NativeTargetCpuResult { resolution } => Ok(resolution),
             DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
             other => anyhow::bail!("unexpected daemon response: {other:?}"),
@@ -19534,22 +20945,12 @@ impl DaemonClient {
     }
 
     pub async fn hash_files(&self, paths: &[PathBuf]) -> anyhow::Result<Vec<Option<String>>> {
-        let mut stream = IpcStream::connect(&self.socket_path)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to connect to daemon socket {}",
-                    self.socket_path.display()
-                )
-            })?;
-        write_json_frame(
-            &mut stream,
-            &DaemonRequest::HashFiles {
+        match self
+            .send_request(&DaemonRequest::HashFiles {
                 paths: paths.to_vec(),
-            },
-        )
-        .await?;
-        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            })
+            .await?
+        {
             DaemonResponse::HashedFiles { digests } => Ok(digests),
             DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
             other => anyhow::bail!("unexpected daemon response: {other:?}"),
@@ -19563,23 +20964,37 @@ impl DaemonClient {
         if paths.is_empty() {
             return Ok(Vec::new());
         }
-        let mut stream = IpcStream::connect(&self.socket_path)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to connect to daemon socket {}",
-                    self.socket_path.display()
-                )
-            })?;
-        write_json_frame(
-            &mut stream,
-            &DaemonRequest::InspectDepFiles {
+        match self
+            .send_request(&DaemonRequest::InspectDepFiles {
                 paths: paths.to_vec(),
-            },
-        )
-        .await?;
-        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            })
+            .await?
+        {
             DaemonResponse::InspectedDepFiles { entries } => Ok(entries),
+            DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
+            other => anyhow::bail!("unexpected daemon response: {other:?}"),
+        }
+    }
+
+    pub async fn resolve_transitive_deps(
+        &self,
+        dag_root: &Path,
+        direct_extern_paths: &[PathBuf],
+        dep_search_dirs: &[crate::client::classify::SearchDir],
+        prefer_rmeta: bool,
+    ) -> anyhow::Result<Option<crate::client::dag::ResolvedDeps>> {
+        match self
+            .send_request(&DaemonRequest::ResolveTransitiveDeps {
+                dag_root: dag_root.to_path_buf(),
+                direct_extern_paths: direct_extern_paths.to_vec(),
+                dep_search_dirs: dep_search_dirs.to_vec(),
+                prefer_rmeta,
+            })
+            .await?
+        {
+            DaemonResponse::TransitiveDepsResolved { resolved } => {
+                Ok(resolved.map(crate::client::dag::ResolvedDeps::from))
+            }
             DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
             other => anyhow::bail!("unexpected daemon response: {other:?}"),
         }
@@ -19722,6 +21137,7 @@ impl DaemonClient {
                     size_bytes,
                     json_artifact_line,
                     is_stub,
+                    is_speculative_fast_rmeta,
                 } => {
                     if is_stub {
                         if let Some(ref tx) = on_event {
@@ -19734,6 +21150,7 @@ impl DaemonClient {
                                         is_stub: true,
                                         data: Vec::new(),
                                         json_artifact_line,
+                                        is_speculative_fast_rmeta,
                                     },
                                 ))
                                 .await;
@@ -19753,6 +21170,7 @@ impl DaemonClient {
                                         is_stub: false,
                                         data,
                                         json_artifact_line,
+                                        is_speculative_fast_rmeta,
                                     },
                                 ))
                                 .await;
@@ -19793,6 +21211,7 @@ impl DaemonClient {
                         cas_retained,
                         stats,
                         disk_skipped_rel_paths,
+                        fast_rmeta_mismatch,
                     } => {
                         let action_result = ActionResult::decode(result.prost_bytes.as_slice())
                             .context("failed to decode ActionResult from daemon")?;
@@ -19815,6 +21234,7 @@ impl DaemonClient {
                             cas_retained,
                             stats,
                             disk_skipped_rel_paths,
+                            fast_rmeta_mismatch,
                         });
                     }
                     RemoteDaemonOutcomeWire::Fallback {
@@ -20062,7 +21482,64 @@ impl DaemonClient {
         }
     }
 
+    fn is_reconnectable_ipc_error(err: &anyhow::Error) -> bool {
+        err.chain().any(|cause| {
+            cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
+                matches!(
+                    io.kind(),
+                    std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted
+                        | std::io::ErrorKind::UnexpectedEof
+                        | std::io::ErrorKind::NotConnected
+                )
+            })
+        })
+    }
+
+    pub async fn take_build_offline_stubs(&self, build_id: &str) -> anyhow::Result<u32> {
+        if build_id.is_empty() {
+            return Ok(0);
+        }
+        match self
+            .send_request(&DaemonRequest::TakeBuildOfflineStubs {
+                build_id: build_id.to_string(),
+            })
+            .await?
+        {
+            DaemonResponse::BuildOfflineStubs {
+                offline_stubs_count,
+            } => Ok(offline_stubs_count),
+            DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
+            other => anyhow::bail!("unexpected daemon response: {other:?}"),
+        }
+    }
+
     async fn send_request(&self, req: &DaemonRequest) -> anyhow::Result<DaemonResponse> {
+        let keep_alive = is_keepalive_eligible_request(req);
+        let pooled = self.pool.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(mut stream) = pooled {
+            match async {
+                write_json_frame(&mut stream, req).await?;
+                read_json_frame(&mut stream).await
+            }
+            .await
+            {
+                Ok(resp) => {
+                    if keep_alive {
+                        let mut slot = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+                        if slot.is_none() {
+                            *slot = Some(stream);
+                        }
+                    }
+                    return Ok(resp);
+                }
+                Err(err) if Self::is_reconnectable_ipc_error(&err) => {
+                    // Stale pooled connection (e.g., daemon idle-closed it); reconnect once below.
+                }
+                Err(err) => return Err(err),
+            }
+        }
         let mut stream = IpcStream::connect(&self.socket_path)
             .await
             .with_context(|| {
@@ -20072,7 +21549,14 @@ impl DaemonClient {
                 )
             })?;
         write_json_frame(&mut stream, req).await?;
-        read_json_frame(&mut stream).await
+        let resp = read_json_frame(&mut stream).await?;
+        if keep_alive {
+            let mut slot = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.is_none() {
+                *slot = Some(stream);
+            }
+        }
+        Ok(resp)
     }
 
     async fn send_local_bs_request(&self, req: &DaemonRequest) -> anyhow::Result<DaemonResponse> {
@@ -20423,6 +21907,115 @@ impl DaemonClient {
         self.record_build_script_event_with_meta(event, None).await
     }
 
+    pub async fn record_build_script_hint(
+        &self,
+        hint_key: String,
+        hint: crate::client::build_script_hints::BuildScriptHintRecord,
+    ) -> anyhow::Result<()> {
+        match self
+            .send_local_bs_request(&DaemonRequest::RecordBuildScriptHint { hint_key, hint })
+            .await?
+        {
+            DaemonResponse::Ack => Ok(()),
+            DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
+            other => anyhow::bail!("unexpected daemon response: {other:?}"),
+        }
+    }
+
+    pub async fn lookup_build_script_hint(
+        &self,
+        hint_key: String,
+    ) -> anyhow::Result<Option<crate::client::build_script_hints::BuildScriptHintRecord>> {
+        match self
+            .send_request(&DaemonRequest::LookupBuildScriptHint { hint_key })
+            .await?
+        {
+            DaemonResponse::BuildScriptHintLookup { hint } => Ok(hint),
+            DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
+            other => anyhow::bail!("unexpected daemon response: {other:?}"),
+        }
+    }
+
+    pub async fn poison_build_script_hint(&self, hint_key: String) -> anyhow::Result<()> {
+        match self
+            .send_request(&DaemonRequest::PoisonBuildScriptHint { hint_key })
+            .await?
+        {
+            DaemonResponse::Ack => Ok(()),
+            DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
+            other => anyhow::bail!("unexpected daemon response: {other:?}"),
+        }
+    }
+
+    pub async fn start_speculative_build_script(
+        &self,
+        build_id: String,
+        canonical_out_dir: PathBuf,
+        hint_key: String,
+        predicted_canonical_directives: Vec<String>,
+        req: crate::client::build_script_speculative::InternalRunObservedRequest,
+    ) -> anyhow::Result<()> {
+        match self
+            .send_request(&DaemonRequest::StartSpeculativeBuildScript {
+                build_id,
+                canonical_out_dir,
+                hint_key,
+                predicted_canonical_directives,
+                req: Box::new(req),
+            })
+            .await?
+        {
+            DaemonResponse::Ack => Ok(()),
+            DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
+            other => anyhow::bail!("unexpected daemon response: {other:?}"),
+        }
+    }
+
+    pub async fn lookup_speculative_build_script(
+        &self,
+        canonical_out_dir: PathBuf,
+    ) -> anyhow::Result<Option<String>> {
+        match self
+            .send_request(&DaemonRequest::LookupSpeculativeBuildScript { canonical_out_dir })
+            .await?
+        {
+            DaemonResponse::SpeculativeBuildScriptLookup { active, hint_key } => {
+                Ok(if active { hint_key } else { None })
+            }
+            DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
+            other => anyhow::bail!("unexpected daemon response: {other:?}"),
+        }
+    }
+
+    pub async fn wait_speculative_build_script(
+        &self,
+        canonical_out_dir: PathBuf,
+    ) -> anyhow::Result<Option<crate::client::build_script_speculative::SpeculativeJobOutcome>>
+    {
+        match self
+            .send_request(&DaemonRequest::WaitSpeculativeBuildScript { canonical_out_dir })
+            .await?
+        {
+            DaemonResponse::SpeculativeBuildScriptWait { outcome } => Ok(outcome),
+            DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
+            other => anyhow::bail!("unexpected daemon response: {other:?}"),
+        }
+    }
+
+    pub async fn wait_speculative_build_script_dep(
+        &self,
+        dep_paths: Vec<PathBuf>,
+    ) -> anyhow::Result<()> {
+        match self
+            .send_request(&DaemonRequest::WaitSpeculativeBuildScriptDep { dep_paths })
+            .await?
+        {
+            DaemonResponse::Ack => Ok(()),
+            DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
+            other => anyhow::bail!("unexpected daemon response: {other:?}"),
+        }
+    }
+
     pub async fn hydrate_stubs_direct(
         coordinator_url: &str,
         targets: &[HydrateTarget],
@@ -20467,23 +22060,13 @@ impl DaemonClient {
     }
 
     pub async fn record_crate_time(&self, key: &str, duration_ms: u64) -> anyhow::Result<()> {
-        let mut stream = IpcStream::connect(&self.socket_path)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to connect to daemon socket {}",
-                    self.socket_path.display()
-                )
-            })?;
-        write_json_frame(
-            &mut stream,
-            &DaemonRequest::RecordCrateTime {
+        match self
+            .send_request(&DaemonRequest::RecordCrateTime {
                 key: key.to_string(),
                 duration_ms,
-            },
-        )
-        .await?;
-        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            })
+            .await?
+        {
             DaemonResponse::CrateTimeRecorded => Ok(()),
             DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
             other => anyhow::bail!("unexpected daemon response: {other:?}"),
@@ -20491,22 +22074,12 @@ impl DaemonClient {
     }
 
     pub async fn record_binary_base(&self, entry: &BinaryBaseStatEntry) -> anyhow::Result<()> {
-        let mut stream = IpcStream::connect(&self.socket_path)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to connect to daemon socket {}",
-                    self.socket_path.display()
-                )
-            })?;
-        write_json_frame(
-            &mut stream,
-            &DaemonRequest::RecordBinaryBase {
+        match self
+            .send_request(&DaemonRequest::RecordBinaryBase {
                 entry: entry.clone(),
-            },
-        )
-        .await?;
-        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            })
+            .await?
+        {
             DaemonResponse::BinaryBaseRecorded => Ok(()),
             DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
             other => anyhow::bail!("unexpected daemon response: {other:?}"),
@@ -20520,22 +22093,12 @@ impl DaemonClient {
         if entries.is_empty() {
             return Ok(());
         }
-        let mut stream = IpcStream::connect(&self.socket_path)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to connect to daemon socket {}",
-                    self.socket_path.display()
-                )
-            })?;
-        write_json_frame(
-            &mut stream,
-            &DaemonRequest::RecordOutputStats {
+        match self
+            .send_request(&DaemonRequest::RecordOutputStats {
                 entries: entries.to_vec(),
-            },
-        )
-        .await?;
-        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            })
+            .await?
+        {
             DaemonResponse::OutputStatsRecorded => Ok(()),
             DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
             other => anyhow::bail!("unexpected daemon response: {other:?}"),
@@ -20543,22 +22106,12 @@ impl DaemonClient {
     }
 
     pub async fn get_learned_env(&self, key: &str) -> anyhow::Result<Vec<String>> {
-        let mut stream = IpcStream::connect(&self.socket_path)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to connect to daemon socket {}",
-                    self.socket_path.display()
-                )
-            })?;
-        write_json_frame(
-            &mut stream,
-            &DaemonRequest::GetLearnedEnv {
+        match self
+            .send_request(&DaemonRequest::GetLearnedEnv {
                 key: key.to_string(),
-            },
-        )
-        .await?;
-        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            })
+            .await?
+        {
             DaemonResponse::LearnedEnv { keys } => Ok(keys),
             DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
             other => anyhow::bail!("unexpected daemon response: {other:?}"),
@@ -20566,24 +22119,47 @@ impl DaemonClient {
     }
 
     pub async fn record_learned_env(&self, key: &str, keys: &[String]) -> anyhow::Result<()> {
-        let mut stream = IpcStream::connect(&self.socket_path)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to connect to daemon socket {}",
-                    self.socket_path.display()
-                )
-            })?;
-        write_json_frame(
-            &mut stream,
-            &DaemonRequest::RecordLearnedEnv {
+        match self
+            .send_request(&DaemonRequest::RecordLearnedEnv {
                 key: key.to_string(),
                 keys: keys.to_vec(),
-            },
-        )
-        .await?;
-        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            })
+            .await?
+        {
             DaemonResponse::LearnedEnvRecorded => Ok(()),
+            DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
+            other => anyhow::bail!("unexpected daemon response: {other:?}"),
+        }
+    }
+
+    pub async fn get_cluster_status_with_offline(
+        &self,
+        coordinator_url: &str,
+        host_triple: Option<String>,
+        timeout: Duration,
+    ) -> anyhow::Result<ClusterStatusQueryResult> {
+        let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+        match self
+            .send_request(&DaemonRequest::GetClusterStatus {
+                coordinator_url: coordinator_url.to_string(),
+                host_triple,
+                timeout_ms,
+            })
+            .await?
+        {
+            DaemonResponse::ClusterStatusResult {
+                prost_bytes,
+                offline,
+            } => {
+                let status = match prost_bytes {
+                    Some(bytes) => Some(
+                        ClusterStatus::decode(bytes.as_slice())
+                            .context("failed to decode ClusterStatus from daemon")?,
+                    ),
+                    None => None,
+                };
+                Ok(ClusterStatusQueryResult { status, offline })
+            }
             DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
             other => anyhow::bail!("unexpected daemon response: {other:?}"),
         }
@@ -20595,36 +22171,9 @@ impl DaemonClient {
         host_triple: Option<String>,
         timeout: Duration,
     ) -> anyhow::Result<Option<ClusterStatus>> {
-        let mut stream = IpcStream::connect(&self.socket_path)
+        self.get_cluster_status_with_offline(coordinator_url, host_triple, timeout)
             .await
-            .with_context(|| {
-                format!(
-                    "failed to connect to daemon socket {}",
-                    self.socket_path.display()
-                )
-            })?;
-        let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
-        write_json_frame(
-            &mut stream,
-            &DaemonRequest::GetClusterStatus {
-                coordinator_url: coordinator_url.to_string(),
-                host_triple,
-                timeout_ms,
-            },
-        )
-        .await?;
-        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
-            DaemonResponse::ClusterStatusResult { prost_bytes } => match prost_bytes {
-                Some(bytes) => {
-                    let status = ClusterStatus::decode(bytes.as_slice())
-                        .context("failed to decode ClusterStatus from daemon")?;
-                    Ok(Some(status))
-                }
-                None => Ok(None),
-            },
-            DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
-            other => anyhow::bail!("unexpected daemon response: {other:?}"),
-        }
+            .map(|r| r.status)
     }
 
     pub async fn has_matching_host_worker(
@@ -20632,23 +22181,13 @@ impl DaemonClient {
         coordinator_url: &str,
         host_triple: &str,
     ) -> anyhow::Result<Option<bool>> {
-        let mut stream = IpcStream::connect(&self.socket_path)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to connect to daemon socket {}",
-                    self.socket_path.display()
-                )
-            })?;
-        write_json_frame(
-            &mut stream,
-            &DaemonRequest::HasMatchingHostWorker {
+        match self
+            .send_request(&DaemonRequest::HasMatchingHostWorker {
                 coordinator_url: coordinator_url.to_string(),
                 host_triple: host_triple.to_string(),
-            },
-        )
-        .await?;
-        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            })
+            .await?
+        {
             DaemonResponse::MatchingHostWorker {
                 has_worker,
                 probe_unavailable,
@@ -20701,17 +22240,8 @@ impl DaemonClient {
         require_clippy: bool,
         require_rustdoc: bool,
     ) -> anyhow::Result<Option<crate::client::shadow::ShadowHostSelection>> {
-        let mut stream = IpcStream::connect(&self.socket_path)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to connect to daemon socket {}",
-                    self.socket_path.display()
-                )
-            })?;
-        write_json_frame(
-            &mut stream,
-            &DaemonRequest::ResolveShadowHost {
+        match self
+            .send_request(&DaemonRequest::ResolveShadowHost {
                 coordinator_url: coordinator_url.to_string(),
                 rustc_release: rustc_release.to_string(),
                 commit_hash: commit_hash.to_string(),
@@ -20723,10 +22253,9 @@ impl DaemonClient {
                 require_self_contained_linking,
                 require_clippy,
                 require_rustdoc,
-            },
-        )
-        .await?;
-        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            })
+            .await?
+        {
             DaemonResponse::ShadowHost {
                 worker_host_triple,
                 min_native_linking_glibc,
@@ -20756,24 +22285,14 @@ impl DaemonClient {
         macos_digest: &str,
         worker_host_triple: &str,
     ) -> anyhow::Result<Option<String>> {
-        let mut stream = IpcStream::connect(&self.socket_path)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to connect to daemon socket {}",
-                    self.socket_path.display()
-                )
-            })?;
-        write_json_frame(
-            &mut stream,
-            &DaemonRequest::CheckShadowNegative {
+        match self
+            .send_request(&DaemonRequest::CheckShadowNegative {
                 coordinator_url: coordinator_url.to_string(),
                 macos_digest: macos_digest.to_string(),
                 worker_host_triple: worker_host_triple.to_string(),
-            },
-        )
-        .await?;
-        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            })
+            .await?
+        {
             DaemonResponse::ShadowNegative {
                 is_negative,
                 reason,
@@ -20798,25 +22317,15 @@ impl DaemonClient {
         worker_host_triple: &str,
         reason: &str,
     ) -> anyhow::Result<()> {
-        let mut stream = IpcStream::connect(&self.socket_path)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to connect to daemon socket {}",
-                    self.socket_path.display()
-                )
-            })?;
-        write_json_frame(
-            &mut stream,
-            &DaemonRequest::RecordShadowNegative {
+        match self
+            .send_request(&DaemonRequest::RecordShadowNegative {
                 coordinator_url: coordinator_url.to_string(),
                 macos_digest: macos_digest.to_string(),
                 worker_host_triple: worker_host_triple.to_string(),
                 reason: reason.to_string(),
-            },
-        )
-        .await?;
-        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            })
+            .await?
+        {
             DaemonResponse::Ack => Ok(()),
             DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
             other => anyhow::bail!("unexpected daemon response: {other:?}"),
@@ -20827,22 +22336,12 @@ impl DaemonClient {
         &self,
         coordinator_url: &str,
     ) -> anyhow::Result<Option<ClusterCapabilities>> {
-        let mut stream = IpcStream::connect(&self.socket_path)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to connect to daemon socket {}",
-                    self.socket_path.display()
-                )
-            })?;
-        write_json_frame(
-            &mut stream,
-            &DaemonRequest::HasTreeBundleWorker {
+        match self
+            .send_request(&DaemonRequest::HasTreeBundleWorker {
                 coordinator_url: coordinator_url.to_string(),
-            },
-        )
-        .await?;
-        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            })
+            .await?
+        {
             DaemonResponse::TreeBundleWorker {
                 supported,
                 supports_crates_io_fetch,
@@ -20909,23 +22408,13 @@ impl DaemonClient {
         coordinator_url: &str,
         target_triple: &str,
     ) -> anyhow::Result<()> {
-        let mut stream = IpcStream::connect(&self.socket_path)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to connect to daemon socket {}",
-                    self.socket_path.display()
-                )
-            })?;
-        write_json_frame(
-            &mut stream,
-            &DaemonRequest::PrewarmSysroot {
+        match self
+            .send_request(&DaemonRequest::PrewarmSysroot {
                 coordinator_url: coordinator_url.to_string(),
                 target_triple: target_triple.to_string(),
-            },
-        )
-        .await?;
-        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            })
+            .await?
+        {
             DaemonResponse::PrewarmSysrootAck => Ok(()),
             DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
             other => anyhow::bail!("unexpected daemon response: {other:?}"),
@@ -20949,17 +22438,8 @@ impl DaemonClient {
         local_ac_enabled: bool,
         upload_telemetry: bool,
     ) -> anyhow::Result<()> {
-        let mut stream = IpcStream::connect(&self.socket_path)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to connect to daemon socket {}",
-                    self.socket_path.display()
-                )
-            })?;
-        write_json_frame(
-            &mut stream,
-            &DaemonRequest::StartBuild {
+        match self
+            .send_request(&DaemonRequest::StartBuild {
                 build_id,
                 coordinator_url,
                 workspace_dir,
@@ -20973,10 +22453,9 @@ impl DaemonClient {
                 workspace_key,
                 local_ac_enabled,
                 upload_telemetry,
-            },
-        )
-        .await?;
-        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            })
+            .await?
+        {
             DaemonResponse::Ack => Ok(()),
             DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
             other => anyhow::bail!("unexpected daemon response: {other:?}"),
@@ -20991,26 +22470,16 @@ impl DaemonClient {
         source: i32,
         span: CrateSpanWire,
     ) -> anyhow::Result<()> {
-        let mut stream = IpcStream::connect(&self.socket_path)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to connect to daemon socket {}",
-                    self.socket_path.display()
-                )
-            })?;
-        write_json_frame(
-            &mut stream,
-            &DaemonRequest::RecordCrateSpan {
+        match self
+            .send_request(&DaemonRequest::RecordCrateSpan {
                 build_id,
                 coordinator_url,
                 workspace_dir,
                 source,
                 span,
-            },
-        )
-        .await?;
-        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            })
+            .await?
+        {
             DaemonResponse::Ack => Ok(()),
             DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
             other => anyhow::bail!("unexpected daemon response: {other:?}"),
@@ -21022,7 +22491,46 @@ impl DaemonClient {
         build_id: String,
         exit_code: i32,
         wall_ms: u64,
-    ) -> anyhow::Result<Option<DtltoTelemetry>> {
+    ) -> anyhow::Result<FinishBuildOutcome> {
+        match self
+            .send_request(&DaemonRequest::FinishBuild {
+                build_id,
+                exit_code,
+                wall_ms,
+            })
+            .await?
+        {
+            DaemonResponse::Ack => Ok(FinishBuildOutcome::default()),
+            DaemonResponse::BuildFinished {
+                dtlto_summary,
+                speculative_mismatch_retry_needed,
+                fast_rmeta_mismatch_retry_needed,
+                fast_rmeta_hits,
+                fast_rmeta_mismatches,
+            } => Ok(FinishBuildOutcome {
+                dtlto_summary,
+                speculative_mismatch_retry_needed,
+                fast_rmeta_mismatch_retry_needed,
+                fast_rmeta_hits,
+                fast_rmeta_mismatches,
+            }),
+            DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
+            other => anyhow::bail!("unexpected daemon response: {other:?}"),
+        }
+    }
+
+    pub async fn mark_fast_rmeta_mismatch_retry(&self, build_id: String) -> anyhow::Result<()> {
+        match self
+            .send_request(&DaemonRequest::MarkFastRmetaMismatchRetry { build_id })
+            .await?
+        {
+            DaemonResponse::Ack => Ok(()),
+            DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
+            other => anyhow::bail!("unexpected daemon response: {other:?}"),
+        }
+    }
+
+    pub async fn hold_build_lease(&self, build_id: String) -> anyhow::Result<BuildLeaseGuard> {
         let mut stream = IpcStream::connect(&self.socket_path)
             .await
             .with_context(|| {
@@ -21031,18 +22539,9 @@ impl DaemonClient {
                     self.socket_path.display()
                 )
             })?;
-        write_json_frame(
-            &mut stream,
-            &DaemonRequest::FinishBuild {
-                build_id,
-                exit_code,
-                wall_ms,
-            },
-        )
-        .await?;
+        write_json_frame(&mut stream, &DaemonRequest::HoldBuildLease { build_id }).await?;
         match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
-            DaemonResponse::Ack => Ok(None),
-            DaemonResponse::BuildFinished { dtlto_summary } => Ok(dtlto_summary),
+            DaemonResponse::Ack => Ok(BuildLeaseGuard { _stream: stream }),
             DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
             other => anyhow::bail!("unexpected daemon response: {other:?}"),
         }
@@ -21061,23 +22560,13 @@ impl DaemonClient {
         target_triple: &str,
         min_macos_version: Option<String>,
     ) -> anyhow::Result<Option<CachedBaseSysrootMeta>> {
-        let mut stream = IpcStream::connect(&self.socket_path)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to connect to daemon socket {}",
-                    self.socket_path.display()
-                )
-            })?;
-        write_json_frame(
-            &mut stream,
-            &DaemonRequest::GetBaseSysroot {
+        match self
+            .send_request(&DaemonRequest::GetBaseSysroot {
                 target_triple: target_triple.to_string(),
                 min_macos_version,
-            },
-        )
-        .await?;
-        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            })
+            .await?
+        {
             DaemonResponse::BaseSysroot { result } => Ok(result),
             DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
             other => anyhow::bail!("unexpected daemon response: {other:?}"),
@@ -21119,17 +22608,8 @@ impl DaemonClient {
         max_external_static_bytes: u64,
         min_macos_version: Option<String>,
     ) -> anyhow::Result<Result<CachedBaseSysrootMeta, String>> {
-        let mut stream = IpcStream::connect(&self.socket_path)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to connect to daemon socket {}",
-                    self.socket_path.display()
-                )
-            })?;
-        write_json_frame(
-            &mut stream,
-            &DaemonRequest::BuildAugmentedSysroot {
+        match self
+            .send_request(&DaemonRequest::BuildAugmentedSysroot {
                 target_triple: target_triple.to_string(),
                 external_search_dirs,
                 external_framework_search_dirs,
@@ -21138,10 +22618,9 @@ impl DaemonClient {
                 allow_external_dylibs,
                 max_external_static_bytes,
                 min_macos_version,
-            },
-        )
-        .await?;
-        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            })
+            .await?
+        {
             DaemonResponse::AugmentedSysroot { result } => Ok(result),
             DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
             other => anyhow::bail!("unexpected daemon response: {other:?}"),
@@ -21152,22 +22631,12 @@ impl DaemonClient {
         &self,
         dir: &Path,
     ) -> anyhow::Result<Result<Vec<InTargetNativeStubMeta>, String>> {
-        let mut stream = IpcStream::connect(&self.socket_path)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to connect to daemon socket {}",
-                    self.socket_path.display()
-                )
-            })?;
-        write_json_frame(
-            &mut stream,
-            &DaemonRequest::CollectInTargetNativeStubs {
+        match self
+            .send_request(&DaemonRequest::CollectInTargetNativeStubs {
                 dir: dir.to_path_buf(),
-            },
-        )
-        .await?;
-        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            })
+            .await?
+        {
             DaemonResponse::InTargetNativeStubs { result } => Ok(result),
             DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
             other => anyhow::bail!("unexpected daemon response: {other:?}"),
@@ -21181,22 +22650,12 @@ impl DaemonClient {
     }
 
     pub async fn invalidate_cluster_status(&self, coordinator_url: &str) -> anyhow::Result<()> {
-        let mut stream = IpcStream::connect(&self.socket_path)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to connect to daemon socket {}",
-                    self.socket_path.display()
-                )
-            })?;
-        write_json_frame(
-            &mut stream,
-            &DaemonRequest::InvalidateClusterStatus {
+        match self
+            .send_request(&DaemonRequest::InvalidateClusterStatus {
                 coordinator_url: coordinator_url.to_string(),
-            },
-        )
-        .await?;
-        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            })
+            .await?
+        {
             DaemonResponse::ClusterStatusInvalidated => Ok(()),
             DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
             other => anyhow::bail!("unexpected daemon response: {other:?}"),
@@ -21210,25 +22669,15 @@ impl DaemonClient {
         track_rel_path: Option<&str>,
         max_bytes: u64,
     ) -> anyhow::Result<Option<PackedTreeMeta>> {
-        let mut stream = IpcStream::connect(&self.socket_path)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to connect to daemon socket {}",
-                    self.socket_path.display()
-                )
-            })?;
-        write_json_frame(
-            &mut stream,
-            &DaemonRequest::PackTreeBundle {
+        match self
+            .send_request(&DaemonRequest::PackTreeBundle {
                 root: root.to_path_buf(),
                 exclusions: exclusions.clone(),
                 track_rel_path: track_rel_path.map(ToOwned::to_owned),
                 max_bytes,
-            },
-        )
-        .await?;
-        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            })
+            .await?
+        {
             DaemonResponse::PackedTreeBundle { result } => Ok(result),
             DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
             other => anyhow::bail!("unexpected daemon response: {other:?}"),
@@ -21362,17 +22811,8 @@ impl DaemonClient {
         rel_path: &str,
         async_mode: bool,
     ) -> anyhow::Result<CObjectPutOutcome> {
-        let mut stream = IpcStream::connect(&self.socket_path)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to connect to daemon socket {}",
-                    self.socket_path.display()
-                )
-            })?;
-        write_json_frame(
-            &mut stream,
-            &DaemonRequest::PutCObject {
+        match self
+            .send_request(&DaemonRequest::PutCObject {
                 coordinator_url: coordinator_url.to_string(),
                 cache_key: cache_key.to_string(),
                 exit_code,
@@ -21381,10 +22821,9 @@ impl DaemonClient {
                 object_path: object_path.to_path_buf(),
                 rel_path: rel_path.to_string(),
                 async_mode,
-            },
-        )
-        .await?;
-        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            })
+            .await?
+        {
             DaemonResponse::CObjectStored {
                 stored,
                 user_notice,
@@ -21441,24 +22880,14 @@ impl DaemonClient {
         target_triple: &str,
         language: &str,
     ) -> anyhow::Result<bool> {
-        let mut stream = IpcStream::connect(&self.socket_path)
-            .await
-            .with_context(|| {
-                format!(
-                    "failed to connect to daemon socket {}",
-                    self.socket_path.display()
-                )
-            })?;
-        write_json_frame(
-            &mut stream,
-            &DaemonRequest::HasClangWorker {
+        match self
+            .send_request(&DaemonRequest::HasClangWorker {
                 coordinator_url: coordinator_url.to_string(),
                 target_triple: target_triple.to_string(),
                 language: language.to_string(),
-            },
-        )
-        .await?;
-        match read_json_frame::<_, DaemonResponse>(&mut stream).await? {
+            })
+            .await?
+        {
             DaemonResponse::ClangWorkerAvailable { available } => Ok(available),
             DaemonResponse::Error { message } => anyhow::bail!("daemon error: {message}"),
             other => anyhow::bail!("unexpected daemon response: {other:?}"),
@@ -21695,6 +23124,20 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("daemon socket {} never became ready", socket_path.display());
+    }
+
+    async fn poll_local_ac_until(mut cond: impl FnMut() -> bool) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if cond() {
+                return;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for background local_ac write-through"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     #[tokio::test]
@@ -22019,6 +23462,199 @@ esac
     }
 
     #[tokio::test]
+    async fn daemon_resolve_transitive_deps_single_rpc_matches_direct_closure() {
+        use crate::client::classify::{DirectExtern, SearchDir};
+        use crate::client::dag::{
+            ArtifactKind, DagStore, DepEntry, NativeLibKind, NativeLibSpec,
+            SHADOW_TAINT_RECORD_VERSION, ShadowTaintRecord,
+        };
+        use crate::stub::{StubArtifactKind, StubMetadata, write_stub_atomic};
+
+        let dir = tempfile::tempdir().unwrap();
+        let dag_root = dir.path().join("dag");
+        let deps_dir = dir.path().join("deps");
+        let extra_dir = dir.path().join("extra");
+        std::fs::create_dir_all(&deps_dir).unwrap();
+        std::fs::create_dir_all(&extra_dir).unwrap();
+
+        let dag = DagStore::new(dag_root.clone());
+
+        let write_file_and_hash = |path: &Path, bytes: &[u8]| -> String {
+            std::fs::write(path, bytes).unwrap();
+            blake3::hash(bytes).to_hex().to_string()
+        };
+
+        let leaf_path = extra_dir.join("libleaf-111.rlib");
+        let leaf_digest = write_file_and_hash(&leaf_path, b"leaf rlib bytes");
+        dag.record(&leaf_digest, &[]).unwrap();
+        dag.record_native_libs(
+            &leaf_digest,
+            &[NativeLibSpec {
+                kind: NativeLibKind::Dylib,
+                name: "z".to_string(),
+                verbatim: false,
+                bundle: true,
+            }],
+        )
+        .unwrap();
+        dag.record_shadow_taint(
+            &leaf_digest,
+            &ShadowTaintRecord {
+                version: SHADOW_TAINT_RECORD_VERSION,
+                crate_name: "leaf".to_string(),
+                rustc_path: PathBuf::from("/usr/bin/rustc"),
+                raw_args: vec![],
+                cwd: dir.path().to_path_buf(),
+                emit_root: deps_dir.clone(),
+                client_env: vec![],
+            },
+        )
+        .unwrap();
+
+        let mid_rlib_path = deps_dir.join("libmid-222.rlib");
+        let mid_rmeta_path = deps_dir.join("libmid-222.rmeta");
+        let mid_rlib_digest = write_file_and_hash(&mid_rlib_path, b"mid rlib bytes");
+        let mid_rmeta_digest = write_file_and_hash(&mid_rmeta_path, b"mid rmeta bytes");
+        dag.record_bidirectional_pair(
+            "libmid-222.rlib",
+            &mid_rlib_digest,
+            "libmid-222.rmeta",
+            &mid_rmeta_digest,
+        )
+        .unwrap();
+        let mid_deps = vec![DepEntry {
+            filename: "libleaf-111.rlib".to_string(),
+            digest: leaf_digest.clone(),
+            artifact_kind: ArtifactKind::Rlib,
+        }];
+        dag.record(&mid_rlib_digest, &mid_deps).unwrap();
+        dag.record(&mid_rmeta_digest, &mid_deps).unwrap();
+
+        let pm_so_path = deps_dir.join("libpm-333.so");
+        let pm_digest = blake3::hash(b"proc macro so bytes").to_hex().to_string();
+        write_stub_atomic(
+            &pm_so_path,
+            &StubMetadata {
+                digest: pm_digest.clone(),
+                size_bytes: 12_345,
+                is_executable: true,
+                artifact_kind: StubArtifactKind::So,
+                linked_glibc: Some((2, 34)),
+            },
+        )
+        .unwrap();
+        dag.record(&pm_digest, &[]).unwrap();
+
+        let top_rlib_path = deps_dir.join("libtop-444.rlib");
+        let top_rmeta_path = deps_dir.join("libtop-444.rmeta");
+        let top_rlib_digest = write_file_and_hash(&top_rlib_path, b"top rlib bytes");
+        let top_rmeta_digest = write_file_and_hash(&top_rmeta_path, b"top rmeta bytes");
+        dag.record_bidirectional_pair(
+            "libtop-444.rlib",
+            &top_rlib_digest,
+            "libtop-444.rmeta",
+            &top_rmeta_digest,
+        )
+        .unwrap();
+        let top_deps = vec![
+            DepEntry {
+                filename: "libmid-222.rlib".to_string(),
+                digest: mid_rlib_digest.clone(),
+                artifact_kind: ArtifactKind::Rlib,
+            },
+            DepEntry {
+                filename: "libpm-333.so".to_string(),
+                digest: pm_digest.clone(),
+                artifact_kind: ArtifactKind::So,
+            },
+        ];
+        dag.record(&top_rlib_digest, &top_deps).unwrap();
+        dag.record(&top_rmeta_digest, &top_deps).unwrap();
+
+        let socket_path = dir.path().join("resolve_dag.sock");
+        let cfg = test_config(dir.path(), Some(2));
+        let (_shutdown_tx, shutdown_rx) = oneshot::channel();
+        let daemon_sock = socket_path.clone();
+        let daemon_task = tokio::spawn(async move {
+            run_daemon_with_shutdown(&cfg, daemon_sock, Duration::from_secs(30), shutdown_rx).await
+        });
+        wait_socket_ready(&socket_path).await;
+
+        let client = DaemonClient::for_socket(&socket_path);
+        let search_dirs = vec![
+            SearchDir {
+                path: deps_dir.clone(),
+                idx: 0,
+            },
+            SearchDir {
+                path: extra_dir.clone(),
+                idx: 1,
+            },
+        ];
+        let direct_externs = vec![DirectExtern {
+            arg_idx: 0,
+            attached_eq: false,
+            prefix_with_eq: "top=".to_string(),
+            crate_name: "top".to_string(),
+            path: top_rlib_path.clone(),
+        }];
+
+        let expected_false = dag
+            .resolve_transitive_closure_with_daemon_mode(
+                &direct_externs,
+                &search_dirs,
+                &client,
+                false,
+            )
+            .await
+            .unwrap();
+        let actual_false = client
+            .resolve_transitive_deps(dag.root(), &[top_rlib_path.clone()], &search_dirs, false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(actual_false, expected_false);
+
+        let expected_true = dag
+            .resolve_transitive_closure_with_daemon_mode(
+                &direct_externs,
+                &search_dirs,
+                &client,
+                true,
+            )
+            .await
+            .unwrap();
+        let actual_true = client
+            .resolve_transitive_deps(dag.root(), &[top_rlib_path.clone()], &search_dirs, true)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(actual_true, expected_true);
+
+        // Missing extern returns Ok(None) (same as direct closure).
+        let missing_path = deps_dir.join("libmissing-999.rlib");
+        assert_eq!(
+            client
+                .resolve_transitive_deps(dag.root(), &[missing_path], &search_dirs, false)
+                .await
+                .unwrap(),
+            None
+        );
+
+        // Positive DagReadCache survives removal of DAG metadata files on disk.
+        std::fs::remove_dir_all(&dag_root).unwrap();
+        let cached_false = client
+            .resolve_transitive_deps(dag.root(), &[top_rlib_path], &search_dirs, false)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cached_false, expected_false);
+
+        client.shutdown().await.unwrap();
+        daemon_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
     async fn daemon_idle_timeout_exits_and_removes_socket() {
         let dir = tempfile::tempdir().unwrap();
         let socket_path = dir.path().join("idle.sock");
@@ -22139,7 +23775,7 @@ esac
             }
         }
 
-        let extra_stream = UnixStream::connect(&socket_path).await.unwrap();
+        let permit = client.acquire_local_permit().await.unwrap();
         let mut saw_active = false;
         let conn_deadline = Instant::now() + Duration::from_secs(1);
         while Instant::now() < conn_deadline {
@@ -22150,9 +23786,9 @@ esac
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert!(saw_active, "expected active_conns == 1 while extra UnixStream is open");
+        assert!(saw_active, "expected active_conns == 1 while permit RPC is active");
 
-        drop(extra_stream);
+        drop(permit);
         let mut saw_zero = false;
         let drop_deadline = Instant::now() + Duration::from_secs(1);
         while Instant::now() < drop_deadline {
@@ -22163,7 +23799,7 @@ esac
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert!(saw_zero, "expected active_conns == 0 after dropping extra UnixStream");
+        assert!(saw_zero, "expected active_conns == 0 after dropping permit");
 
         client.shutdown().await.unwrap();
         daemon_task.await.unwrap().unwrap();
@@ -22493,6 +24129,7 @@ esac
         let state = DaemonState {
             jobserver,
             hash_cache: Arc::new(FileHashCache::new(16)),
+            dag_cache: Arc::new(crate::client::dag::DagReadCache::default()),
             probe_cache: ProbeCache::new(PROBE_CACHE_TTL),
             transport: CoordinatorClientTransport::default(),
             channels: Mutex::new(HashMap::new()),
@@ -22532,6 +24169,11 @@ esac
             bg_bs_put_queue_sem: Arc::new(Semaphore::new(MAX_BG_BS_PUT_CONCURRENCY)),
             bg_bs_puts_in_flight: AtomicUsize::new(0),
             bg_bs_puts_notify: Notify::new(),
+            bg_local_ac_puts_in_flight: Arc::new(AtomicUsize::new(0)),
+            bg_local_ac_puts_notify: Arc::new(tokio::sync::Notify::new()),
+            bg_local_ac_put_queue_sem: Arc::new(tokio::sync::Semaphore::new(MAX_QUEUED_BG_LOCAL_AC_PUTS)),
+            local_ac_touch_queue: Arc::new(std::sync::Mutex::new(Vec::new())),
+            local_ac_touch_flusher_active: Arc::new(AtomicBool::new(false)),
             tree_cache: Arc::new(TreeBundleCache::new(
                 TREE_BUNDLE_META_CACHE_MAX_ENTRIES,
                 TREE_BUNDLE_BYTE_CACHE_MAX_BYTES,
@@ -22585,7 +24227,14 @@ esac
             overlays_dir: PathBuf::from("/tmp/shardc-test-overlays"),
             in_flight_downloads: Arc::new(std::sync::Mutex::new(HashMap::new())),
             missing_stubs_builds: std::sync::Mutex::new(HashMap::new()),
+            offline_stubs_builds: std::sync::Mutex::new(HashMap::new()),
+            coordinator_circuits: std::sync::Mutex::new(HashMap::new()),
             swept_target_epochs: std::sync::Mutex::new(HashMap::new()),
+            fast_rmeta_mismatch_retry_builds: std::sync::Mutex::new(HashSet::new()),
+            fast_rmeta_build_stats: std::sync::Mutex::new(HashMap::new()),
+            speculative_bs: Arc::new(
+                crate::client::build_script_speculative::SpeculativeBuildScriptManager::new(),
+            ),
         };
 
         let (c1, slots1) = state.try_claim_local_slot().expect("first claim");
@@ -22640,6 +24289,7 @@ esac
         let state = Arc::new(DaemonState {
             jobserver,
             hash_cache: Arc::new(FileHashCache::new(16)),
+            dag_cache: Arc::new(crate::client::dag::DagReadCache::default()),
             probe_cache: ProbeCache::new(PROBE_CACHE_TTL),
             transport: CoordinatorClientTransport::default(),
             channels: Mutex::new(HashMap::new()),
@@ -22679,6 +24329,11 @@ esac
             bg_bs_put_queue_sem: Arc::new(Semaphore::new(MAX_BG_BS_PUT_CONCURRENCY)),
             bg_bs_puts_in_flight: AtomicUsize::new(0),
             bg_bs_puts_notify: Notify::new(),
+            bg_local_ac_puts_in_flight: Arc::new(AtomicUsize::new(0)),
+            bg_local_ac_puts_notify: Arc::new(tokio::sync::Notify::new()),
+            bg_local_ac_put_queue_sem: Arc::new(tokio::sync::Semaphore::new(MAX_QUEUED_BG_LOCAL_AC_PUTS)),
+            local_ac_touch_queue: Arc::new(std::sync::Mutex::new(Vec::new())),
+            local_ac_touch_flusher_active: Arc::new(AtomicBool::new(false)),
             tree_cache: Arc::new(TreeBundleCache::new(
                 TREE_BUNDLE_META_CACHE_MAX_ENTRIES,
                 TREE_BUNDLE_BYTE_CACHE_MAX_BYTES,
@@ -22732,7 +24387,14 @@ esac
             overlays_dir: PathBuf::from("/tmp/shardc-test-overlays"),
             in_flight_downloads: Arc::new(std::sync::Mutex::new(HashMap::new())),
             missing_stubs_builds: std::sync::Mutex::new(HashMap::new()),
+            offline_stubs_builds: std::sync::Mutex::new(HashMap::new()),
+            coordinator_circuits: std::sync::Mutex::new(HashMap::new()),
             swept_target_epochs: std::sync::Mutex::new(HashMap::new()),
+            fast_rmeta_mismatch_retry_builds: std::sync::Mutex::new(HashSet::new()),
+            fast_rmeta_build_stats: std::sync::Mutex::new(HashMap::new()),
+            speculative_bs: Arc::new(
+                crate::client::build_script_speculative::SpeculativeBuildScriptManager::new(),
+            ),
         });
 
         // 1. Speculative permit blocks while a normal permit is held and wakes immediately on release.
@@ -22861,6 +24523,7 @@ esac
         let state = DaemonState {
             jobserver,
             hash_cache: Arc::new(FileHashCache::new(16)),
+            dag_cache: Arc::new(crate::client::dag::DagReadCache::default()),
             probe_cache: ProbeCache::new(PROBE_CACHE_TTL),
             transport: CoordinatorClientTransport::default(),
             channels: Mutex::new(HashMap::new()),
@@ -22900,6 +24563,11 @@ esac
             bg_bs_put_queue_sem: Arc::new(Semaphore::new(MAX_BG_BS_PUT_CONCURRENCY)),
             bg_bs_puts_in_flight: AtomicUsize::new(0),
             bg_bs_puts_notify: Notify::new(),
+            bg_local_ac_puts_in_flight: Arc::new(AtomicUsize::new(0)),
+            bg_local_ac_puts_notify: Arc::new(tokio::sync::Notify::new()),
+            bg_local_ac_put_queue_sem: Arc::new(tokio::sync::Semaphore::new(MAX_QUEUED_BG_LOCAL_AC_PUTS)),
+            local_ac_touch_queue: Arc::new(std::sync::Mutex::new(Vec::new())),
+            local_ac_touch_flusher_active: Arc::new(AtomicBool::new(false)),
             tree_cache: Arc::new(TreeBundleCache::new(
                 TREE_BUNDLE_META_CACHE_MAX_ENTRIES,
                 TREE_BUNDLE_BYTE_CACHE_MAX_BYTES,
@@ -22953,7 +24621,14 @@ esac
             overlays_dir: PathBuf::from("/tmp/shardc-test-overlays"),
             in_flight_downloads: Arc::new(std::sync::Mutex::new(HashMap::new())),
             missing_stubs_builds: std::sync::Mutex::new(HashMap::new()),
+            offline_stubs_builds: std::sync::Mutex::new(HashMap::new()),
+            coordinator_circuits: std::sync::Mutex::new(HashMap::new()),
             swept_target_epochs: std::sync::Mutex::new(HashMap::new()),
+            fast_rmeta_mismatch_retry_builds: std::sync::Mutex::new(HashSet::new()),
+            fast_rmeta_build_stats: std::sync::Mutex::new(HashMap::new()),
+            speculative_bs: Arc::new(
+                crate::client::build_script_speculative::SpeculativeBuildScriptManager::new(),
+            ),
         };
 
         // 1. Unit behavior: mark, check, forget, clear, and bounding.
@@ -23036,6 +24711,7 @@ esac
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
         worker_tx
             .send(WorkerToCoordinator {
@@ -23103,6 +24779,7 @@ esac
                                 dtlto_telemetry: None,
                                 dtlto_fallback: false,
                                 binary_delta: None,
+                                fast_rmeta_mismatch: false,
                             })),
                         })
                         .await
@@ -23172,6 +24849,7 @@ esac
             real_ws_manifest_root: String::new(),
             thinlto_mode: 0,
             delta_base_digest: String::new(),
+            disable_fast_rmeta: false,
         };
 
         // Run 1: dep_digest is unknown -> inlined and marked known on completion.
@@ -23335,6 +25013,7 @@ esac
                     rustdoc_supported: false,
                     supports_bundled_rust_lld: false,
                     supports_dtlto_leader: false,
+                    supports_fast_rmeta: false,
                 }],
                 glibc_version: None,
                 speed_score: 4.0,
@@ -23464,6 +25143,7 @@ esac
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
         let x86_tc = ToolchainInfo {
             rustc_release: req_pure.rustc_release.clone(),
@@ -23484,6 +25164,7 @@ esac
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
 
         let status = ClusterStatus {
@@ -23659,6 +25340,7 @@ esac
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
         let make_worker = |id: &str, speed: f64, cranelift_supported: bool| WorkerSummary {
             worker_id: id.to_string(),
@@ -23849,6 +25531,7 @@ esac
                         binary_delta: None,
                         assigned_parallel_frontend_threads: 0,
                         assigned_cpu_slots: 0,
+                        fast_rmeta_mismatch: false,
                     }))
                     .await;
                 if let Some(gate) = complete_gate
@@ -23881,6 +25564,7 @@ esac
                         binary_delta: None,
                         assigned_parallel_frontend_threads: 0,
                         assigned_cpu_slots: 0,
+                        fast_rmeta_mismatch: false,
                     }))
                     .await;
             });
@@ -24041,6 +25725,7 @@ esac
         Arc::new(DaemonState {
             jobserver,
             hash_cache: Arc::new(FileHashCache::new(16)),
+            dag_cache: Arc::new(crate::client::dag::DagReadCache::default()),
             probe_cache: ProbeCache::new(PROBE_CACHE_TTL),
             transport: CoordinatorClientTransport::default(),
             channels: Mutex::new(HashMap::new()),
@@ -24076,6 +25761,11 @@ esac
             bg_bs_put_queue_sem: Arc::new(Semaphore::new(MAX_BG_BS_PUT_CONCURRENCY)),
             bg_bs_puts_in_flight: AtomicUsize::new(0),
             bg_bs_puts_notify: Notify::new(),
+            bg_local_ac_puts_in_flight: Arc::new(AtomicUsize::new(0)),
+            bg_local_ac_puts_notify: Arc::new(tokio::sync::Notify::new()),
+            bg_local_ac_put_queue_sem: Arc::new(tokio::sync::Semaphore::new(MAX_QUEUED_BG_LOCAL_AC_PUTS)),
+            local_ac_touch_queue: Arc::new(std::sync::Mutex::new(Vec::new())),
+            local_ac_touch_flusher_active: Arc::new(AtomicBool::new(false)),
             tree_cache: Arc::new(TreeBundleCache::new(
                 TREE_BUNDLE_META_CACHE_MAX_ENTRIES,
                 TREE_BUNDLE_BYTE_CACHE_MAX_BYTES,
@@ -24129,7 +25819,14 @@ esac
             overlays_dir: PathBuf::from("/tmp/shardc-test-overlays"),
             in_flight_downloads: Arc::new(std::sync::Mutex::new(HashMap::new())),
             missing_stubs_builds: std::sync::Mutex::new(HashMap::new()),
+            offline_stubs_builds: std::sync::Mutex::new(HashMap::new()),
+            coordinator_circuits: std::sync::Mutex::new(HashMap::new()),
             swept_target_epochs: std::sync::Mutex::new(HashMap::new()),
+            fast_rmeta_mismatch_retry_builds: std::sync::Mutex::new(HashSet::new()),
+            fast_rmeta_build_stats: std::sync::Mutex::new(HashMap::new()),
+            speculative_bs: Arc::new(
+                crate::client::build_script_speculative::SpeculativeBuildScriptManager::new(),
+            ),
         })
     }
 
@@ -24178,6 +25875,7 @@ esac
             real_ws_manifest_root: String::new(),
             thinlto_mode: 0,
             delta_base_digest: String::new(),
+            disable_fast_rmeta: false,
         }
     }
 
@@ -25998,6 +27696,7 @@ esac
                             binary_delta: None,
                             assigned_parallel_frontend_threads: 0,
                             assigned_cpu_slots: 0,
+                            fast_rmeta_mismatch: false,
                         }))
                         .await;
                 });
@@ -26609,6 +28308,7 @@ esac
                             binary_delta: None,
                             assigned_parallel_frontend_threads: 0,
                             assigned_cpu_slots: 0,
+                            fast_rmeta_mismatch: false,
                         }))
                         .await;
                 });
@@ -27034,6 +28734,7 @@ esac
                                 PipelinedMetadataEvent {
                                     metadata: Some(rmeta.clone()),
                                     json_artifact_line: br#"{"$message_type":"artifact","artifact":"/__shardc__/emit/libfoo.rmeta","emit":"metadata"}"#.to_vec(),
+                                    is_speculative_fast_rmeta: false,
                                 },
                             )),
                             inline_blobs: Vec::new(),
@@ -27048,6 +28749,7 @@ esac
                             binary_delta: None,
                             assigned_parallel_frontend_threads: 0,
                             assigned_cpu_slots: 0,
+                            fast_rmeta_mismatch: false,
                         }))
                         .await;
                     let _ = tx
@@ -27078,6 +28780,7 @@ esac
                             binary_delta: None,
                             assigned_parallel_frontend_threads: 0,
                             assigned_cpu_slots: 0,
+                            fast_rmeta_mismatch: false,
                         }))
                         .await;
                 });
@@ -28014,6 +29717,7 @@ esac
                             binary_delta: None,
                             assigned_parallel_frontend_threads: 0,
                             assigned_cpu_slots: 0,
+                            fast_rmeta_mismatch: false,
                         }))
                         .await;
                 });
@@ -28443,6 +30147,7 @@ esac
                             binary_delta: None,
                             assigned_parallel_frontend_threads: 0,
                             assigned_cpu_slots: 0,
+                            fast_rmeta_mismatch: false,
                         }))
                         .await;
                 });
@@ -28698,6 +30403,7 @@ esac
                             binary_delta: None,
                             assigned_parallel_frontend_threads: 0,
                             assigned_cpu_slots: 0,
+                            fast_rmeta_mismatch: false,
                         }))
                         .await;
                 });
@@ -29020,6 +30726,7 @@ esac
                             binary_delta: None,
                             assigned_parallel_frontend_threads: 0,
                             assigned_cpu_slots: 0,
+                            fast_rmeta_mismatch: false,
                         }))
                         .await;
                 });
@@ -29333,6 +31040,7 @@ esac
                 rustdoc_supported: false,
                 supports_bundled_rust_lld: false,
                 supports_dtlto_leader: false,
+                supports_fast_rmeta: false,
             }
         }
 
@@ -29803,6 +31511,7 @@ esac
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
 
         let make_worker = |id: &str, speed: f64, auto_install: bool, clippy_supported: bool| WorkerSummary {
@@ -29912,6 +31621,7 @@ esac
             real_ws_manifest_root: String::new(),
             thinlto_mode: 0,
             delta_base_digest: String::new(),
+            disable_fast_rmeta: false,
         };
         assert_eq!(snap.best_eligible_worker_speed(&req, None, false), Some(4.0));
         req.driver_kind = DriverKind::Clippy as i32;
@@ -29944,6 +31654,7 @@ esac
             rustdoc_supported,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
 
         let make_worker = |id: &str, speed: f64, auto_install: bool, rustdoc_supported: bool| {
@@ -30056,6 +31767,7 @@ esac
             real_ws_manifest_root: String::new(),
             thinlto_mode: 0,
             delta_base_digest: String::new(),
+            disable_fast_rmeta: false,
         };
         assert_eq!(snap.best_eligible_worker_speed(&req, None, false), Some(4.0));
         req.driver_kind = DriverKind::RustdocTest as i32;
@@ -30093,6 +31805,7 @@ esac
             rustdoc_supported: false,
             supports_bundled_rust_lld,
             supports_dtlto_leader,
+            supports_fast_rmeta: false,
         };
 
         let make_worker = |id: &str,
@@ -30300,6 +32013,7 @@ esac
             real_ws_manifest_root: String::new(),
             thinlto_mode: 0,
             delta_base_digest: String::new(),
+            disable_fast_rmeta: false,
         };
         assert_eq!(snap.best_eligible_worker_speed(&req, None, false), Some(6.0));
         req.normalized_args = vec!["-C".to_string(), "linker-plugin-lto".to_string()];
@@ -30332,6 +32046,7 @@ esac
             rustdoc_supported: false,
             supports_bundled_rust_lld,
             supports_dtlto_leader,
+            supports_fast_rmeta: false,
         };
 
         let make_worker = |id: &str,
@@ -30644,6 +32359,7 @@ esac
             rustdoc_supported: false,
             supports_bundled_rust_lld,
             supports_dtlto_leader,
+            supports_fast_rmeta: false,
         };
 
         let make_worker = |id: &str, speed: f64, sandbox_mode: &str, tc: ToolchainInfo| WorkerSummary {
@@ -30741,6 +32457,7 @@ esac
             real_ws_manifest_root: String::new(),
             thinlto_mode: ThinLtoMode::TransparentDtlto as i32,
             delta_base_digest: String::new(),
+            disable_fast_rmeta: false,
         };
 
         assert_eq!(snap.best_eligible_worker_speed(&req, None, false), Some(3.5));
@@ -32065,6 +33782,7 @@ esac
                             binary_delta: None,
                             assigned_parallel_frontend_threads: 0,
                             assigned_cpu_slots: 0,
+                            fast_rmeta_mismatch: false,
                         }))
                         .await;
                 });
@@ -32421,6 +34139,7 @@ esac
                             rustdoc_supported: false,
                             supports_bundled_rust_lld: false,
                             supports_dtlto_leader: false,
+                            supports_fast_rmeta: false,
                         }],
                         glibc_version: Some(GlibcVersion {
                             major: 2,
@@ -32605,6 +34324,8 @@ esac
         //    must serve stale snapshot within grace with retry_after cooldown, and NEVER serve stale
         //    on non-transport error (Unauthenticated).
         delay_ms.store(0, Ordering::SeqCst);
+        // The timeouts above marked the coordinator as offline, which would skip the probe.
+        state.record_coordinator_success(&coord_url);
         assert!(
             state
                 .resolve_cluster_host_snapshot_with_timeout(&coord_url, Duration::from_secs(2))
@@ -32639,6 +34360,7 @@ esac
             let snap = guard.get_mut(&coord_url).unwrap();
             snap.retry_after = None;
         }
+        state.record_coordinator_success(&coord_url);
         fail_unauthenticated.store(true, Ordering::SeqCst);
         let after_unauth = state
             .resolve_cluster_host_snapshot_with_timeout(&coord_url, Duration::from_secs(2))
@@ -32721,6 +34443,7 @@ esac
                             rustdoc_supported: false,
                             supports_bundled_rust_lld: false,
                             supports_dtlto_leader: false,
+                            supports_fast_rmeta: false,
                         }],
                         glibc_version: Some(GlibcVersion {
                             major: 2,
@@ -33031,6 +34754,7 @@ esac
                     rustdoc_supported: false,
                     supports_bundled_rust_lld: false,
                     supports_dtlto_leader: false,
+                    supports_fast_rmeta: false,
                 };
                 let make_w = |id: &str, host: &str, minor: u32| WorkerSummary {
                     worker_id: id.to_string(),
@@ -33340,6 +35064,66 @@ esac
                 assert_eq!(stats, RemoteTraceStats::default());
             }
             other => panic!("unexpected ExecuteShardsDone response: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn serde_base64_bytes_roundtrip_all_lengths_and_rejects_invalid() {
+        for len in [0usize, 1, 2, 3, 4, 5, 255, 1024] {
+            let payload: Vec<u8> = (0..len).map(|i| (i % 256) as u8).collect();
+            let req = SerializedExecuteRequest {
+                prost_bytes: payload.clone(),
+            };
+            let json = serde_json::to_string(&req).unwrap();
+            let val: serde_json::Value = serde_json::from_str(&json).unwrap();
+            assert!(
+                val["prost_bytes"].is_string(),
+                "expected base64 string for len {len}, got {json}"
+            );
+            let roundtrip: SerializedExecuteRequest = serde_json::from_str(&json).unwrap();
+            assert_eq!(roundtrip.prost_bytes, payload, "mismatch at len {len}");
+
+            let res_json = serde_json::to_string(&SerializedActionResult {
+                prost_bytes: payload.clone(),
+            })
+            .unwrap();
+            let res_rt: SerializedActionResult = serde_json::from_str(&res_json).unwrap();
+            assert_eq!(res_rt.prost_bytes, payload);
+
+            let ev_json = serde_json::to_string(&SerializedShardObjectsEvent {
+                prost_bytes: payload.clone(),
+            })
+            .unwrap();
+            let ev_rt: SerializedShardObjectsEvent = serde_json::from_str(&ev_json).unwrap();
+            assert_eq!(ev_rt.prost_bytes, payload);
+        }
+
+        let legacy: SerializedExecuteRequest =
+            serde_json::from_str(r#"{"prost_bytes":[1,2,3]}"#).unwrap();
+        assert_eq!(legacy.prost_bytes, vec![1, 2, 3]);
+
+        let legacy_empty: SerializedExecuteRequest =
+            serde_json::from_str(r#"{"prost_bytes":[]}"#).unwrap();
+        assert!(legacy_empty.prost_bytes.is_empty());
+
+        for bad in [
+            r#"{"prost_bytes":"A"}"#,
+            r#"{"prost_bytes":"AA"}"#,
+            r#"{"prost_bytes":"AAA"}"#,
+            r#"{"prost_bytes":"AAAAA"}"#,
+            r#"{"prost_bytes":"AA!A"}"#,
+            r#"{"prost_bytes":"AA-A"}"#,
+            r#"{"prost_bytes":"AA_A"}"#,
+            r#"{"prost_bytes":"=AAA"}"#,
+            r#"{"prost_bytes":"A=AA"}"#,
+            r#"{"prost_bytes":"AA=A"}"#,
+            r#"{"prost_bytes":"AAA=AAAA"}"#,
+            r#"{"prost_bytes":"===="}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<SerializedExecuteRequest>(bad).is_err(),
+                "expected invalid base64 to fail: {bad}"
+            );
         }
     }
 
@@ -33684,6 +35468,7 @@ esac
                                     binary_delta: None,
                                     assigned_parallel_frontend_threads: 0,
                                     assigned_cpu_slots: 0,
+                                    fast_rmeta_mismatch: false,
                                 }))
                                 .await;
                             let _ = tx
@@ -33701,6 +35486,7 @@ esac
                                     binary_delta: None,
                                     assigned_parallel_frontend_threads: 0,
                                     assigned_cpu_slots: 0,
+                                    fast_rmeta_mismatch: false,
                                 }))
                                 .await;
                         }
@@ -33720,6 +35506,7 @@ esac
                                     binary_delta: None,
                                     assigned_parallel_frontend_threads: 0,
                                     assigned_cpu_slots: 0,
+                                    fast_rmeta_mismatch: false,
                                 }))
                                 .await;
                         }
@@ -34938,6 +36725,7 @@ esac
                             binary_delta: None,
                             assigned_parallel_frontend_threads: 0,
                             assigned_cpu_slots: 0,
+                            fast_rmeta_mismatch: false,
                         }))
                         .await;
                 });
@@ -35736,6 +37524,7 @@ esac
                             binary_delta: None,
                             assigned_parallel_frontend_threads: 0,
                             assigned_cpu_slots: 0,
+                            fast_rmeta_mismatch: false,
                         }))
                         .await;
                     let _ = tx
@@ -35753,6 +37542,7 @@ esac
                             binary_delta: None,
                             assigned_parallel_frontend_threads: 0,
                             assigned_cpu_slots: 0,
+                            fast_rmeta_mismatch: false,
                         }))
                         .await;
                 });
@@ -36238,6 +38028,7 @@ esac
                             binary_delta: None,
                             assigned_parallel_frontend_threads: 0,
                             assigned_cpu_slots: 0,
+                            fast_rmeta_mismatch: false,
                         }))
                         .await;
                 });
@@ -36778,6 +38569,7 @@ esac
                             binary_delta: None,
                             assigned_parallel_frontend_threads: 0,
                             assigned_cpu_slots: 0,
+                            fast_rmeta_mismatch: false,
                         }))
                         .await;
                     let _ = tx
@@ -36795,6 +38587,7 @@ esac
                             binary_delta: None,
                             assigned_parallel_frontend_threads: 0,
                             assigned_cpu_slots: 0,
+                            fast_rmeta_mismatch: false,
                         }))
                         .await;
                 });
@@ -40699,6 +42492,7 @@ esac
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
         let make_worker = |id: &str, speed: f64, supports_manifest_dir_mount: bool| WorkerSummary {
             worker_id: id.to_string(),
@@ -40795,6 +42589,7 @@ esac
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
         let make_worker = |id: &str, speed: f64, supports_out_dir_mount: bool| WorkerSummary {
             worker_id: id.to_string(),
@@ -40891,6 +42686,7 @@ esac
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
         let make_worker = |id: &str, speed: f64, supports_workspace_layout: bool| WorkerSummary {
             worker_id: id.to_string(),
@@ -40987,6 +42783,7 @@ esac
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
         let make_worker =
             |id: &str, speed: f64, supports_workspace_layout: bool, supports_ws_manifest: bool| {
@@ -41096,6 +42893,7 @@ esac
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
         let make_worker =
             |id: &str, speed: f64, supports_workspace_layout: bool, supports_ws_extra_files: bool| {
@@ -41209,6 +43007,7 @@ esac
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
         let make_worker = |id: &str,
                            speed: f64,
@@ -41329,6 +43128,7 @@ esac
                 rustdoc_supported: false,
                 supports_bundled_rust_lld: false,
                 supports_dtlto_leader: false,
+                supports_fast_rmeta: false,
             }
         }
 
@@ -41610,6 +43410,7 @@ esac
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
 
         let make_worker =
@@ -41917,6 +43718,7 @@ esac
                     rustdoc_supported: false,
                     supports_bundled_rust_lld: false,
                     supports_dtlto_leader: false,
+                    supports_fast_rmeta: false,
                 };
                 let make_w = |id: &str, host: &str, minor: u32, darwin_lld: bool| WorkerSummary {
                     worker_id: id.to_string(),
@@ -42403,6 +44205,317 @@ esac
             .await
             .is_err()
         );
+
+        server_task.abort();
+    }
+
+    #[test]
+    fn parse_http_content_range_valid_and_invalid() {
+        assert_eq!(
+            parse_http_content_range("bytes 0-99/1000"),
+            Some((0, 99, 1000))
+        );
+        assert_eq!(
+            parse_http_content_range("  bytes 0-99/1000  "),
+            Some((0, 99, 1000))
+        );
+        assert_eq!(parse_http_content_range("bytes 0-0/1"), Some((0, 0, 1)));
+
+        assert_eq!(parse_http_content_range("bytes 100-99/1000"), None);
+        assert_eq!(parse_http_content_range("bytes 0-1000/1000"), None);
+        assert_eq!(parse_http_content_range("bytes */1000"), None);
+        assert_eq!(parse_http_content_range("0-99/1000"), None);
+        assert_eq!(parse_http_content_range("bytes a-99/1000"), None);
+        assert_eq!(parse_http_content_range("bytes 0-b/1000"), None);
+        assert_eq!(parse_http_content_range("bytes 0-99/c"), None);
+        assert_eq!(parse_http_content_range(""), None);
+    }
+
+    #[tokio::test]
+    async fn stream_presigned_parallel_range_handles_206_multi_part_200_fallback_and_retry() {
+        use tokio::net::TcpListener;
+
+        // Deterministic incompressible pseudorandom payload (256 KiB) via xorshift64.
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut raw_payload = Vec::with_capacity(256 * 1024);
+        for _ in 0..(256 * 1024 / 8) {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            raw_payload.extend_from_slice(&state.to_le_bytes());
+        }
+        let expected_digest = blake3::hash(&raw_payload).to_hex().to_string();
+        let expected_size = raw_payload.len() as u64;
+        let zstd_bytes = zstd::encode_all(raw_payload.as_slice(), 0).unwrap();
+        let chunk_bytes: u64 = 64 * 1024;
+        assert!(
+            zstd_bytes.len() > 3 * (chunk_bytes as usize),
+            "expected >= 4 ranges, got compressed len {}",
+            zstd_bytes.len()
+        );
+
+        #[derive(Clone, Copy)]
+        enum RangeMode {
+            Multi206WithRetry,
+            Fallback200,
+            Single206,
+            TruncatedRange1,
+            MismatchedContentRange,
+            OversizeRange1,
+        }
+
+        let mode = Arc::new(std::sync::Mutex::new(RangeMode::Multi206WithRetry));
+        let req_count = Arc::new(AtomicUsize::new(0));
+        let injected_503 = Arc::new(AtomicBool::new(false));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+
+        let server_mode = Arc::clone(&mode);
+        let server_req_count = Arc::clone(&req_count);
+        let server_injected_503 = Arc::clone(&injected_503);
+        let server_body = Arc::new(zstd_bytes.clone());
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mode = *server_mode.lock().unwrap();
+                let req_count = Arc::clone(&server_req_count);
+                let injected_503 = Arc::clone(&server_injected_503);
+                let body = Arc::clone(&server_body);
+                tokio::spawn(async move {
+                    let mut req_buf = Vec::new();
+                    let mut tmp = [0u8; 1024];
+                    loop {
+                        match stream.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => {
+                                req_buf.extend_from_slice(&tmp[..n]);
+                                if req_buf.windows(4).any(|w| w == b"\r\n\r\n")
+                                    || req_buf.len() > 16 * 1024
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    req_count.fetch_add(1, Ordering::SeqCst);
+
+                    let req_str = String::from_utf8_lossy(&req_buf);
+                    let range_hdr = req_str.lines().find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        if k.trim().eq_ignore_ascii_case("range") {
+                            Some(v.trim().to_string())
+                        } else {
+                            None
+                        }
+                    });
+
+                    let parsed_range = range_hdr.as_deref().and_then(|h| {
+                        let rest = h.strip_prefix("bytes=")?;
+                        let (s, e) = rest.split_once('-')?;
+                        Some((s.parse::<usize>().ok()?, e.parse::<usize>().ok()?))
+                    });
+
+                    let total = body.len();
+                    match mode {
+                        RangeMode::Fallback200 => {
+                            let header = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = stream.write_all(header.as_bytes()).await;
+                            let _ = stream.write_all(&body).await;
+                            let _ = stream.shutdown().await;
+                        }
+                        RangeMode::Multi206WithRetry | RangeMode::Single206 => {
+                            let (r_start, req_end) = parsed_range.unwrap_or((0, total - 1));
+                            let r_end = req_end.min(total - 1);
+                            if matches!(mode, RangeMode::Multi206WithRetry)
+                                && r_start == 2 * 64 * 1024
+                                && !injected_503.swap(true, Ordering::SeqCst)
+                            {
+                                let _ = stream
+                                    .write_all(
+                                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                    )
+                                    .await;
+                                let _ = stream.shutdown().await;
+                                return;
+                            }
+                            let slice = &body[r_start..=r_end];
+                            let header = format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {r_start}-{r_end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                slice.len()
+                            );
+                            let _ = stream.write_all(header.as_bytes()).await;
+                            let _ = stream.write_all(slice).await;
+                            let _ = stream.shutdown().await;
+                        }
+                        RangeMode::TruncatedRange1 => {
+                            let (r_start, req_end) = parsed_range.unwrap_or((0, total - 1));
+                            let r_end = req_end.min(total - 1);
+                            let slice = &body[r_start..=r_end];
+                            let header = format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {r_start}-{r_end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                slice.len()
+                            );
+                            let _ = stream.write_all(header.as_bytes()).await;
+                            if r_start == 0 {
+                                let _ = stream.write_all(slice).await;
+                                let _ = stream.shutdown().await;
+                            } else {
+                                let _ = stream.write_all(&slice[..slice.len() / 2]).await;
+                                let _ = stream.flush().await;
+                                drop(stream);
+                            }
+                        }
+                        RangeMode::MismatchedContentRange => {
+                            let (r_start, req_end) = parsed_range.unwrap_or((0, total - 1));
+                            let r_end = req_end.min(total - 1);
+                            let slice = &body[r_start..=r_end];
+                            let reported_total = if r_start == 0 { total } else { total + 1 };
+                            let header = format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {r_start}-{r_end}/{reported_total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                slice.len()
+                            );
+                            let _ = stream.write_all(header.as_bytes()).await;
+                            let _ = stream.write_all(slice).await;
+                            let _ = stream.shutdown().await;
+                        }
+                        RangeMode::OversizeRange1 => {
+                            let (r_start, req_end) = parsed_range.unwrap_or((0, total - 1));
+                            let r_end = req_end.min(total - 1);
+                            let slice = &body[r_start..=r_end];
+                            if r_start == 0 {
+                                let header = format!(
+                                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {r_start}-{r_end}/{total}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    slice.len()
+                                );
+                                let _ = stream.write_all(header.as_bytes()).await;
+                                let _ = stream.write_all(slice).await;
+                            } else {
+                                let extra_len = slice.len() + 16;
+                                let header = format!(
+                                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {r_start}-{r_end}/{total}\r\nContent-Length: {extra_len}\r\nConnection: close\r\n\r\n"
+                                );
+                                let _ = stream.write_all(header.as_bytes()).await;
+                                let _ = stream.write_all(slice).await;
+                                let _ = stream.write_all(&[0xABu8; 16]).await;
+                            }
+                            let _ = stream.shutdown().await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(5))
+            .read_timeout(Duration::from_secs(30))
+            .timeout(Duration::from_secs(30))
+            .build()
+            .unwrap();
+
+        let url = format!("{base_url}/blob?X-Amz-Signature=supersecret");
+
+        // 1. 206 multi-range + transient 503 retry on range 2 attempt 1.
+        *mode.lock().unwrap() = RangeMode::Multi206WithRetry;
+        req_count.store(0, Ordering::SeqCst);
+        injected_503.store(false, Ordering::SeqCst);
+        let digest_c = expected_digest.to_string();
+        let out_multi = stream_presigned_zstd_response_to_blocking_parallel_range(
+            &http,
+            &url,
+            &expected_digest,
+            chunk_bytes,
+            move |rx| {
+                tokio::task::spawn_blocking(move || {
+                    decode_presigned_zstd_stream(rx, &digest_c, expected_size, Vec::new())
+                })
+            },
+        )
+        .await
+        .expect("206 multi-range download with 503 retry should succeed");
+        assert!(
+            injected_503.load(Ordering::SeqCst),
+            "503 must have been injected"
+        );
+        assert_eq!(out_multi, raw_payload);
+        assert_eq!(blake3::hash(&out_multi).to_hex().as_str(), expected_digest);
+
+        // 2. 200 OK fallback.
+        *mode.lock().unwrap() = RangeMode::Fallback200;
+        let digest_c = expected_digest.to_string();
+        let out_200 = stream_presigned_zstd_response_to_blocking_parallel_range(
+            &http,
+            &url,
+            &expected_digest,
+            chunk_bytes,
+            move |rx| {
+                tokio::task::spawn_blocking(move || {
+                    decode_presigned_zstd_stream(rx, &digest_c, expected_size, Vec::new())
+                })
+            },
+        )
+        .await
+        .expect("200 OK fallback should succeed");
+        assert_eq!(out_200, raw_payload);
+        assert_eq!(blake3::hash(&out_200).to_hex().as_str(), expected_digest);
+
+        // 3. Single-range 206 (total <= chunk_bytes) -> exactly 1 request.
+        *mode.lock().unwrap() = RangeMode::Single206;
+        req_count.store(0, Ordering::SeqCst);
+        let digest_c = expected_digest.to_string();
+        let single_chunk_bytes = (zstd_bytes.len() as u64) + 1024;
+        let out_single = stream_presigned_zstd_response_to_blocking_parallel_range(
+            &http,
+            &url,
+            &expected_digest,
+            single_chunk_bytes,
+            move |rx| {
+                tokio::task::spawn_blocking(move || {
+                    decode_presigned_zstd_stream(rx, &digest_c, expected_size, Vec::new())
+                })
+            },
+        )
+        .await
+        .expect("single-range 206 should succeed");
+        assert_eq!(req_count.load(Ordering::SeqCst), 1);
+        assert_eq!(out_single, raw_payload);
+        assert_eq!(blake3::hash(&out_single).to_hex().as_str(), expected_digest);
+
+        // 4. Truncated range / mismatched Content-Range / oversize range all fail cleanly
+        //    and NEVER leak URL query parameters.
+        for bad_mode in [
+            RangeMode::TruncatedRange1,
+            RangeMode::MismatchedContentRange,
+            RangeMode::OversizeRange1,
+        ] {
+            *mode.lock().unwrap() = bad_mode;
+            let digest_c = expected_digest.to_string();
+            let err = stream_presigned_zstd_response_to_blocking_parallel_range(
+                &http,
+                &url,
+                &expected_digest,
+                chunk_bytes,
+                move |rx| {
+                    tokio::task::spawn_blocking(move || {
+                        decode_presigned_zstd_stream(rx, &digest_c, expected_size, Vec::new())
+                    })
+                },
+            )
+            .await
+            .expect_err("corrupt range response must fail");
+            let err_str = format!("{err:#}");
+            assert!(
+                !err_str.contains("supersecret") && !err_str.contains("X-Amz-Signature"),
+                "error leaked presigned URL query param: {err_str}"
+            );
+        }
 
         server_task.abort();
     }
@@ -43255,6 +45368,7 @@ esac
             DaemonState {
                 jobserver,
                 hash_cache: Arc::new(FileHashCache::new(16)),
+                dag_cache: Arc::new(crate::client::dag::DagReadCache::default()),
                 probe_cache: ProbeCache::new(PROBE_CACHE_TTL),
                 transport: CoordinatorClientTransport::default(),
                 channels: Mutex::new(HashMap::new()),
@@ -43292,6 +45406,11 @@ esac
                 bg_bs_put_queue_sem: Arc::new(Semaphore::new(MAX_BG_BS_PUT_CONCURRENCY)),
                 bg_bs_puts_in_flight: AtomicUsize::new(0),
                 bg_bs_puts_notify: Notify::new(),
+                bg_local_ac_puts_in_flight: Arc::new(AtomicUsize::new(0)),
+                bg_local_ac_puts_notify: Arc::new(tokio::sync::Notify::new()),
+                bg_local_ac_put_queue_sem: Arc::new(tokio::sync::Semaphore::new(MAX_QUEUED_BG_LOCAL_AC_PUTS)),
+                local_ac_touch_queue: Arc::new(std::sync::Mutex::new(Vec::new())),
+                local_ac_touch_flusher_active: Arc::new(AtomicBool::new(false)),
                 tree_cache: Arc::new(TreeBundleCache::new(
                     TREE_BUNDLE_META_CACHE_MAX_ENTRIES,
                     TREE_BUNDLE_BYTE_CACHE_MAX_BYTES,
@@ -43339,7 +45458,14 @@ esac
                 overlays_dir,
                 in_flight_downloads: Arc::new(std::sync::Mutex::new(HashMap::new())),
                 missing_stubs_builds: std::sync::Mutex::new(HashMap::new()),
+                offline_stubs_builds: std::sync::Mutex::new(HashMap::new()),
+                coordinator_circuits: std::sync::Mutex::new(HashMap::new()),
                 swept_target_epochs: std::sync::Mutex::new(HashMap::new()),
+            fast_rmeta_mismatch_retry_builds: std::sync::Mutex::new(HashSet::new()),
+            fast_rmeta_build_stats: std::sync::Mutex::new(HashMap::new()),
+                speculative_bs: Arc::new(
+                    crate::client::build_script_speculative::SpeculativeBuildScriptManager::new(),
+                ),
             }
         }
 
@@ -43723,6 +45849,384 @@ esac
 
         http_task_bc.abort();
         grpc_task_bc.abort();
+    }
+
+    #[test]
+    fn should_bypass_local_cas_for_staged_miss_respects_dwo_shared_digest_and_size() {
+        assert!(should_bypass_local_cas_for_staged_miss(true, 0));
+        assert!(should_bypass_local_cas_for_staged_miss(true, 4096));
+        assert!(should_bypass_local_cas_for_staged_miss(
+            true,
+            MAX_LOCAL_CAS_BLOB_BYTES
+        ));
+        assert!(should_bypass_local_cas_for_staged_miss(
+            true,
+            MAX_LOCAL_CAS_BLOB_BYTES + 1
+        ));
+
+        assert!(!should_bypass_local_cas_for_staged_miss(false, 0));
+        assert!(!should_bypass_local_cas_for_staged_miss(false, 4096));
+        assert!(!should_bypass_local_cas_for_staged_miss(
+            false,
+            MAX_LOCAL_CAS_BLOB_BYTES
+        ));
+        assert_eq!(
+            should_bypass_local_cas_for_staged_miss(false, MAX_LOCAL_CAS_BLOB_BYTES + 1),
+            cfg!(target_os = "linux")
+        );
+    }
+
+    #[tokio::test]
+    async fn download_action_outputs_staged_bypasses_local_cas_for_dwo_misses_and_keeps_rlib_in_cas()
+    {
+        use crate::proto::cas_service_server::{CasService, CasServiceServer};
+        use crate::proto::{
+            BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BatchUploadBlobsResponse,
+            FindMissingBlobsResponse, PresignedBlobUrl, ReleaseSessionLeaseResponse,
+            RenewSessionLeaseResponse, UploadBlobResponse,
+        };
+        use tokio::net::TcpListener;
+        use tonic::transport::server::TcpIncoming;
+
+        #[derive(Clone)]
+        struct BypassTestCas {
+            blobs: Arc<HashMap<String, Vec<u8>>>,
+            presigned_urls: Arc<HashMap<String, String>>,
+            download_blob_calls: Arc<std::sync::Mutex<Vec<String>>>,
+        }
+
+        #[tonic::async_trait]
+        impl CasService for BypassTestCas {
+            async fn find_missing_blobs(
+                &self,
+                _request: tonic::Request<FindMissingBlobsRequest>,
+            ) -> Result<tonic::Response<FindMissingBlobsResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn upload_blob(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<UploadBlobResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type UploadBlobLiveStream = tokio_stream::wrappers::ReceiverStream<
+                Result<crate::proto::UploadBlobLiveAck, tonic::Status>,
+            >;
+
+            async fn upload_blob_live(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<Self::UploadBlobLiveStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type DownloadBlobStream =
+                tokio_stream::wrappers::ReceiverStream<Result<BlobChunk, tonic::Status>>;
+
+            async fn download_blob(
+                &self,
+                request: tonic::Request<DownloadBlobRequest>,
+            ) -> Result<tonic::Response<Self::DownloadBlobStream>, tonic::Status> {
+                let digest = request.into_inner().digest;
+                self.download_blob_calls
+                    .lock()
+                    .unwrap()
+                    .push(digest.clone());
+                let Some(bytes) = self.blobs.get(&digest) else {
+                    return Err(tonic::Status::not_found(digest));
+                };
+                let chunks = encode_blob_chunks(&digest, bytes)
+                    .map_err(|e| tonic::Status::internal(e.to_string()))?;
+                let (tx, rx) = mpsc::channel(8);
+                tokio::spawn(async move {
+                    for c in chunks {
+                        let _ = tx.send(Ok(c)).await;
+                    }
+                });
+                Ok(tonic::Response::new(ReceiverStream::new(rx)))
+            }
+
+            async fn batch_upload_blobs(
+                &self,
+                _request: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<BatchUploadBlobsResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type BatchDownloadBlobsStream = tokio_stream::wrappers::ReceiverStream<
+                Result<BatchDownloadBlobEvent, tonic::Status>,
+            >;
+
+            async fn batch_download_blobs(
+                &self,
+                _request: tonic::Request<BatchDownloadBlobsRequest>,
+            ) -> Result<tonic::Response<Self::BatchDownloadBlobsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn renew_session_lease(
+                &self,
+                _request: tonic::Request<RenewSessionLeaseRequest>,
+            ) -> Result<tonic::Response<RenewSessionLeaseResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn release_session_lease(
+                &self,
+                _request: tonic::Request<ReleaseSessionLeaseRequest>,
+            ) -> Result<tonic::Response<ReleaseSessionLeaseResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn get_presigned_download_urls(
+                &self,
+                request: tonic::Request<crate::proto::GetPresignedDownloadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::GetPresignedDownloadUrlsResponse>,
+                tonic::Status,
+            > {
+                let mut urls = Vec::new();
+                for digest in request.into_inner().digests {
+                    if let Some(url) = self.presigned_urls.get(&digest) {
+                        let raw_size_bytes =
+                            self.blobs.get(&digest).map_or(0, |b| b.len() as u64);
+                        urls.push(PresignedBlobUrl {
+                            digest,
+                            url: url.clone(),
+                            raw_size_bytes,
+                            expires_at_unix_secs: 0,
+                        });
+                    }
+                }
+                Ok(tonic::Response::new(
+                    crate::proto::GetPresignedDownloadUrlsResponse { urls },
+                ))
+            }
+
+            async fn request_presigned_upload_urls(
+                &self,
+                _request: tonic::Request<crate::proto::RequestPresignedUploadUrlsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::RequestPresignedUploadUrlsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn confirm_presigned_uploads(
+                &self,
+                _request: tonic::Request<crate::proto::ConfirmPresignedUploadsRequest>,
+            ) -> Result<
+                tonic::Response<crate::proto::ConfirmPresignedUploadsResponse>,
+                tonic::Status,
+            > {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+        }
+
+        let dwo_payload: Vec<u8> = (0..4096).map(|i| (i % 251) as u8).collect();
+        let dwo_digest = blake3::hash(&dwo_payload).to_hex().to_string();
+        let dwo_zstd = zstd::encode_all(dwo_payload.as_slice(), 0).unwrap();
+
+        let rlib_payload: Vec<u8> = (0..6144).map(|i| ((i * 7) % 241) as u8).collect();
+        let rlib_digest = blake3::hash(&rlib_payload).to_hex().to_string();
+        let rlib_zstd = zstd::encode_all(rlib_payload.as_slice(), 0).unwrap();
+
+        let shared_payload: Vec<u8> = (0..5120).map(|i| ((i * 11) % 239) as u8).collect();
+        let shared_digest = blake3::hash(&shared_payload).to_hex().to_string();
+
+        let mut routes = HashMap::new();
+        routes.insert("/dwo".to_string(), MockHttpRoute::Ok(dwo_zstd));
+        routes.insert("/rlib".to_string(), MockHttpRoute::Ok(rlib_zstd));
+        let (http_base, http_task) = spawn_mock_presigned_http_server(routes).await;
+
+        let mut blobs = HashMap::new();
+        blobs.insert(dwo_digest.clone(), dwo_payload.clone());
+        blobs.insert(rlib_digest.clone(), rlib_payload.clone());
+        blobs.insert(shared_digest.clone(), shared_payload.clone());
+
+        let mut presigned_urls = HashMap::new();
+        presigned_urls.insert(dwo_digest.clone(), format!("{http_base}/dwo"));
+        presigned_urls.insert(rlib_digest.clone(), format!("{http_base}/rlib"));
+
+        let download_blob_calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mock_cas = BypassTestCas {
+            blobs: Arc::new(blobs),
+            presigned_urls: Arc::new(presigned_urls),
+            download_blob_calls: Arc::clone(&download_blob_calls),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let coord_url = format!("http://{}", listener.local_addr().unwrap());
+        let incoming = TcpIncoming::from(listener).with_nodelay(Some(true));
+        let grpc_task = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(CasServiceServer::new(mock_cas))
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let channel = Endpoint::from_shared(coord_url.clone())
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let cas_pool = CasChannelPool::from_single_channel(
+            1,
+            crate::transport::wrap_unauthenticated_channel(channel),
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let cas = CasStore::open(
+            dir.path().join("cas-test"),
+            CasKeyMode::DigestAndExec,
+            64 * 1024 * 1024,
+        )
+        .unwrap();
+        let mut state = make_daemon_state_for_test(dir.path());
+        Arc::get_mut(&mut state).unwrap().local_cas = Some(Arc::clone(&cas));
+
+        let action_result = ActionResult {
+            exit_code: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            outputs: vec![
+                OutputFile {
+                    rel_path: "target/only_dwo.dwo".to_string(),
+                    digest: dwo_digest.clone(),
+                    size_bytes: dwo_payload.len() as u64,
+                    is_executable: false,
+                },
+                OutputFile {
+                    rel_path: "target/libfoo.rlib".to_string(),
+                    digest: rlib_digest.clone(),
+                    size_bytes: rlib_payload.len() as u64,
+                    is_executable: false,
+                },
+                OutputFile {
+                    rel_path: "target/shared.dwo".to_string(),
+                    digest: shared_digest.clone(),
+                    size_bytes: shared_payload.len() as u64,
+                    is_executable: false,
+                },
+                OutputFile {
+                    rel_path: "target/shared.rmeta".to_string(),
+                    digest: shared_digest.clone(),
+                    size_bytes: shared_payload.len() as u64,
+                    is_executable: false,
+                },
+            ],
+            linked_glibc: None,
+            orig_compile_ms: 0,
+            orig_worker_speed_score: 0.0,
+            embeds_canonical_src_path: false,
+            embeds_canonical_out_path: false,
+        };
+
+        let staging_dir = dir.path().join("staging-out");
+        let tracker = SharedStagedTracker::new();
+        let guard = StagedFilesGuard {
+            tracker: tracker.clone(),
+        };
+
+        let out = download_action_outputs_staged(
+            &cas_pool,
+            &action_result,
+            HashMap::new(),
+            false,
+            false,
+            &staging_dir,
+            &tracker,
+            None,
+            0,
+            Some((&state, &coord_url)),
+        )
+        .await
+        .expect("staged download with dwo bypass and local_cas outputs should succeed");
+
+        let staged_dwo_path = out.staged_output_files[&dwo_digest].clone();
+        assert!(
+            staged_dwo_path.starts_with(&staging_dir),
+            ".dwo-only miss must stage directly in staging_dir: {:?}",
+            staged_dwo_path
+        );
+        assert_eq!(std::fs::read(&staged_dwo_path).unwrap(), dwo_payload);
+        assert!(
+            !out.cas_pinned_digests.contains(&dwo_digest),
+            ".dwo-only miss must not be in cas_pinned_digests"
+        );
+        assert!(
+            !cas.contains_and_touch(&CasBlobKey::new(&dwo_digest, false)),
+            ".dwo-only miss must not be written to local_cas"
+        );
+
+        assert!(out.cas_pinned_digests.contains(&rlib_digest));
+        assert!(out.cas_pinned_digests.contains(&shared_digest));
+        assert!(cas.contains_and_touch(&CasBlobKey::new(&rlib_digest, false)));
+        assert!(cas.contains_and_touch(&CasBlobKey::new(&shared_digest, false)));
+        assert_eq!(
+            std::fs::read(&out.staged_output_files[&rlib_digest]).unwrap(),
+            rlib_payload
+        );
+        assert_eq!(
+            std::fs::read(&out.staged_output_files[&shared_digest]).unwrap(),
+            shared_payload
+        );
+        assert_eq!(
+            out.bytes_downloaded,
+            (dwo_payload.len() + rlib_payload.len() + shared_payload.len()) as u64
+        );
+
+        // Dropping StagedFilesGuard unlinks the direct-staged .dwo file while leaving local_cas intact.
+        drop(out);
+        drop(guard);
+        assert!(
+            !staged_dwo_path.exists(),
+            "dropping StagedFilesGuard must unlink direct-staged .dwo file"
+        );
+        assert!(cas.contains_and_touch(&CasBlobKey::new(&rlib_digest, false)));
+        assert!(cas.contains_and_touch(&CasBlobKey::new(&shared_digest, false)));
+
+        // Re-running with .dwo pre-populated in local_cas serves it via Pass 1.
+        cas.put_bytes(Some(&dwo_digest), false, &dwo_payload, CLIENT_CAS_PIN_GRACE)
+            .unwrap();
+        download_blob_calls.lock().unwrap().clear();
+        let tracker2 = SharedStagedTracker::new();
+        let _guard2 = StagedFilesGuard {
+            tracker: tracker2.clone(),
+        };
+        let out2 = download_action_outputs_staged(
+            &cas_pool,
+            &action_result,
+            HashMap::new(),
+            false,
+            false,
+            &staging_dir,
+            &tracker2,
+            None,
+            0,
+            Some((&state, &coord_url)),
+        )
+        .await
+        .expect("re-run with pre-populated local_cas .dwo should succeed via Pass 1");
+        assert!(
+            out2.cas_pinned_digests.contains(&dwo_digest),
+            "pre-populated .dwo in local_cas must be served via Pass 1 and pinned"
+        );
+        assert!(
+            !out2.staged_output_files[&dwo_digest].starts_with(&staging_dir),
+            "Pass 1 hit should point to local_cas path, not staging_dir"
+        );
+        assert_eq!(
+            std::fs::read(&out2.staged_output_files[&dwo_digest]).unwrap(),
+            dwo_payload
+        );
+        assert_eq!(out2.bytes_downloaded, 0);
+        assert!(download_blob_calls.lock().unwrap().is_empty());
+
+        http_task.abort();
+        grpc_task.abort();
     }
 
     #[tokio::test]
@@ -45258,6 +47762,7 @@ esac
                             binary_delta: None,
                             assigned_parallel_frontend_threads: 0,
                             assigned_cpu_slots: 0,
+                            fast_rmeta_mismatch: false,
                         }))
                         .await;
                 });
@@ -45839,6 +48344,7 @@ esac
                                     binary_delta: None,
                                     assigned_parallel_frontend_threads: 0,
                                     assigned_cpu_slots: 0,
+                                    fast_rmeta_mismatch: false,
                                 }))
                                 .await;
                         }
@@ -45860,6 +48366,7 @@ esac
                                     binary_delta: None,
                                     assigned_parallel_frontend_threads: 0,
                                     assigned_cpu_slots: 0,
+                                    fast_rmeta_mismatch: false,
                                 }))
                                 .await;
                             let _ = tx
@@ -45877,6 +48384,7 @@ esac
                                     binary_delta: None,
                                     assigned_parallel_frontend_threads: 0,
                                     assigned_cpu_slots: 0,
+                                    fast_rmeta_mismatch: false,
                                 }))
                                 .await;
                         }
@@ -45898,6 +48406,7 @@ esac
                                     binary_delta: None,
                                     assigned_parallel_frontend_threads: 0,
                                     assigned_cpu_slots: 0,
+                                    fast_rmeta_mismatch: false,
                                 }))
                                 .await;
                         }
@@ -46524,6 +49033,7 @@ esac
                             binary_delta: None,
                             assigned_parallel_frontend_threads: 0,
                             assigned_cpu_slots: 0,
+                            fast_rmeta_mismatch: false,
                         }))
                         .await;
                     if let Some((entered, release)) = step.gate {
@@ -46545,6 +49055,7 @@ esac
                             binary_delta: None,
                             assigned_parallel_frontend_threads: 0,
                             assigned_cpu_slots: 0,
+                            fast_rmeta_mismatch: false,
                         }))
                         .await;
                 });
@@ -48102,6 +50613,7 @@ esac
         assert!(matches!(out, RemotePipelineOutcome::Completed { .. }));
 
         // Pre-purge result MUST NOT be resurrected under epoch-2.
+        state.drain_bg_local_ac_puts(Duration::from_secs(5)).await;
         assert!(
             lac.get(&harness.coord_url, &scope, &action_key, None, None)
                 .unwrap()
@@ -48198,6 +50710,7 @@ esac
         )
         .await;
         assert!(matches!(out1, RemotePipelineOutcome::Completed { .. }));
+        state.drain_bg_local_ac_puts(Duration::from_secs(5)).await;
 
         // Build 2: VerifyAndPinOutputs pins rlib_digest.
         harness
@@ -48351,6 +50864,7 @@ esac
         .await;
         assert!(matches!(out_nf, RemotePipelineOutcome::Completed { .. }));
         assert_eq!(harness.execute_calls.load(Ordering::SeqCst), 1);
+        state.drain_bg_local_ac_puts(Duration::from_secs(5)).await;
         assert!(
             lac.get(&harness.coord_url, &scope, &ak_thin, None, None)
                 .unwrap()
@@ -48443,6 +50957,7 @@ esac
             None,
         )
         .await;
+        state.drain_bg_local_ac_puts(Duration::from_secs(5)).await;
         assert!(lac.get(&harness.coord_url, &scope, guard_key, None, None).unwrap().is_none());
 
         // 2. embeds_canonical_src_path == true -> not stored.
@@ -48458,6 +50973,7 @@ esac
             Some(guard_key),
         )
         .await;
+        state.drain_bg_local_ac_puts(Duration::from_secs(5)).await;
         assert!(lac.get(&harness.coord_url, &scope, guard_key, None, None).unwrap().is_none());
 
         // 3. should_skip_action_cache (no_cache = true) -> not stored.
@@ -48473,6 +50989,7 @@ esac
             Some(guard_key),
         )
         .await;
+        state.drain_bg_local_ac_puts(Duration::from_secs(5)).await;
         assert!(lac.get(&harness.coord_url, &scope, guard_key, None, None).unwrap().is_none());
 
         // 4. Linked binary with max_cached_binary_bytes == 0 -> not stored; when sufficient,
@@ -48528,6 +51045,7 @@ esac
             Some("bin-key"),
         )
         .await;
+        state.drain_bg_local_ac_puts(Duration::from_secs(5)).await;
         assert!(lac.get(&harness.coord_url, &scope, "bin-key", None, None).unwrap().is_none());
 
         lac.set_scope_meta(&harness.coord_url, &scope, "ep-1", 1024).unwrap();
@@ -48541,6 +51059,7 @@ esac
             Some("bin-key"),
         )
         .await;
+        state.drain_bg_local_ac_puts(Duration::from_secs(5)).await;
         let stored_bin = lac
             .get(&harness.coord_url, &scope, "bin-key", None, None)
             .unwrap()
@@ -48600,6 +51119,7 @@ esac
             Some("staged-d-key"),
         )
         .await;
+        state.drain_bg_local_ac_puts(Duration::from_secs(5)).await;
         let stored_staged = lac
             .get(&harness.coord_url, &scope, "staged-d-key", None, None)
             .unwrap()
@@ -48610,6 +51130,224 @@ esac
         );
 
         harness.server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn local_ac_enqueue_touch_hit_batches_and_flushes() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = make_daemon_state_for_test(dir.path());
+        let lac = Arc::clone(state.local_ac.as_ref().unwrap());
+        let coord = "http://coord.touch-batch-test:50051";
+        let scope = "tenant-a";
+        lac.set_scope_meta(coord, scope, "ep-1", 1024).unwrap();
+
+        let d1 = blake3::hash(b"remote-artifact-1").to_hex().to_string();
+        let d2 = blake3::hash(b"remote-artifact-2").to_hex().to_string();
+
+        let make_res = |rel_path: &str, digest: &str| ActionResult {
+            exit_code: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            outputs: vec![OutputFile {
+                rel_path: rel_path.to_string(),
+                digest: digest.to_string(),
+                size_bytes: 17,
+                is_executable: false,
+            }],
+            linked_glibc: None,
+            orig_compile_ms: 10,
+            orig_worker_speed_score: 1.0,
+            embeds_canonical_src_path: false,
+            embeds_canonical_out_path: false,
+        };
+
+        assert!(
+            lac.put_if_epoch_matches(
+                coord,
+                scope,
+                "ws-origin",
+                "ep-1",
+                "ak-1",
+                &make_res("deps/libone.rlib", &d1),
+                &HashMap::new(),
+            )
+            .unwrap()
+        );
+        assert!(
+            lac.put_if_epoch_matches(
+                coord,
+                scope,
+                "ws-origin",
+                "ep-1",
+                "ak-2",
+                &make_res("deps/libtwo.rlib", &d2),
+                &HashMap::new(),
+            )
+            .unwrap()
+        );
+
+        for ak in ["ak-1", "ak-2", "ak-1", "ak-2", "ak-1"] {
+            state.enqueue_local_ac_touch_hit(
+                Arc::clone(&lac),
+                coord.to_string(),
+                scope.to_string(),
+                "ws-hit".to_string(),
+                ak.to_string(),
+            );
+        }
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let digests = lac
+                .recent_remote_digests_for_workspace(coord, scope, "ws-hit", 10)
+                .unwrap();
+            let active = state.local_ac_touch_flusher_active.load(Ordering::Acquire);
+            if digests.len() == 2 && !active {
+                let got: HashSet<String> = digests.into_iter().collect();
+                assert_eq!(got, HashSet::from([d1, d2]));
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!(
+                    "timed out waiting for touch_hit batch flush (digests={digests:?}, flusher_active={active})"
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn bg_local_ac_put_drains_on_finish_build_and_reads_small_blobs_before_return() {
+        use tokio::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = make_daemon_state_for_test(dir.path());
+        let lac = state.local_ac.as_ref().unwrap();
+        let coord_url = "http://coord.local-ac-bg-test:50051";
+        let scope = state.transport.tenant_scope();
+        lac.set_scope_meta(coord_url, &scope, "ep-1", 1024).unwrap();
+
+        let sock_path = dir.path().join("daemon.sock");
+        let uds_listener = UnixListener::bind(&sock_path).unwrap();
+        let srv = Arc::clone(&state);
+        let daemon_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = uds_listener.accept().await else {
+                    break;
+                };
+                let s = Arc::clone(&srv);
+                tokio::spawn(async move {
+                    let _ = handle_connection_with_guard(s, stream, None).await;
+                });
+            }
+        });
+        let client = DaemonClient::for_socket(&sock_path);
+
+        // 1. Staged file is read synchronously inside maybe_store_local_ac_entry BEFORE return,
+        // so deleting the staged file immediately after return still persists the blob via FinishBuild drain.
+        let staged_d_bytes = b"deps/bg_staged.rlib: src/lib.rs\n".to_vec();
+        let staged_d_digest = blake3::hash(&staged_d_bytes).to_hex().to_string();
+        let staged_d_path = dir.path().join("bg-staged.d");
+        std::fs::write(&staged_d_path, &staged_d_bytes).unwrap();
+
+        let mut staged_files = HashMap::new();
+        staged_files.insert(staged_d_digest.clone(), staged_d_path.clone());
+        let res_staged = ActionResult {
+            exit_code: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            outputs: vec![OutputFile {
+                rel_path: "deps/bg_staged.d".to_string(),
+                digest: staged_d_digest.clone(),
+                size_bytes: staged_d_bytes.len() as u64,
+                is_executable: false,
+            }],
+            linked_glibc: None,
+            orig_compile_ms: 5,
+            orig_worker_speed_score: 1.0,
+            embeds_canonical_src_path: false,
+            embeds_canonical_out_path: false,
+        };
+        let dl_staged = DownloadedActionOutputs {
+            output_blobs: HashMap::new(),
+            staged_output_files: staged_files,
+            cas_pinned_digests: HashSet::new(),
+            cas_pin_guards: Vec::new(),
+            bytes_downloaded: staged_d_bytes.len() as u64,
+            thin_target_bytes_avoided: 0,
+        };
+        let req = make_client_test_request("1.88.0", false);
+        let ctx_staged = LocalAcWriteContext {
+            action_key: "bg-staged-key",
+            secondary_action_key: None,
+            bitcode_action_key: None,
+            is_linked_binary: false,
+            local_ac_enabled: true,
+            registered_workspace_key: Some("ws-1"),
+            pre_rpc_epoch: Some("ep-1"),
+        };
+
+        maybe_store_local_ac_entry(
+            &state,
+            coord_url,
+            &req,
+            &ctx_staged,
+            &res_staged,
+            &dl_staged,
+            Some("bg-staged-key"),
+        )
+        .await;
+
+        // Delete the staged file immediately after maybe_store_local_ac_entry returns.
+        std::fs::remove_file(&staged_d_path).unwrap();
+
+        // FinishBuild drains bg_local_ac_puts so the entry & inline blob are readable immediately after.
+        client
+            .finish_build("bld-bg-lac-1".to_string(), 0, 10)
+            .await
+            .unwrap();
+        assert_eq!(state.bg_local_ac_puts_in_flight.load(Ordering::Acquire), 0);
+
+        let stored = lac
+            .get(coord_url, &scope, "bg-staged-key", None, None)
+            .unwrap()
+            .expect("background local_ac entry must be persisted after FinishBuild drain");
+        assert_eq!(stored.cached_blobs.get(&staged_d_digest), Some(&staged_d_bytes));
+
+        // 2. FinishBuild blocks until in-flight bg_local_ac_puts drain.
+        let gate = Arc::new(Notify::new());
+        let gate_bg = Arc::clone(&gate);
+        let permit = state
+            .bg_local_ac_put_queue_sem
+            .clone()
+            .try_acquire_owned()
+            .unwrap();
+        state
+            .bg_local_ac_puts_in_flight
+            .fetch_add(1, Ordering::AcqRel);
+        let guard = BgLocalAcPutInFlightGuard {
+            in_flight: Arc::clone(&state.bg_local_ac_puts_in_flight),
+            notify: Arc::clone(&state.bg_local_ac_puts_notify),
+            _queue_permit: permit,
+        };
+        tokio::spawn(async move {
+            let _guard = guard;
+            gate_bg.notified().await;
+        });
+
+        let mut finish_fut =
+            Box::pin(client.finish_build("bld-bg-lac-2".to_string(), 0, 10));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(80), &mut finish_fut)
+                .await
+                .is_err(),
+            "FinishBuild must wait for in-flight bg_local_ac_puts"
+        );
+        gate.notify_one();
+        finish_fut.await.unwrap();
+        assert_eq!(state.bg_local_ac_puts_in_flight.load(Ordering::Acquire), 0);
+
+        daemon_task.abort();
     }
 
     #[tokio::test]
@@ -49333,6 +52071,7 @@ esac
         let state = Arc::new(DaemonState {
             jobserver,
             hash_cache: Arc::new(FileHashCache::new(16)),
+            dag_cache: Arc::new(crate::client::dag::DagReadCache::default()),
             probe_cache: ProbeCache::new(PROBE_CACHE_TTL),
             transport: CoordinatorClientTransport::default(),
             channels: Mutex::new(HashMap::new()),
@@ -49372,6 +52111,11 @@ esac
             bg_bs_put_queue_sem: Arc::new(Semaphore::new(MAX_BG_BS_PUT_CONCURRENCY)),
             bg_bs_puts_in_flight: AtomicUsize::new(0),
             bg_bs_puts_notify: Notify::new(),
+            bg_local_ac_puts_in_flight: Arc::new(AtomicUsize::new(0)),
+            bg_local_ac_puts_notify: Arc::new(tokio::sync::Notify::new()),
+            bg_local_ac_put_queue_sem: Arc::new(tokio::sync::Semaphore::new(MAX_QUEUED_BG_LOCAL_AC_PUTS)),
+            local_ac_touch_queue: Arc::new(std::sync::Mutex::new(Vec::new())),
+            local_ac_touch_flusher_active: Arc::new(AtomicBool::new(false)),
             tree_cache: Arc::new(TreeBundleCache::new(
                 TREE_BUNDLE_META_CACHE_MAX_ENTRIES,
                 TREE_BUNDLE_BYTE_CACHE_MAX_BYTES,
@@ -49419,7 +52163,14 @@ esac
             overlays_dir: overlays_dir.clone(),
             in_flight_downloads: Arc::new(std::sync::Mutex::new(HashMap::new())),
             missing_stubs_builds: std::sync::Mutex::new(HashMap::new()),
+            offline_stubs_builds: std::sync::Mutex::new(HashMap::new()),
+            coordinator_circuits: std::sync::Mutex::new(HashMap::new()),
             swept_target_epochs: std::sync::Mutex::new(HashMap::new()),
+            fast_rmeta_mismatch_retry_builds: std::sync::Mutex::new(HashSet::new()),
+            fast_rmeta_build_stats: std::sync::Mutex::new(HashMap::new()),
+            speculative_bs: Arc::new(
+                crate::client::build_script_speculative::SpeculativeBuildScriptManager::new(),
+            ),
         });
 
         let uds_listener = UnixListener::bind(&sock_path).unwrap();
@@ -49542,6 +52293,7 @@ esac
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
         let make_worker = |id: &str, speed: f64, supports_self_contained_linking: bool| {
             WorkerSummary {
@@ -49653,6 +52405,7 @@ esac
             Arc::new(DaemonState {
                 jobserver: LocalSlotBroker::new(sub_dir.join("js"), 2).unwrap(),
                 hash_cache: Arc::clone(&base_state.hash_cache),
+                dag_cache: Arc::new(crate::client::dag::DagReadCache::default()),
                 probe_cache: ProbeCache::new(PROBE_CACHE_TTL),
                 transport: CoordinatorClientTransport::default(),
                 channels: Mutex::new(HashMap::new()),
@@ -49688,6 +52441,11 @@ esac
                 bg_bs_put_queue_sem: Arc::new(Semaphore::new(MAX_BG_BS_PUT_CONCURRENCY)),
                 bg_bs_puts_in_flight: AtomicUsize::new(0),
                 bg_bs_puts_notify: Notify::new(),
+                bg_local_ac_puts_in_flight: Arc::new(AtomicUsize::new(0)),
+                bg_local_ac_puts_notify: Arc::new(tokio::sync::Notify::new()),
+                bg_local_ac_put_queue_sem: Arc::new(tokio::sync::Semaphore::new(MAX_QUEUED_BG_LOCAL_AC_PUTS)),
+                local_ac_touch_queue: Arc::new(std::sync::Mutex::new(Vec::new())),
+                local_ac_touch_flusher_active: Arc::new(AtomicBool::new(false)),
                 tree_cache: Arc::clone(&base_state.tree_cache),
                 batch_cas_unsupported: Arc::new(std::sync::Mutex::new(HashMap::new())),
                 session_leases: Arc::new(Mutex::new(HashMap::new())),
@@ -49728,7 +52486,14 @@ esac
                 overlays_dir: sub_dir.join("overlays"),
                 in_flight_downloads: Arc::new(std::sync::Mutex::new(HashMap::new())),
                 missing_stubs_builds: std::sync::Mutex::new(HashMap::new()),
+                offline_stubs_builds: std::sync::Mutex::new(HashMap::new()),
+                coordinator_circuits: std::sync::Mutex::new(HashMap::new()),
                 swept_target_epochs: std::sync::Mutex::new(HashMap::new()),
+            fast_rmeta_mismatch_retry_builds: std::sync::Mutex::new(HashSet::new()),
+            fast_rmeta_build_stats: std::sync::Mutex::new(HashMap::new()),
+                speculative_bs: Arc::new(
+                    crate::client::build_script_speculative::SpeculativeBuildScriptManager::new(),
+                ),
             })
         };
 
@@ -50071,6 +52836,7 @@ esac
             let state = Arc::new(DaemonState {
                 jobserver: LocalSlotBroker::new(sub_dir.join("js"), 2).unwrap(),
                 hash_cache: Arc::clone(&base_state.hash_cache),
+                dag_cache: Arc::new(crate::client::dag::DagReadCache::default()),
                 probe_cache: ProbeCache::new(PROBE_CACHE_TTL),
                 transport: t,
                 channels: Mutex::new(HashMap::new()),
@@ -50106,6 +52872,11 @@ esac
                 bg_bs_put_queue_sem: Arc::new(Semaphore::new(MAX_BG_BS_PUT_CONCURRENCY)),
                 bg_bs_puts_in_flight: AtomicUsize::new(0),
                 bg_bs_puts_notify: Notify::new(),
+                bg_local_ac_puts_in_flight: Arc::new(AtomicUsize::new(0)),
+                bg_local_ac_puts_notify: Arc::new(tokio::sync::Notify::new()),
+                bg_local_ac_put_queue_sem: Arc::new(tokio::sync::Semaphore::new(MAX_QUEUED_BG_LOCAL_AC_PUTS)),
+                local_ac_touch_queue: Arc::new(std::sync::Mutex::new(Vec::new())),
+                local_ac_touch_flusher_active: Arc::new(AtomicBool::new(false)),
                 tree_cache: Arc::clone(&base_state.tree_cache),
                 batch_cas_unsupported: Arc::new(std::sync::Mutex::new(HashMap::new())),
                 session_leases: Arc::new(Mutex::new(HashMap::new())),
@@ -50146,7 +52917,14 @@ esac
                 overlays_dir: sub_dir.join("overlays"),
                 in_flight_downloads: Arc::new(std::sync::Mutex::new(HashMap::new())),
                 missing_stubs_builds: std::sync::Mutex::new(HashMap::new()),
+                offline_stubs_builds: std::sync::Mutex::new(HashMap::new()),
+                coordinator_circuits: std::sync::Mutex::new(HashMap::new()),
                 swept_target_epochs: std::sync::Mutex::new(HashMap::new()),
+            fast_rmeta_mismatch_retry_builds: std::sync::Mutex::new(HashSet::new()),
+            fast_rmeta_build_stats: std::sync::Mutex::new(HashMap::new()),
+                speculative_bs: Arc::new(
+                    crate::client::build_script_speculative::SpeculativeBuildScriptManager::new(),
+                ),
             });
             let uds_listener = UnixListener::bind(&sock_path).unwrap();
             let srv = Arc::clone(&state);
@@ -50334,6 +53112,14 @@ esac
         assert_eq!(std::fs::read(&fetched_remote.blob.path).unwrap(), large_zstd);
         drop(fetched_remote);
 
+        poll_local_ac_until(|| {
+            lac_b
+                .get_build_script_result(&coord_url, &tenant_scope, &t1_large_ck)
+                .unwrap()
+                .is_some()
+        })
+        .await;
+
         let fetched_local = client_b
             .fetch_build_script_result(&coord_url, &lookup_large.cache_epoch, &t1_large_ck)
             .await
@@ -50485,6 +53271,13 @@ esac
             )
             .await
             .unwrap();
+        poll_local_ac_until(|| {
+            !lac_b
+                .get_build_script_manifest(&coord_url, &tenant_scope, &t1_small_mk)
+                .unwrap()
+                .is_empty()
+        })
+        .await;
         let zero_rtt_lookup = bld_client_b
             .lookup_build_script_manifest(&coord_url, &t1_small_mk, "")
             .await
@@ -50696,6 +53489,7 @@ esac
             let state = Arc::new(DaemonState {
                 jobserver: LocalSlotBroker::new(sub_dir.join("js"), 2).unwrap(),
                 hash_cache: Arc::clone(&base_state.hash_cache),
+                dag_cache: Arc::new(crate::client::dag::DagReadCache::default()),
                 probe_cache: ProbeCache::new(PROBE_CACHE_TTL),
                 transport: t,
                 channels: Mutex::new(HashMap::new()),
@@ -50731,6 +53525,11 @@ esac
                 bg_bs_put_queue_sem: Arc::new(Semaphore::new(MAX_BG_BS_PUT_CONCURRENCY)),
                 bg_bs_puts_in_flight: AtomicUsize::new(0),
                 bg_bs_puts_notify: Notify::new(),
+                bg_local_ac_puts_in_flight: Arc::new(AtomicUsize::new(0)),
+                bg_local_ac_puts_notify: Arc::new(tokio::sync::Notify::new()),
+                bg_local_ac_put_queue_sem: Arc::new(tokio::sync::Semaphore::new(MAX_QUEUED_BG_LOCAL_AC_PUTS)),
+                local_ac_touch_queue: Arc::new(std::sync::Mutex::new(Vec::new())),
+                local_ac_touch_flusher_active: Arc::new(AtomicBool::new(false)),
                 tree_cache: Arc::clone(&base_state.tree_cache),
                 batch_cas_unsupported: Arc::new(std::sync::Mutex::new(HashMap::new())),
                 session_leases: Arc::new(Mutex::new(HashMap::new())),
@@ -50771,7 +53570,14 @@ esac
                 overlays_dir: sub_dir.join("overlays"),
                 in_flight_downloads: Arc::new(std::sync::Mutex::new(HashMap::new())),
                 missing_stubs_builds: std::sync::Mutex::new(HashMap::new()),
+                offline_stubs_builds: std::sync::Mutex::new(HashMap::new()),
+                coordinator_circuits: std::sync::Mutex::new(HashMap::new()),
                 swept_target_epochs: std::sync::Mutex::new(HashMap::new()),
+            fast_rmeta_mismatch_retry_builds: std::sync::Mutex::new(HashSet::new()),
+            fast_rmeta_build_stats: std::sync::Mutex::new(HashMap::new()),
+                speculative_bs: Arc::new(
+                    crate::client::build_script_speculative::SpeculativeBuildScriptManager::new(),
+                ),
             });
             let uds_listener = UnixListener::bind(&sock_path).unwrap();
             let srv = Arc::clone(&state);
@@ -50905,12 +53711,13 @@ esac
         assert!(rem_lookup_a.from_remote);
         assert_eq!(rem_lookup_a.tier1_variants_zstd, vec![var_a.clone()]);
         assert!(rem_lookup_a.tier2_variants_zstd.is_empty());
-        assert_eq!(
+        poll_local_ac_until(|| {
             lac_b
                 .get_build_script_manifest(&coord_url, &tenant_scope, &t1_a_mk)
-                .unwrap(),
-            vec![var_a.clone()]
-        );
+                .unwrap()
+                == vec![var_a.clone()]
+        })
+        .await;
         assert!(
             lac_b
                 .get_build_script_manifest(&coord_url, &tenant_scope, &t2_a_unused)
@@ -50926,17 +53733,18 @@ esac
         assert!(rem_lookup_b.from_remote);
         assert!(rem_lookup_b.tier1_variants_zstd.is_empty());
         assert_eq!(rem_lookup_b.tier2_variants_zstd, vec![var_b.clone()]);
+        poll_local_ac_until(|| {
+            lac_b
+                .get_build_script_manifest(&coord_url, &tenant_scope, &t2_b_mk)
+                .unwrap()
+                == vec![var_b.clone()]
+        })
+        .await;
         assert!(
             lac_b
                 .get_build_script_manifest(&coord_url, &tenant_scope, &t1_b_unused)
                 .unwrap()
                 .is_empty()
-        );
-        assert_eq!(
-            lac_b
-                .get_build_script_manifest(&coord_url, &tenant_scope, &t2_b_mk)
-                .unwrap(),
-            vec![var_b.clone()]
         );
 
         // (c) Tier 2-only with tier1_manifest_key == "" (user LD_LIBRARY_PATH)
@@ -50947,17 +53755,18 @@ esac
         assert!(rem_lookup_c.from_remote);
         assert!(rem_lookup_c.tier1_variants_zstd.is_empty());
         assert_eq!(rem_lookup_c.tier2_variants_zstd, vec![var_c.clone()]);
+        poll_local_ac_until(|| {
+            lac_b
+                .get_build_script_manifest(&coord_url, &tenant_scope, &t2_c_mk)
+                .unwrap()
+                == vec![var_c.clone()]
+        })
+        .await;
         assert!(
             lac_b
                 .get_build_script_manifest(&coord_url, &tenant_scope, "")
                 .unwrap()
                 .is_empty()
-        );
-        assert_eq!(
-            lac_b
-                .get_build_script_manifest(&coord_url, &tenant_scope, &t2_c_mk)
-                .unwrap(),
-            vec![var_c.clone()]
         );
 
         // Register build on daemon B to activate verified connected 0-RTT local AC lookup.
@@ -51149,6 +53958,7 @@ esac
         let state = Arc::new(DaemonState {
             jobserver: LocalSlotBroker::new(dir.join("js"), 2).unwrap(),
             hash_cache: Arc::clone(&base_state.hash_cache),
+            dag_cache: Arc::new(crate::client::dag::DagReadCache::default()),
             probe_cache: ProbeCache::new(PROBE_CACHE_TTL),
             transport: CoordinatorClientTransport::default(),
             channels: Mutex::new(HashMap::new()),
@@ -51180,6 +53990,11 @@ esac
             bg_bs_put_queue_sem: Arc::new(Semaphore::new(MAX_BG_BS_PUT_CONCURRENCY)),
             bg_bs_puts_in_flight: AtomicUsize::new(0),
             bg_bs_puts_notify: Notify::new(),
+            bg_local_ac_puts_in_flight: Arc::new(AtomicUsize::new(0)),
+            bg_local_ac_puts_notify: Arc::new(tokio::sync::Notify::new()),
+            bg_local_ac_put_queue_sem: Arc::new(tokio::sync::Semaphore::new(MAX_QUEUED_BG_LOCAL_AC_PUTS)),
+            local_ac_touch_queue: Arc::new(std::sync::Mutex::new(Vec::new())),
+            local_ac_touch_flusher_active: Arc::new(AtomicBool::new(false)),
             tree_cache: Arc::clone(&base_state.tree_cache),
             batch_cas_unsupported: Arc::new(std::sync::Mutex::new(HashMap::new())),
             session_leases: Arc::new(Mutex::new(HashMap::new())),
@@ -51220,7 +54035,14 @@ esac
             overlays_dir: dir.join("overlays"),
             in_flight_downloads: Arc::new(std::sync::Mutex::new(HashMap::new())),
             missing_stubs_builds: std::sync::Mutex::new(HashMap::new()),
+            offline_stubs_builds: std::sync::Mutex::new(HashMap::new()),
+            coordinator_circuits: std::sync::Mutex::new(HashMap::new()),
             swept_target_epochs: std::sync::Mutex::new(HashMap::new()),
+            fast_rmeta_mismatch_retry_builds: std::sync::Mutex::new(HashSet::new()),
+            fast_rmeta_build_stats: std::sync::Mutex::new(HashMap::new()),
+            speculative_bs: Arc::new(
+                crate::client::build_script_speculative::SpeculativeBuildScriptManager::new(),
+            ),
         });
 
         let uds_listener = UnixListener::bind(&sock_path).unwrap();
@@ -52302,7 +55124,8 @@ esac
             .finish_build("bld-no-dtlto".to_string(), 0, 50)
             .await
             .unwrap();
-        assert_eq!(res_ack, None);
+        assert!(res_ack.dtlto_summary.is_none());
+        assert!(!res_ack.speculative_mismatch_retry_needed);
 
         // 2. Build with DTLTO spans (including >512 spans so pre-cap aggregation & scrubbing are exercised)
         //    returns BuildFinished { dtlto_summary: Some(...) } even without auth token (LAN build).
@@ -52417,10 +55240,13 @@ esac
             .await
             .unwrap();
 
-        let summary = client
+        let finish_outcome = client
             .finish_build("bld-with-dtlto".to_string(), 0, 500)
             .await
-            .unwrap()
+            .unwrap();
+        assert!(!finish_outcome.speculative_mismatch_retry_needed);
+        let summary = finish_outcome
+            .dtlto_summary
             .expect("BuildFinished should return dtlto_summary");
         assert_eq!(summary.jobs, 10);
         assert_eq!(summary.hits, 6);
@@ -52560,6 +55386,7 @@ esac
                         binary_delta: None,
                         assigned_parallel_frontend_threads: 0,
                         assigned_cpu_slots: 0,
+                        fast_rmeta_mismatch: false,
                     }))
                     .await;
                 let _ = tx
@@ -52577,6 +55404,7 @@ esac
                         binary_delta,
                         assigned_parallel_frontend_threads: 0,
                         assigned_cpu_slots: 0,
+                        fast_rmeta_mismatch: false,
                     }))
                     .await;
             });
@@ -54400,6 +57228,1056 @@ esac
         assert_eq!(m4.metadata.ext_dirs, vec!["ext/0".to_string()]);
 
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn daemon_record_build_script_hint_persists_in_local_ac() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = make_daemon_state_for_test(dir.path());
+        let local_ac = state.local_ac.clone().expect("local_ac should be open");
+        let sock_path = dir.path().join("daemon.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let srv = Arc::clone(&state);
+        let uds_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let s = Arc::clone(&srv);
+                tokio::spawn(async move {
+                    let _ = handle_connection_with_guard(s, stream, None).await;
+                });
+            }
+        });
+
+        let client = DaemonClient::for_socket(&sock_path);
+        let hint_key = "test-hint-key-01".to_string();
+        let hint = crate::client::build_script_hints::BuildScriptHintRecord {
+            canonical_directives: vec![
+                "cargo:rustc-cfg=prefixed".to_string(),
+                "cargo:rustc-link-search=native=/__shardc__/out/lib".to_string(),
+            ],
+            observed_duration_ms: 3_456,
+            has_rs_files_in_out_dir: false,
+            poisoned: false,
+        };
+        client
+            .record_build_script_hint(hint_key.clone(), hint.clone())
+            .await
+            .unwrap();
+
+        let stored = local_ac
+            .get_build_script_hint(&hint_key)
+            .unwrap()
+            .expect("hint must be persisted in local_ac");
+        assert_eq!(stored, hint);
+
+        uds_task.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn daemon_hold_build_lease_eof_cancels_speculative_build_script_jobs() {
+        use crate::client::build_script_speculative::{
+            InternalRunObservedRequest, SpeculativeJobOutcome,
+        };
+        use crate::platform::canonicalize_clean;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = make_daemon_state_for_test(dir.path());
+        let sock_path = dir.path().join("daemon.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let srv = Arc::clone(&state);
+        let uds_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let s = Arc::clone(&srv);
+                tokio::spawn(async move {
+                    let _ = handle_connection_with_guard(s, stream, None).await;
+                });
+            }
+        });
+
+        let client = DaemonClient::for_socket(&sock_path);
+        let lease = client
+            .hold_build_lease("b-lease-1".to_string())
+            .await
+            .expect("hold_build_lease should return Ack");
+
+        let pkg_dir = dir.path().join("target/debug/build/foo-lease");
+        let out_dir = pkg_dir.join("out");
+        let tmp_parent = dir.path().join("tmp");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        std::fs::create_dir_all(&tmp_parent).unwrap();
+        std::fs::write(pkg_dir.join("output"), b"cargo:rustc-cfg=speculative\n").unwrap();
+        std::fs::write(pkg_dir.join("root-output"), b"/tmp/out").unwrap();
+        std::fs::write(pkg_dir.join("invoked.timestamp"), b"1").unwrap();
+
+        let ready_file = dir.path().join("lease-helper.ready");
+        let helper = dir.path().join("mock-lease-helper.sh");
+        std::fs::write(
+            &helper,
+            format!(
+                "#!/bin/sh\ntouch \"{}\"\nsleep 30\n",
+                ready_file.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&helper).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&helper, perms).unwrap();
+
+        let canon_out = canonicalize_clean(&out_dir).unwrap();
+        let req = InternalRunObservedRequest {
+            manifest_dir: dir.path().to_path_buf(),
+            out_dir: out_dir.clone(),
+            private_tmp_parent: tmp_parent,
+            real_binary_path: PathBuf::from("/bin/true"),
+            rustc_sysroot: None,
+            cargo_host_target_lib_dirs: Vec::new(),
+            relocatable_dep_roots: Vec::new(),
+            shardc_readonly_paths: Vec::new(),
+            shardc_rw_dirs: Vec::new(),
+            shardc_staging_dir: None,
+            daemon_socket_path: None,
+            daemon_socket_parent_dir: None,
+            outer_path_entries: Vec::new(),
+            allow_tier2: false,
+            allow_failed_git_probe: false,
+            private_jobserver_tokens: 4,
+            program: PathBuf::from("/bin/true"),
+            args: Vec::new(),
+            current_dir: dir.path().to_path_buf(),
+            env: Vec::new(),
+            publish: None,
+        };
+
+        state
+            .speculative_bs
+            .start_job(
+                "b-lease-1".to_string(),
+                canon_out.clone(),
+                "hk-lease-1".to_string(),
+                vec!["cargo:rustc-cfg=speculative".to_string()],
+                helper,
+                req,
+                None,
+            )
+            .unwrap();
+
+        let ready_deadline = Instant::now() + Duration::from_secs(5);
+        while !ready_file.exists() {
+            assert!(
+                Instant::now() < ready_deadline,
+                "helper script did not start in time"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // Subscribe to wait_for_out_dir before dropping BuildLeaseGuard so cancel_build cannot
+        // remove canon_out before the watcher subscribes.
+        // Dropping BuildLeaseGuard closes the UDS stream (simulating SIGINT/SIGKILL EOF).
+        let (outcome, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(
+                state.speculative_bs.wait_for_out_dir(&canon_out),
+                async {
+                    tokio::task::yield_now().await;
+                    drop(lease);
+                }
+            )
+        })
+        .await
+        .expect("speculative job must cancel within 2s after BuildLeaseGuard EOF");
+        assert_eq!(outcome, Some(SpeculativeJobOutcome::Cancelled));
+        assert!(!pkg_dir.join("output").exists());
+        assert!(!pkg_dir.join("root-output").exists());
+        assert!(!pkg_dir.join("invoked.timestamp").exists());
+
+        uds_task.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn daemon_speculative_build_script_rpcs_roundtrip_hint_lookup_poison_and_dep_wait() {
+        use crate::client::build_script_hints::BuildScriptHintRecord;
+        use crate::client::build_script_speculative::{
+            InternalRunObservedRequest, InternalRunObservedResponse, SpeculativeJobOutcome,
+        };
+        use crate::platform::canonicalize_clean;
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = make_daemon_state_for_test(dir.path());
+        let sock_path = dir.path().join("daemon.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let srv = Arc::clone(&state);
+        let uds_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let s = Arc::clone(&srv);
+                tokio::spawn(async move {
+                    let _ = handle_connection_with_guard(s, stream, None).await;
+                });
+            }
+        });
+
+        let client = DaemonClient::for_socket(&sock_path);
+
+        // 1. Hint lookup miss, record, lookup hit, poison, and lookup poisoned.
+        let hint_key = "spec-rpc-hint-01".to_string();
+        assert_eq!(
+            client.lookup_build_script_hint(hint_key.clone()).await.unwrap(),
+            None
+        );
+
+        let hint = BuildScriptHintRecord {
+            canonical_directives: vec!["cargo:rustc-cfg=speculative".to_string()],
+            observed_duration_ms: 42,
+            has_rs_files_in_out_dir: false,
+            poisoned: false,
+        };
+        client
+            .record_build_script_hint(hint_key.clone(), hint.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            client.lookup_build_script_hint(hint_key.clone()).await.unwrap(),
+            Some(hint)
+        );
+
+        client.poison_build_script_hint(hint_key.clone()).await.unwrap();
+        let poisoned = client
+            .lookup_build_script_hint(hint_key)
+            .await
+            .unwrap()
+            .expect("poisoned hint must remain readable");
+        assert!(poisoned.poisoned);
+
+        let missing_poison_key = "spec-rpc-hint-missing-poison".to_string();
+        client
+            .poison_build_script_hint(missing_poison_key.clone())
+            .await
+            .unwrap();
+        let tombstone = client
+            .lookup_build_script_hint(missing_poison_key)
+            .await
+            .unwrap()
+            .expect("poisoning missing hint should write tombstone");
+        assert!(tombstone.poisoned);
+
+        // 2. Lookup/Wait/DepWait for speculative job over UDS.
+        let pkg_dir = dir.path().join("target/debug/build/foo-spec");
+        let out_dir = pkg_dir.join("out");
+        let other_out_dir = dir.path().join("target/debug/build/other-spec/out");
+        let tmp_parent = dir.path().join("tmp");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        std::fs::create_dir_all(&other_out_dir).unwrap();
+        std::fs::create_dir_all(&tmp_parent).unwrap();
+
+        let canon_out = canonicalize_clean(&out_dir).unwrap();
+        let canon_other = canonicalize_clean(&other_out_dir).unwrap();
+
+        assert_eq!(
+            client
+                .lookup_speculative_build_script(canon_out.clone())
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            client
+                .wait_speculative_build_script(canon_out.clone())
+                .await
+                .unwrap(),
+            None
+        );
+
+        let ready_file = dir.path().join("spec-helper.ready");
+        let gate_file = dir.path().join("spec-helper.go");
+        let resp_template = InternalRunObservedResponse {
+            exit_code: 0,
+            stdout: b"cargo:rustc-cfg=speculative\n".to_vec(),
+            stderr: Vec::new(),
+            duration_ms: 15,
+            has_rs_files_in_out_dir: false,
+            observer_error: None,
+        };
+        let resp_json = serde_json::to_string(&resp_template).unwrap();
+        let resp_template_path = dir.path().join("resp-template.json");
+        std::fs::write(&resp_template_path, &resp_json).unwrap();
+
+        let helper = dir.path().join("mock-spec-helper.sh");
+        std::fs::write(
+            &helper,
+            format!(
+                "#!/bin/sh\ntouch \"{}\"\nwhile [ ! -f \"{}\" ]; do sleep 0.01; done\ncp \"{}\" \"$3\"\n",
+                ready_file.display(),
+                gate_file.display(),
+                resp_template_path.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&helper).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&helper, perms).unwrap();
+
+        let req = InternalRunObservedRequest {
+            manifest_dir: dir.path().to_path_buf(),
+            out_dir: out_dir.clone(),
+            private_tmp_parent: tmp_parent,
+            real_binary_path: PathBuf::from("/bin/true"),
+            rustc_sysroot: None,
+            cargo_host_target_lib_dirs: Vec::new(),
+            relocatable_dep_roots: Vec::new(),
+            shardc_readonly_paths: Vec::new(),
+            shardc_rw_dirs: Vec::new(),
+            shardc_staging_dir: None,
+            daemon_socket_path: None,
+            daemon_socket_parent_dir: None,
+            outer_path_entries: Vec::new(),
+            allow_tier2: false,
+            allow_failed_git_probe: false,
+            private_jobserver_tokens: 4,
+            program: PathBuf::from("/bin/true"),
+            args: Vec::new(),
+            current_dir: dir.path().to_path_buf(),
+            env: Vec::new(),
+            publish: None,
+        };
+
+        state
+            .speculative_bs
+            .start_job(
+                "b-spec-1".to_string(),
+                canon_out.clone(),
+                "hk-spec-1".to_string(),
+                vec!["cargo:rustc-cfg=speculative".to_string()],
+                helper,
+                req,
+                state.local_ac.clone(),
+            )
+            .unwrap();
+
+        let ready_deadline = Instant::now() + Duration::from_secs(5);
+        while !ready_file.exists() {
+            assert!(
+                Instant::now() < ready_deadline,
+                "mock speculative helper did not start in time"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        assert_eq!(
+            client
+                .lookup_speculative_build_script(canon_out.clone())
+                .await
+                .unwrap(),
+            Some("hk-spec-1".to_string())
+        );
+        assert_eq!(
+            client
+                .lookup_speculative_build_script(canon_other.clone())
+                .await
+                .unwrap(),
+            None
+        );
+
+        let dep_wait_client = DaemonClient::for_socket(&sock_path);
+        let dep_path = out_dir.join("include/generated.h");
+        let (dep_res, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                dep_wait_client.wait_speculative_build_script_dep(vec![dep_path]),
+                async {
+                    tokio::task::yield_now().await;
+                    std::fs::write(&gate_file, b"go").unwrap();
+                }
+            )
+        })
+        .await
+        .expect("WaitSpeculativeBuildScriptDep must complete after helper finishes");
+        dep_res.unwrap();
+
+        let outcome = client
+            .wait_speculative_build_script(canon_out)
+            .await
+            .unwrap();
+        assert_eq!(outcome, Some(SpeculativeJobOutcome::VerifiedOk));
+        assert_eq!(
+            client.wait_speculative_build_script(canon_other).await.unwrap(),
+            None
+        );
+
+        uds_task.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn finish_build_surfaces_speculative_mismatch_retry_needed() {
+        use crate::client::build_script_speculative::{
+            InternalRunObservedRequest, InternalRunObservedResponse, SpeculativeJobOutcome,
+        };
+        use crate::platform::canonicalize_clean;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (state, client, uds_task) = spawn_sweep_test_daemon(dir.path()).await;
+
+        let pkg_dir = dir.path().join("target/debug/build/foo-mismatch");
+        let out_dir = pkg_dir.join("out");
+        let tmp_parent = dir.path().join("tmp");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        std::fs::create_dir_all(&tmp_parent).unwrap();
+        let canon_out = canonicalize_clean(&out_dir).unwrap();
+
+        let resp_template = InternalRunObservedResponse {
+            exit_code: 0,
+            stdout: b"cargo:rustc-cfg=actual_different\n".to_vec(),
+            stderr: Vec::new(),
+            duration_ms: 10,
+            has_rs_files_in_out_dir: false,
+            observer_error: None,
+        };
+        let resp_template_path = dir.path().join("resp-mismatch.json");
+        std::fs::write(
+            &resp_template_path,
+            serde_json::to_string(&resp_template).unwrap(),
+        )
+        .unwrap();
+
+        let helper = dir.path().join("mock-mismatch-helper.sh");
+        std::fs::write(
+            &helper,
+            format!("#!/bin/sh\ncp \"{}\" \"$3\"\n", resp_template_path.display()),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&helper).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&helper, perms).unwrap();
+
+        let req = InternalRunObservedRequest {
+            manifest_dir: dir.path().to_path_buf(),
+            out_dir,
+            private_tmp_parent: tmp_parent,
+            real_binary_path: PathBuf::from("/bin/true"),
+            rustc_sysroot: None,
+            cargo_host_target_lib_dirs: Vec::new(),
+            relocatable_dep_roots: Vec::new(),
+            shardc_readonly_paths: Vec::new(),
+            shardc_rw_dirs: Vec::new(),
+            shardc_staging_dir: None,
+            daemon_socket_path: None,
+            daemon_socket_parent_dir: None,
+            outer_path_entries: Vec::new(),
+            allow_tier2: false,
+            allow_failed_git_probe: false,
+            private_jobserver_tokens: 4,
+            program: PathBuf::from("/bin/true"),
+            args: Vec::new(),
+            current_dir: dir.path().to_path_buf(),
+            env: Vec::new(),
+            publish: None,
+        };
+
+        let build_id = "bld-spec-mismatch".to_string();
+        state
+            .speculative_bs
+            .start_job(
+                build_id.clone(),
+                canon_out.clone(),
+                "hk-mismatch".to_string(),
+                vec!["cargo:rustc-cfg=predicted_value".to_string()],
+                helper,
+                req,
+                state.local_ac.clone(),
+            )
+            .unwrap();
+
+        let wait_outcome = client
+            .wait_speculative_build_script(canon_out)
+            .await
+            .unwrap();
+        assert!(matches!(
+            wait_outcome,
+            Some(SpeculativeJobOutcome::DirectiveMismatch { .. })
+        ));
+
+        let finish_outcome = client
+            .finish_build(build_id.clone(), 1, 100)
+            .await
+            .unwrap();
+        assert!(finish_outcome.dtlto_summary.is_none());
+        assert!(finish_outcome.speculative_mismatch_retry_needed);
+
+        let second_finish = client.finish_build(build_id, 0, 50).await.unwrap();
+        assert!(second_finish.dtlto_summary.is_none());
+        assert!(!second_finish.speculative_mismatch_retry_needed);
+        assert!(!second_finish.fast_rmeta_mismatch_retry_needed);
+
+        uds_task.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn finish_build_returns_fast_rmeta_mismatch_retry_needed_independently_of_build_rs_retry()
+    {
+        use crate::client::build_script_speculative::{
+            InternalRunObservedRequest, InternalRunObservedResponse, SpeculativeJobOutcome,
+        };
+        use crate::platform::canonicalize_clean;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (state, client, uds_task) = spawn_sweep_test_daemon(dir.path()).await;
+
+        // 1. fast-rmeta mismatch alone sets fast_rmeta_mismatch_retry_needed without build.rs retry.
+        let bld_fast = "bld-fast-rmeta-only".to_string();
+        client
+            .mark_fast_rmeta_mismatch_retry(bld_fast.clone())
+            .await
+            .unwrap();
+        let out_fast = client.finish_build(bld_fast.clone(), 1, 50).await.unwrap();
+        assert!(out_fast.dtlto_summary.is_none());
+        assert!(!out_fast.speculative_mismatch_retry_needed);
+        assert!(out_fast.fast_rmeta_mismatch_retry_needed);
+
+        let out_fast_second = client.finish_build(bld_fast, 0, 50).await.unwrap();
+        assert!(!out_fast_second.speculative_mismatch_retry_needed);
+        assert!(!out_fast_second.fast_rmeta_mismatch_retry_needed);
+
+        // 2. Both build.rs speculative mismatch and fast-rmeta mismatch fire independently on the same build.
+        let pkg_dir = dir.path().join("target/debug/build/foo-both");
+        let out_dir = pkg_dir.join("out");
+        let tmp_parent = dir.path().join("tmp");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        std::fs::create_dir_all(&tmp_parent).unwrap();
+        let canon_out = canonicalize_clean(&out_dir).unwrap();
+
+        let resp_template = InternalRunObservedResponse {
+            exit_code: 0,
+            stdout: b"cargo:rustc-cfg=actual_different\n".to_vec(),
+            stderr: Vec::new(),
+            duration_ms: 10,
+            has_rs_files_in_out_dir: false,
+            observer_error: None,
+        };
+        let resp_template_path = dir.path().join("resp-both-mismatch.json");
+        std::fs::write(
+            &resp_template_path,
+            serde_json::to_string(&resp_template).unwrap(),
+        )
+        .unwrap();
+
+        let helper = dir.path().join("mock-both-mismatch-helper.sh");
+        std::fs::write(
+            &helper,
+            format!("#!/bin/sh\ncp \"{}\" \"$3\"\n", resp_template_path.display()),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&helper).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&helper, perms).unwrap();
+
+        let req = InternalRunObservedRequest {
+            manifest_dir: dir.path().to_path_buf(),
+            out_dir,
+            private_tmp_parent: tmp_parent,
+            real_binary_path: PathBuf::from("/bin/true"),
+            rustc_sysroot: None,
+            cargo_host_target_lib_dirs: Vec::new(),
+            relocatable_dep_roots: Vec::new(),
+            shardc_readonly_paths: Vec::new(),
+            shardc_rw_dirs: Vec::new(),
+            shardc_staging_dir: None,
+            daemon_socket_path: None,
+            daemon_socket_parent_dir: None,
+            outer_path_entries: Vec::new(),
+            allow_tier2: false,
+            allow_failed_git_probe: false,
+            private_jobserver_tokens: 4,
+            program: PathBuf::from("/bin/true"),
+            args: Vec::new(),
+            current_dir: dir.path().to_path_buf(),
+            env: Vec::new(),
+            publish: None,
+        };
+
+        let bld_both = "bld-both-mismatches".to_string();
+        state
+            .speculative_bs
+            .start_job(
+                bld_both.clone(),
+                canon_out.clone(),
+                "hk-both".to_string(),
+                vec!["cargo:rustc-cfg=predicted_value".to_string()],
+                helper,
+                req,
+                state.local_ac.clone(),
+            )
+            .unwrap();
+        let wait_outcome = client
+            .wait_speculative_build_script(canon_out)
+            .await
+            .unwrap();
+        assert!(matches!(
+            wait_outcome,
+            Some(SpeculativeJobOutcome::DirectiveMismatch { .. })
+        ));
+        client
+            .mark_fast_rmeta_mismatch_retry(bld_both.clone())
+            .await
+            .unwrap();
+
+        let out_both = client.finish_build(bld_both.clone(), 1, 100).await.unwrap();
+        assert!(out_both.dtlto_summary.is_none());
+        assert!(out_both.speculative_mismatch_retry_needed);
+        assert!(out_both.fast_rmeta_mismatch_retry_needed);
+
+        let out_both_second = client.finish_build(bld_both, 0, 50).await.unwrap();
+        assert!(!out_both_second.speculative_mismatch_retry_needed);
+        assert!(!out_both_second.fast_rmeta_mismatch_retry_needed);
+
+        // 3. Reaping stale registered builds cleans up fast_rmeta_mismatch_retry_builds.
+        let bld_stale = "bld-stale-fast-rmeta".to_string();
+        client
+            .start_build(
+                bld_stale.clone(),
+                "http://127.0.0.1:50051".to_string(),
+                dir.path().to_path_buf(),
+                "repo".to_string(),
+                "main".to_string(),
+                "abc".to_string(),
+                "cargo build".to_string(),
+                1,
+                2_000,
+                4,
+                "dir:/ws".to_string(),
+                true,
+                true,
+            )
+            .await
+            .unwrap();
+        client
+            .mark_fast_rmeta_mismatch_retry(bld_stale.clone())
+            .await
+            .unwrap();
+        state.reap_stale_registered_builds(Duration::ZERO);
+        let out_stale = client.finish_build(bld_stale, 1, 50).await.unwrap();
+        assert!(!out_stale.fast_rmeta_mismatch_retry_needed);
+
+        uds_task.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn finish_build_reports_fast_rmeta_hit_and_mismatch_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, client, uds_task) = spawn_sweep_test_daemon(dir.path()).await;
+
+        // 1. Hits only -> BuildFinished returns fast_rmeta_hits > 0, fast_rmeta_mismatches == 0,
+        //    and takes/clears the entry on finish_build.
+        let bld_hits = "bld-fast-rmeta-hits".to_string();
+        state.record_fast_rmeta_hit(&bld_hits);
+        state.record_fast_rmeta_hit(&bld_hits);
+        let out_hits = client.finish_build(bld_hits.clone(), 0, 50).await.unwrap();
+        assert_eq!(out_hits.fast_rmeta_hits, 2);
+        assert_eq!(out_hits.fast_rmeta_mismatches, 0);
+        assert!(!out_hits.fast_rmeta_mismatch_retry_needed);
+
+        let out_hits_second = client.finish_build(bld_hits, 0, 50).await.unwrap();
+        assert_eq!(out_hits_second.fast_rmeta_hits, 0);
+        assert_eq!(out_hits_second.fast_rmeta_mismatches, 0);
+
+        // 2. Hits + mismatches (via mark_fast_rmeta_mismatch_retry) accumulate independently.
+        let bld_mixed = "bld-fast-rmeta-mixed".to_string();
+        state.record_fast_rmeta_hit(&bld_mixed);
+        state.record_fast_rmeta_hit(&bld_mixed);
+        state.record_fast_rmeta_hit(&bld_mixed);
+        client
+            .mark_fast_rmeta_mismatch_retry(bld_mixed.clone())
+            .await
+            .unwrap();
+        let out_mixed = client.finish_build(bld_mixed, 1, 100).await.unwrap();
+        assert_eq!(out_mixed.fast_rmeta_hits, 3);
+        assert_eq!(out_mixed.fast_rmeta_mismatches, 1);
+        assert!(out_mixed.fast_rmeta_mismatch_retry_needed);
+
+        // 3. Stale build reaping clears fast_rmeta_build_stats.
+        let bld_stale = "bld-fast-rmeta-stale".to_string();
+        state.record_fast_rmeta_hit(&bld_stale);
+        state.reap_stale_registered_builds(Duration::ZERO);
+        let out_stale = client.finish_build(bld_stale, 0, 50).await.unwrap();
+        assert_eq!(out_stale.fast_rmeta_hits, 0);
+        assert_eq!(out_stale.fast_rmeta_mismatches, 0);
+
+        // 4. Dropping HoldBuildLease cleans up fast_rmeta_build_stats.
+        let bld_lease = "bld-fast-rmeta-lease".to_string();
+        let lease = client.hold_build_lease(bld_lease.clone()).await.unwrap();
+        state.record_fast_rmeta_hit(&bld_lease);
+        drop(lease);
+        for _ in 0..50 {
+            if state
+                .fast_rmeta_build_stats
+                .lock()
+                .unwrap()
+                .get(&bld_lease)
+                .is_none()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let out_lease = client.finish_build(bld_lease, 0, 50).await.unwrap();
+        assert_eq!(out_lease.fast_rmeta_hits, 0);
+        assert_eq!(out_lease.fast_rmeta_mismatches, 0);
+
+        uds_task.abort();
+    }
+
+    #[tokio::test]
+    async fn coordinator_circuit_breaker_backoff_open_and_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = make_daemon_state_for_test(dir.path());
+        let coord = "http://127.0.0.1:50051";
+        let other = "http://127.0.0.1:50052";
+        let t0 = Instant::now();
+
+        assert!(!state.is_coordinator_circuit_open(coord, t0));
+        assert!(state.check_coordinator_circuit_open(coord).is_ok());
+
+        // 1st failure -> 15s cooldown.
+        state.record_coordinator_transport_failure(coord, t0);
+        assert!(state.is_coordinator_circuit_open(coord, t0 + Duration::from_secs(14)));
+        assert!(!state.is_coordinator_circuit_open(coord, t0 + Duration::from_secs(15)));
+        assert!(!state.is_coordinator_circuit_open(other, t0));
+        assert!(state.check_coordinator_circuit_open(coord).is_err());
+
+        // 2nd failure -> 30s cooldown.
+        let t1 = t0 + Duration::from_secs(15);
+        state.record_coordinator_transport_failure(coord, t1);
+        assert!(state.is_coordinator_circuit_open(coord, t1 + Duration::from_secs(29)));
+        assert!(!state.is_coordinator_circuit_open(coord, t1 + Duration::from_secs(30)));
+
+        // 3rd failure -> 60s cooldown.
+        let t2 = t1 + Duration::from_secs(30);
+        state.record_coordinator_transport_failure(coord, t2);
+        assert!(state.is_coordinator_circuit_open(coord, t2 + Duration::from_secs(59)));
+        assert!(!state.is_coordinator_circuit_open(coord, t2 + Duration::from_secs(60)));
+
+        // 4th failure -> capped at 60s cooldown.
+        let t3 = t2 + Duration::from_secs(60);
+        state.record_coordinator_transport_failure(coord, t3);
+        assert!(state.is_coordinator_circuit_open(coord, t3 + Duration::from_secs(59)));
+        assert!(!state.is_coordinator_circuit_open(coord, t3 + Duration::from_secs(60)));
+
+        // Success clears circuit immediately and resets backoff back to 15s on future failure.
+        let t4 = t3 + Duration::from_secs(65);
+        state.record_coordinator_transport_failure(coord, t4);
+        assert!(state.is_coordinator_circuit_open(coord, t4));
+        state.record_coordinator_success(coord);
+        assert!(!state.is_coordinator_circuit_open(coord, t4));
+        assert!(state.check_coordinator_circuit_open(coord).is_ok());
+
+        state.record_coordinator_transport_failure(coord, t4);
+        assert!(state.is_coordinator_circuit_open(coord, t4 + Duration::from_secs(14)));
+        assert!(!state.is_coordinator_circuit_open(coord, t4 + Duration::from_secs(15)));
+    }
+
+    #[tokio::test]
+    async fn get_cluster_status_with_offline_trips_breaker_and_short_circuits_second_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, client, uds_task) = spawn_sweep_test_daemon(dir.path()).await;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_url = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+
+        let first = client
+            .get_cluster_status_with_offline(&dead_url, None, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert!(first.offline);
+        assert!(first.status.is_none());
+        assert!(state.is_coordinator_circuit_open(&dead_url, Instant::now()));
+        assert_eq!(
+            state
+                .coordinator_circuits
+                .lock()
+                .unwrap()
+                .get(&dead_url)
+                .map(|s| s.consecutive_failures),
+            Some(1)
+        );
+
+        let started = Instant::now();
+        let second = client
+            .get_cluster_status_with_offline(&dead_url, None, Duration::from_secs(2))
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+        assert!(second.offline);
+        assert!(second.status.is_none());
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "second call should short-circuit on open breaker, took {elapsed:?}"
+        );
+        assert_eq!(
+            state
+                .coordinator_circuits
+                .lock()
+                .unwrap()
+                .get(&dead_url)
+                .map(|s| s.consecutive_failures),
+            Some(1),
+            "circuit-open short-circuit must not extend consecutive_failures"
+        );
+
+        uds_task.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn uds_keepalive_reuses_single_connection_and_reconnects_on_server_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = make_daemon_state_for_test(dir.path());
+        let sock_path = dir.path().join("keepalive.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let accept_count = Arc::new(AtomicUsize::new(0));
+        let active_server_tasks =
+            Arc::new(tokio::sync::Mutex::new(Vec::<tokio::task::JoinHandle<()>>::new()));
+        let srv_state = Arc::clone(&state);
+        let srv_accepts = Arc::clone(&accept_count);
+        let srv_tasks = Arc::clone(&active_server_tasks);
+        let accept_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                srv_accepts.fetch_add(1, Ordering::SeqCst);
+                let s = Arc::clone(&srv_state);
+                let h = tokio::spawn(async move {
+                    let _ = handle_connection_loop(s, stream, true).await;
+                });
+                srv_tasks.lock().await.push(h);
+            }
+        });
+
+        let client = DaemonClient::for_socket(&sock_path);
+        client
+            .record_learned_env("env-k1", &["FOO".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(
+            client.get_learned_env("env-k1").await.unwrap(),
+            vec!["FOO".to_string()]
+        );
+        assert!(
+            client
+                .check_shadow_negative("http://127.0.0.1:0", "digest-1", "x86_64-unknown-linux-gnu")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(accept_count.load(Ordering::SeqCst), 1);
+
+        // Wait briefly for server loop to drop per-request req_guard and park on next read.
+        let mut parked_zero = false;
+        for _ in 0..50 {
+            if state.active_conns.load(Ordering::SeqCst) == 0 {
+                parked_zero = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            parked_zero,
+            "expected state.active_conns == 0 while client holds idle pooled connection"
+        );
+        assert!(
+            client.pool.lock().unwrap().is_some(),
+            "client should still hold the pooled connection"
+        );
+
+        // Abort the first server connection task so its stream closes (simulating idle server close).
+        {
+            let mut tasks = active_server_tasks.lock().await;
+            assert_eq!(tasks.len(), 1);
+            let first = tasks.remove(0);
+            first.abort();
+            let _ = first.await;
+        }
+
+        // Next RPC should transparently detect EOF/broken pipe and reconnect once.
+        assert_eq!(
+            client.get_learned_env("env-k1").await.unwrap(),
+            vec!["FOO".to_string()]
+        );
+        assert_eq!(accept_count.load(Ordering::SeqCst), 2);
+
+        accept_task.abort();
+        let tasks = active_server_tasks.lock().await;
+        for t in tasks.iter() {
+            t.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn get_cluster_status_non_transport_error_does_not_mark_offline() {
+        use crate::proto::execution_service_server::ExecutionServiceServer;
+        use tonic::transport::server::TcpIncoming;
+
+        #[derive(Clone)]
+        struct PermissionDeniedCoord;
+
+        #[tonic::async_trait]
+        impl crate::proto::execution_service_server::ExecutionService for PermissionDeniedCoord {
+            async fn get_cluster_status(
+                &self,
+                _request: tonic::Request<GetClusterStatusRequest>,
+            ) -> Result<tonic::Response<ClusterStatus>, tonic::Status> {
+                Err(tonic::Status::permission_denied("bad token"))
+            }
+
+            async fn get_action_result(
+                &self,
+                _request: tonic::Request<GetActionResultRequest>,
+            ) -> Result<tonic::Response<crate::proto::GetActionResultResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn prepare_action(
+                &self,
+                _request: tonic::Request<PrepareActionRequest>,
+            ) -> Result<tonic::Response<crate::proto::PrepareActionResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn verify_and_pin_outputs(
+                &self,
+                _request: tonic::Request<crate::proto::VerifyAndPinOutputsRequest>,
+            ) -> Result<tonic::Response<crate::proto::VerifyAndPinOutputsResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn get_c_object_result(
+                &self,
+                _request: tonic::Request<GetCObjectResultRequest>,
+            ) -> Result<tonic::Response<crate::proto::GetCObjectResultResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn put_c_object_result(
+                &self,
+                _request: tonic::Request<PutCObjectResultRequest>,
+            ) -> Result<tonic::Response<crate::proto::PutCObjectResultResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            async fn execute_c(
+                &self,
+                _request: tonic::Request<ExecuteCRequest>,
+            ) -> Result<tonic::Response<crate::proto::ExecuteCResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type ExecuteStream = tokio_stream::wrappers::ReceiverStream<
+                Result<crate::proto::ExecuteEvent, tonic::Status>,
+            >;
+
+            async fn execute(
+                &self,
+                _request: tonic::Request<ExecuteRequest>,
+            ) -> Result<tonic::Response<Self::ExecuteStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+
+            type ExecuteShardsStream = tokio_stream::wrappers::ReceiverStream<
+                Result<crate::proto::ExecuteShardsEvent, tonic::Status>,
+            >;
+
+            async fn execute_shards(
+                &self,
+                _request: tonic::Request<ExecuteShardsRequest>,
+            ) -> Result<tonic::Response<Self::ExecuteShardsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let coord_url = format!("http://{}", listener.local_addr().unwrap());
+        let incoming = TcpIncoming::from(listener);
+        let coord_task = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(ExecutionServiceServer::new(PermissionDeniedCoord))
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let (state, client, uds_task) = spawn_sweep_test_daemon(dir.path()).await;
+
+        let res = client
+            .get_cluster_status_with_offline(&coord_url, None, Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert!(!res.offline);
+        assert!(res.status.is_none());
+        assert!(!state.is_coordinator_circuit_open(&coord_url, Instant::now()));
+        assert!(state.coordinator_circuits.lock().unwrap().is_empty());
+
+        uds_task.abort();
+        coord_task.abort();
+    }
+
+    #[tokio::test]
+    async fn build_offline_stubs_record_take_and_reap() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, client, uds_task) = spawn_sweep_test_daemon(dir.path()).await;
+
+        state.record_build_offline_stubs(None, 2);
+        state.record_build_offline_stubs(Some(""), 2);
+        state.record_build_offline_stubs(Some("b1"), 0);
+        assert_eq!(client.take_build_offline_stubs("").await.unwrap(), 0);
+        assert_eq!(client.take_build_offline_stubs("b1").await.unwrap(), 0);
+
+        state.record_build_offline_stubs(Some("b1"), 2);
+        state.record_build_offline_stubs(Some("b1"), 3);
+        assert_eq!(client.take_build_offline_stubs("b1").await.unwrap(), 5);
+        assert_eq!(client.take_build_offline_stubs("b1").await.unwrap(), 0);
+
+        state.record_build_offline_stubs(Some("b2"), 4);
+        client
+            .finish_build("b2".to_string(), 1, 10)
+            .await
+            .unwrap();
+        assert_eq!(client.take_build_offline_stubs("b2").await.unwrap(), 0);
+
+        state.record_build_offline_stubs(Some("b3"), 1);
+        state.reap_stale_registered_builds(Duration::from_secs(60));
+        assert!(state.offline_stubs_builds.lock().unwrap().contains_key("b3"));
+        state.reap_stale_registered_builds(Duration::ZERO);
+        assert_eq!(client.take_build_offline_stubs("b3").await.unwrap(), 0);
+
+        uds_task.abort();
+    }
+
+    #[test]
+    fn cluster_status_result_legacy_wire_compat() {
+        let raw = r#"{"ClusterStatusResult":{"prost_bytes":null}}"#;
+        let resp: DaemonResponse = serde_json::from_str(raw).unwrap();
+        assert!(matches!(
+            resp,
+            DaemonResponse::ClusterStatusResult {
+                prost_bytes: None,
+                offline: false,
+            }
+        ));
     }
 }
 

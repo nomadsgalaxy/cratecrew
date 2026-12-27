@@ -26,8 +26,33 @@ pub const CARGO_SHIM_ACTIVE_ENV: &str = "SHARDC_CARGO_SHIM_ACTIVE";
 pub(crate) const CLIENT_DESIRED_NOFILE_LIMIT: u64 = 65_536;
 pub(crate) const DISABLE_STUB_SWEEP_ENV: &str = "SHARDC_DISABLE_STUB_SWEEP";
 pub(crate) const DISABLE_STUB_RETRY_ENV: &str = "SHARDC_DISABLE_STUB_RETRY";
+pub(crate) const DISABLE_OFFLINE_FALLBACK_ENV: &str = "SHARDC_DISABLE_OFFLINE_FALLBACK";
+pub(crate) const TEST_SKIP_STARTUP_OFFLINE_CHECK_ENV: &str =
+    "SHARDC_TEST_SKIP_STARTUP_OFFLINE_CHECK";
 pub(crate) const THINLTO_SCOPE_MARKER_FILE: &str = ".shardc-thinlto-scope";
 pub(crate) const SPLIT_DEBUGINFO_MARKER_FILE: &str = ".shardc-split-debuginfo";
+
+async fn run_local_cargo_passthrough(
+    cargo_bin: &Path,
+    cargo_args: &[String],
+    cwd: &Path,
+) -> anyhow::Result<i32> {
+    let status = tokio::process::Command::new(cargo_bin)
+        .args(cargo_args)
+        .current_dir(cwd)
+        .env(CARGO_SHIM_ACTIVE_ENV, "1")
+        .env_remove("SHARDC_AUTH_TOKEN")
+        .env_remove("SHARDC_BUILD_ID")
+        .env_remove(HYDRATION_RUN_ID_ENV)
+        .env_remove("RUSTC_WRAPPER")
+        .env_remove("RUSTC_WORKSPACE_WRAPPER")
+        .env_remove("CARGO_BUILD_RUSTC_WRAPPER")
+        .env_remove("CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER")
+        .status()
+        .await
+        .context("failed to execute local cargo fallback")?;
+    Ok(exit_code_from_status(status))
+}
 
 fn parse_env_flag(name: &str, val: Option<&str>) -> bool {
     val.and_then(|v| crate::config::parse_env_bool(name, v.trim()).ok())
@@ -688,6 +713,13 @@ fn is_builtin_cargo_subcommand(subcmd: &str) -> bool {
             | "package"
             | "publish"
             | "install"
+    )
+}
+
+fn is_speculative_eligible_cargo_subcommand(subcommand: Option<&str>) -> bool {
+    matches!(
+        subcommand,
+        Some("build" | "b" | "test" | "t" | "run" | "r" | "bench" | "nextest" | "install")
     )
 }
 
@@ -2157,6 +2189,7 @@ pub async fn run_cargo(
     cmd.env("SHARDC_SPLIT_DEBUGINFO", config.client.split_debuginfo.as_str());
 
     let mut effective_target_dir: Option<PathBuf> = None;
+    let mut used_auto_thin_target_dir = false;
     let mut hydration_run_id: Option<String> = None;
 
     if is_fix_mode
@@ -2206,6 +2239,7 @@ pub async fn run_cargo(
                     cmd.env("CARGO_TARGET_DIR", &managed_target_dir);
                 }
                 effective_target_dir = Some(managed_target_dir);
+                used_auto_thin_target_dir = true;
             }
         }
 
@@ -2369,6 +2403,155 @@ pub async fn run_cargo(
         None
     };
 
+    let mut coordinator_offline = false;
+    let mut latest_client_version: Option<String> = None;
+    let mut cluster_cas_marker: Option<(String, u64)> = None;
+    let mut amplified_cargo_jobs: Option<(u32, u32)> = None;
+    let mut cluster_has_remote_clang_for_host = false;
+    let mut host_triple = if let Some(ref dc) = daemon {
+        let mut probe_env = client_env.clone();
+        if let Some(plus_tc) = extract_cargo_plus_toolchain(cargo_args) {
+            let tc_name = plus_tc.trim_start_matches('+');
+            if !tc_name.is_empty() {
+                probe_env.insert("RUSTUP_TOOLCHAIN".to_string(), tc_name.to_string());
+            }
+        }
+        let (probe_res, status_res) = tokio::join!(
+            dc.probe_driver(Path::new(&rustc_bin), cwd, &probe_env),
+            dc.get_cluster_status_with_offline(
+                &config.client.coordinator_url,
+                None,
+                CLUSTER_STATUS_TIMEOUT,
+            ),
+        );
+        coordinator_offline = status_res.as_ref().ok().is_some_and(|r| r.offline);
+        let status_res: anyhow::Result<Option<ClusterStatus>> = status_res.map(|r| r.status);
+        if coordinator_offline
+            && !is_non_project
+            && !config.client.disable
+            && !env_flag_enabled(DISABLE_OFFLINE_FALLBACK_ENV)
+            && !env_flag_enabled(TEST_SKIP_STARTUP_OFFLINE_CHECK_ENV)
+        {
+            if used_auto_thin_target_dir {
+                eprintln!("shardc: coordinator unreachable — building locally in ./target");
+            } else if thin_target_enabled
+                && let Some(ref target_root) = effective_thin_target_dir
+            {
+                let removed = crate::client::hydrate::remove_all_stubs_in_target_dir(
+                    target_root,
+                    &config.client_dag_dir(),
+                )
+                .await;
+                if removed > 0 {
+                    eprintln!(
+                        "shardc: coordinator unreachable — removed {removed} unhydratable stub(s) and building locally"
+                    );
+                } else {
+                    eprintln!("shardc: coordinator unreachable — building locally");
+                }
+            } else {
+                eprintln!("shardc: coordinator unreachable — building locally");
+            }
+            return run_local_cargo_passthrough(&cargo_bin, cargo_args, cwd).await;
+        }
+        latest_client_version = status_res
+            .as_ref()
+            .ok()
+            .and_then(|opt| opt.as_ref())
+            .and_then(|status| status.latest_client_version.clone());
+        cluster_cas_marker = status_res
+            .as_ref()
+            .ok()
+            .and_then(|opt| opt.as_ref())
+            .filter(|status| !status.cas_epoch.is_empty())
+            .map(|status| (status.cas_epoch.clone(), status.cas_eviction_seq));
+        let probed_tc = match probe_res {
+            Ok((Some(tc), _)) => Some(tc),
+            _ => None,
+        };
+        let host_triple = probed_tc.as_ref().map(|tc| tc.host_triple.clone());
+        if let Some(ref tc) = probed_tc
+            && let Ok(Some(status)) = status_res
+            && let Some(effective_target) =
+                resolve_effective_target(cargo_args, &client_env, Some(tc.host_triple.as_str()))
+        {
+            if std::io::IsTerminal::is_terminal(&std::io::stderr())
+                && let Some(notice) = format_auto_install_notice(
+                    &status,
+                    &tc.release,
+                    &tc.commit_hash,
+                    &tc.host_triple,
+                    &effective_target,
+                    parsed.subcommand == Some("clippy")
+                        && config.client.remote_clippy
+                        && !is_fix_mode,
+                )
+            {
+                eprintln!("{notice}");
+            }
+            cluster_has_remote_clang_for_host = effective_target == tc.host_triple
+                && status.workers.iter().any(|w| {
+                    w.clang.as_ref().is_some_and(|c| {
+                        crate::coordinator::validate::clang_supports_target_lang(
+                            c,
+                            &tc.host_triple,
+                            "c",
+                        )
+                    })
+                })
+                && status.workers.iter().any(|w| {
+                    w.clang.as_ref().is_some_and(|c| {
+                        crate::coordinator::validate::clang_supports_target_lang(
+                            c,
+                            &tc.host_triple,
+                            "c++",
+                        )
+                    })
+                });
+            if should_amplify_jobs {
+                let cluster_cores = effective_cluster_cores_for_build(&status, &effective_target);
+                let local_cores = u32::try_from(
+                    std::thread::available_parallelism()
+                        .map(|n| n.get())
+                        .unwrap_or(1),
+                )
+                .unwrap_or(u32::MAX);
+
+                let thin_client = thin_target_enabled && !config.client.thin_target_local_overflow;
+                let max_jobs = effective_max_cargo_jobs(config.client.max_cargo_jobs, local_cores);
+                if let Some(jobs) = compute_cargo_build_jobs(
+                    cluster_cores,
+                    local_cores,
+                    max_jobs,
+                    config.client.colocated_worker,
+                    thin_client,
+                ) {
+                    cmd.env("CARGO_BUILD_JOBS", jobs.to_string());
+                    amplified_cargo_jobs = Some((jobs, local_cores));
+                }
+            }
+        }
+
+        if !coordinator_offline
+            && let Some(target_triple) = prewarm_target_for_cargo(
+                thin_target_enabled,
+                cargo_args,
+                &client_env,
+                host_triple.as_deref(),
+            )
+        {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(200),
+                dc.prewarm_sysroot(&config.client.coordinator_url, &target_triple),
+            )
+            .await;
+        }
+        host_triple
+    } else {
+        None
+    }
+    .filter(|s| !s.is_empty());
+
     struct BuildStartTemplate {
         coordinator_url: String,
         workspace_dir: PathBuf,
@@ -2453,126 +2636,36 @@ pub async fn run_cargo(
         None
     };
 
+    let spec_subcmd_eligible = config.client.speculative_build_scripts
+        && config.client.cache_build_scripts
+        && !effective_no_cache
+        && !config.client.disable
+        && is_speculative_eligible_cargo_subcommand(parsed.subcommand);
+
     let mut active_build_id: Option<String> = None;
     let mut build_started: Option<Instant> = None;
+    let mut build_lease: Option<crate::client::daemon::BuildLeaseGuard> = None;
     if let (Some(dc), Some(tpl)) = (daemon.as_ref(), build_start_template.as_ref()) {
         let (build_id, started) = tpl.start_build(dc).await;
+        build_lease = tokio::time::timeout(
+            Duration::from_millis(200),
+            dc.hold_build_lease(build_id.clone()),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok);
         cmd.env("SHARDC_BUILD_ID", &build_id);
         active_build_id = Some(build_id);
         build_started = Some(started);
     }
-
-    let mut latest_client_version: Option<String> = None;
-    let mut cluster_cas_marker: Option<(String, u64)> = None;
-    let mut amplified_cargo_jobs: Option<(u32, u32)> = None;
-    let mut cluster_has_remote_clang_for_host = false;
-    let mut host_triple = if let Some(ref dc) = daemon {
-        let mut probe_env = client_env.clone();
-        if let Some(plus_tc) = extract_cargo_plus_toolchain(cargo_args) {
-            let tc_name = plus_tc.trim_start_matches('+');
-            if !tc_name.is_empty() {
-                probe_env.insert("RUSTUP_TOOLCHAIN".to_string(), tc_name.to_string());
-            }
-        }
-        let (probe_res, status_res) = tokio::join!(
-            dc.probe_driver(Path::new(&rustc_bin), cwd, &probe_env),
-            dc.get_cluster_status(&config.client.coordinator_url, None, CLUSTER_STATUS_TIMEOUT),
-        );
-        latest_client_version = status_res
-            .as_ref()
-            .ok()
-            .and_then(|opt| opt.as_ref())
-            .and_then(|status| status.latest_client_version.clone());
-        cluster_cas_marker = status_res
-            .as_ref()
-            .ok()
-            .and_then(|opt| opt.as_ref())
-            .filter(|status| !status.cas_epoch.is_empty())
-            .map(|status| (status.cas_epoch.clone(), status.cas_eviction_seq));
-        let probed_tc = match probe_res {
-            Ok((Some(tc), _)) => Some(tc),
-            _ => None,
-        };
-        let host_triple = probed_tc.as_ref().map(|tc| tc.host_triple.clone());
-        if let Some(ref tc) = probed_tc
-            && let Ok(Some(status)) = status_res
-            && let Some(effective_target) =
-                resolve_effective_target(cargo_args, &client_env, Some(tc.host_triple.as_str()))
-        {
-            if std::io::IsTerminal::is_terminal(&std::io::stderr())
-                && let Some(notice) = format_auto_install_notice(
-                    &status,
-                    &tc.release,
-                    &tc.commit_hash,
-                    &tc.host_triple,
-                    &effective_target,
-                    parsed.subcommand == Some("clippy")
-                        && config.client.remote_clippy
-                        && !is_fix_mode,
-                )
-            {
-                eprintln!("{notice}");
-            }
-            cluster_has_remote_clang_for_host = effective_target == tc.host_triple
-                && status.workers.iter().any(|w| {
-                    w.clang.as_ref().is_some_and(|c| {
-                        crate::coordinator::validate::clang_supports_target_lang(
-                            c,
-                            &tc.host_triple,
-                            "c",
-                        )
-                    })
-                })
-                && status.workers.iter().any(|w| {
-                    w.clang.as_ref().is_some_and(|c| {
-                        crate::coordinator::validate::clang_supports_target_lang(
-                            c,
-                            &tc.host_triple,
-                            "c++",
-                        )
-                    })
-                });
-            if should_amplify_jobs {
-                let cluster_cores = effective_cluster_cores_for_build(&status, &effective_target);
-                let local_cores = u32::try_from(
-                    std::thread::available_parallelism()
-                        .map(|n| n.get())
-                        .unwrap_or(1),
-                )
-                .unwrap_or(u32::MAX);
-
-                let thin_client = thin_target_enabled && !config.client.thin_target_local_overflow;
-                let max_jobs = effective_max_cargo_jobs(config.client.max_cargo_jobs, local_cores);
-                if let Some(jobs) = compute_cargo_build_jobs(
-                    cluster_cores,
-                    local_cores,
-                    max_jobs,
-                    config.client.colocated_worker,
-                    thin_client,
-                ) {
-                    cmd.env("CARGO_BUILD_JOBS", jobs.to_string());
-                    amplified_cargo_jobs = Some((jobs, local_cores));
-                }
-            }
-        }
-
-        if let Some(target_triple) = prewarm_target_for_cargo(
-            thin_target_enabled,
-            cargo_args,
-            &client_env,
-            host_triple.as_deref(),
-        ) {
-            let _ = tokio::time::timeout(
-                Duration::from_millis(200),
-                dc.prewarm_sysroot(&config.client.coordinator_url, &target_triple),
-            )
-            .await;
-        }
-        host_triple
-    } else {
-        None
-    }
-    .filter(|s| !s.is_empty());
+    cmd.env(
+        "SHARDC_SPECULATIVE_BUILD_SCRIPTS",
+        if spec_subcmd_eligible && active_build_id.is_some() && build_lease.is_some() {
+            "1"
+        } else {
+            "0"
+        },
+    );
 
     if cc_wrapper_eligible && host_triple.is_none() {
         host_triple = probe_host_triple_via_rustc(&rustc_bin, cwd).await;
@@ -2636,6 +2729,7 @@ pub async fn run_cargo(
     if thin_target_enabled
         && !is_non_project
         && !config.client.disable
+        && !coordinator_offline
         && !env_flag_enabled(DISABLE_STUB_SWEEP_ENV)
         && let (Some(dc), Some(target_root)) =
             (daemon.as_ref(), effective_thin_target_dir.as_ref())
@@ -2704,11 +2798,12 @@ pub async fn run_cargo(
         }
     }
 
-    let status = cmd
+    let mut last_status = cmd
         .status()
         .await
         .context("failed to execute cargo")?;
-    let mut exit_code = exit_code_from_status(status);
+    let mut exit_code = exit_code_from_status(last_status);
+    let mut retried_missing_stubs = false;
     if exit_code != 0
         && thin_target_enabled
         && !is_non_project
@@ -2726,6 +2821,7 @@ pub async fn run_cargo(
         .and_then(Result::ok)
         .unwrap_or(0);
         if missing_count > 0 {
+            retried_missing_stubs = true;
             let wall_ms = u64::try_from(started.elapsed().as_millis())
                 .unwrap_or(u64::MAX)
                 .max(1);
@@ -2734,6 +2830,7 @@ pub async fn run_cargo(
                 dc.finish_build(build_id, exit_code, wall_ms),
             )
             .await;
+            drop(build_lease.take());
 
             if let Some(target_root) = effective_thin_target_dir.as_ref() {
                 let _ = tokio::time::timeout(
@@ -2754,7 +2851,22 @@ pub async fn run_cargo(
 
             if let Some(tpl) = build_start_template.as_ref() {
                 let (retry_build_id, retry_started) = tpl.start_build(dc).await;
+                build_lease = tokio::time::timeout(
+                    Duration::from_millis(200),
+                    dc.hold_build_lease(retry_build_id.clone()),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok);
                 cmd.env("SHARDC_BUILD_ID", &retry_build_id);
+                cmd.env(
+                    "SHARDC_SPECULATIVE_BUILD_SCRIPTS",
+                    if spec_subcmd_eligible && build_lease.is_some() {
+                        "1"
+                    } else {
+                        "0"
+                    },
+                );
                 active_build_id = Some(retry_build_id);
                 build_started = Some(retry_started);
             }
@@ -2768,27 +2880,149 @@ pub async fn run_cargo(
                 .status()
                 .await
                 .context("failed to execute cargo on stale-stub retry")?;
+            last_status = retry_status;
             exit_code = exit_code_from_status(retry_status);
         } else {
             active_build_id = Some(build_id);
             build_started = Some(started);
         }
     }
+    if exit_code != 0
+        && !retried_missing_stubs
+        && thin_target_enabled
+        && !is_non_project
+        && !config.client.disable
+        && !env_flag_enabled(DISABLE_OFFLINE_FALLBACK_ENV)
+        && let (Some(dc), Some(build_id)) = (daemon.as_ref(), active_build_id.as_deref())
+    {
+        if let Ok(Ok(offline_count)) = tokio::time::timeout(
+            BUILD_MISSING_STUBS_QUERY_TIMEOUT,
+            dc.take_build_offline_stubs(build_id),
+        )
+        .await
+            && offline_count > 0
+        {
+            if let (Some(build_id), Some(started)) =
+                (active_build_id.take(), build_started.take())
+            {
+                let wall_ms = u64::try_from(started.elapsed().as_millis())
+                    .unwrap_or(u64::MAX)
+                    .max(1);
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(2500),
+                    dc.finish_build(build_id, exit_code, wall_ms),
+                )
+                .await;
+            }
+            if used_auto_thin_target_dir {
+                eprintln!(
+                    "shardc: coordinator unreachable during build; retrying locally in ./target..."
+                );
+            } else {
+                if let Some(ref target_root) = effective_thin_target_dir {
+                    let _ = crate::client::hydrate::remove_all_stubs_in_target_dir(
+                        target_root,
+                        &config.client_dag_dir(),
+                    )
+                    .await;
+                }
+                eprintln!(
+                    "shardc: coordinator unreachable during build; cleaned unhydratable stubs and retrying locally..."
+                );
+            }
+            exit_code = run_local_cargo_passthrough(&cargo_bin, cargo_args, cwd).await?;
+        }
+    }
     let mut dtlto_summary: Option<crate::client::trace::DtltoTelemetry> = None;
+    let mut speculative_mismatch_retry_needed = false;
+    let mut fast_rmeta_mismatch_retry_needed = false;
+    let mut fast_rmeta_hits = 0u32;
+    let mut fast_rmeta_mismatches = 0u32;
     if let (Some(dc), Some(build_id), Some(started)) =
         (daemon.as_ref(), active_build_id, build_started)
     {
         let wall_ms = u64::try_from(started.elapsed().as_millis())
             .unwrap_or(u64::MAX)
             .max(1);
-        dtlto_summary = tokio::time::timeout(
+        let finish_outcome = tokio::time::timeout(
             FINISH_BUILD_RPC_TIMEOUT,
             dc.finish_build(build_id, exit_code, wall_ms),
         )
         .await
         .ok()
         .and_then(Result::ok)
-        .flatten();
+        .unwrap_or_default();
+        dtlto_summary = finish_outcome.dtlto_summary;
+        speculative_mismatch_retry_needed = finish_outcome.speculative_mismatch_retry_needed;
+        fast_rmeta_mismatch_retry_needed = finish_outcome.fast_rmeta_mismatch_retry_needed;
+        fast_rmeta_hits = finish_outcome.fast_rmeta_hits;
+        fast_rmeta_mismatches = finish_outcome.fast_rmeta_mismatches;
+    }
+    drop(build_lease);
+
+    if exit_code != 0
+        && (speculative_mismatch_retry_needed || fast_rmeta_mismatch_retry_needed)
+        && !crate::platform::exit_status_signal_killed(&last_status)
+        && let (Some(dc), Some(tpl)) = (daemon.as_ref(), build_start_template.as_ref())
+    {
+        let retry_msg = match (
+            speculative_mismatch_retry_needed,
+            fast_rmeta_mismatch_retry_needed,
+        ) {
+            (true, true) => {
+                "shardc: build.rs speculation and fast-rmeta mismatches detected; retrying cargo cleanly once..."
+            }
+            (true, false) => {
+                "shardc: build.rs speculation mismatch detected; retrying cargo cleanly once..."
+            }
+            (false, true) => {
+                "shardc: fast-rmeta mismatch detected; retrying cargo cleanly once..."
+            }
+            (false, false) => unreachable!(),
+        };
+        eprintln!("{retry_msg}");
+        let (retry_build_id, retry_started) = tpl.start_build(dc).await;
+        let retry_lease = tokio::time::timeout(
+            Duration::from_millis(200),
+            dc.hold_build_lease(retry_build_id.clone()),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok);
+        cmd.env("SHARDC_BUILD_ID", &retry_build_id);
+        if speculative_mismatch_retry_needed {
+            cmd.env("SHARDC_SPECULATIVE_BUILD_SCRIPTS", "0");
+        }
+        if fast_rmeta_mismatch_retry_needed {
+            cmd.env("SHARDC_FAST_RMETA", "0");
+        }
+        if hydration_run_id.is_some() {
+            let retry_run_id = uuid::Uuid::new_v4().to_string();
+            cmd.env(HYDRATION_RUN_ID_ENV, &retry_run_id);
+            hydration_run_id = Some(retry_run_id);
+        }
+
+        let retry_status = cmd
+            .status()
+            .await
+            .context("failed to execute cargo on mismatch retry")?;
+        exit_code = exit_code_from_status(retry_status);
+        let retry_wall_ms = u64::try_from(retry_started.elapsed().as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1);
+        let retry_finish_outcome = tokio::time::timeout(
+            FINISH_BUILD_RPC_TIMEOUT,
+            dc.finish_build(retry_build_id, exit_code, retry_wall_ms),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
+        dtlto_summary = retry_finish_outcome.dtlto_summary;
+        fast_rmeta_hits = fast_rmeta_hits.saturating_add(retry_finish_outcome.fast_rmeta_hits);
+        fast_rmeta_mismatches =
+            fast_rmeta_mismatches.saturating_add(retry_finish_outcome.fast_rmeta_mismatches);
+        drop(retry_lease);
     }
 
     let force_summary = std::env::var("SHARDC_SUMMARY")
@@ -2800,6 +3034,13 @@ pub async fn run_cargo(
         && let Some(line) = format_dtlto_summary_line(summary)
     {
         eprintln!("{line}");
+    }
+    if (std::io::stderr().is_terminal() || force_summary)
+        && (fast_rmeta_hits > 0 || fast_rmeta_mismatches > 0)
+    {
+        eprintln!(
+            "shardc: fast-rmeta: {fast_rmeta_hits} crates accelerated ({fast_rmeta_mismatches} mismatches)"
+        );
     }
     if thin_target_enabled
         && (std::io::stderr().is_terminal() || force_summary)
@@ -2984,6 +3225,7 @@ mod tests {
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
         let worker = |id: &str, max_jobs: u32, hosts: &[&str]| WorkerSummary {
             worker_id: id.to_string(),
@@ -3210,6 +3452,7 @@ mod tests {
                 rustdoc_supported: false,
                 supports_bundled_rust_lld: false,
                 supports_dtlto_leader: false,
+                supports_fast_rmeta: false,
             }],
             glibc_version: None,
             speed_score: 1.0,
@@ -3256,6 +3499,7 @@ mod tests {
                 rustdoc_supported: false,
                 supports_bundled_rust_lld: false,
                 supports_dtlto_leader: false,
+                supports_fast_rmeta: false,
             }],
             glibc_version: None,
             speed_score: 1.0,
@@ -5484,5 +5728,52 @@ mod tests {
                 "unpacked\n"
             );
         }
+    }
+
+    #[test]
+    fn is_speculative_eligible_cargo_subcommand_allows_build_test_and_blocks_check_clippy_doc() {
+        for allowed in [
+            "build", "b", "test", "t", "run", "r", "bench", "nextest", "install",
+        ] {
+            assert!(
+                is_speculative_eligible_cargo_subcommand(Some(allowed)),
+                "expected `{allowed}` to be speculative-eligible"
+            );
+        }
+        for blocked in ["check", "c", "clippy", "doc", "fix", "metadata", "clean"] {
+            assert!(
+                !is_speculative_eligible_cargo_subcommand(Some(blocked)),
+                "expected `{blocked}` to NOT be speculative-eligible"
+            );
+        }
+        assert!(!is_speculative_eligible_cargo_subcommand(None));
+    }
+
+    #[test]
+    fn offline_env_flags_parse_bool_variants() {
+        assert!(parse_env_flag(DISABLE_OFFLINE_FALLBACK_ENV, Some("1")));
+        assert!(parse_env_flag(DISABLE_OFFLINE_FALLBACK_ENV, Some("true")));
+        assert!(parse_env_flag(
+            TEST_SKIP_STARTUP_OFFLINE_CHECK_ENV,
+            Some(" TRUE ")
+        ));
+        assert!(!parse_env_flag(DISABLE_OFFLINE_FALLBACK_ENV, Some("0")));
+        assert!(!parse_env_flag(DISABLE_OFFLINE_FALLBACK_ENV, Some("false")));
+        assert!(!parse_env_flag(
+            TEST_SKIP_STARTUP_OFFLINE_CHECK_ENV,
+            Some("invalid")
+        ));
+        assert!(!parse_env_flag(TEST_SKIP_STARTUP_OFFLINE_CHECK_ENV, None));
+    }
+
+    #[tokio::test]
+    async fn run_local_cargo_passthrough_executes_without_wrapper() {
+        let dir = tempfile::tempdir().unwrap();
+        let cargo_bin = resolve_real_cargo(dir.path()).unwrap_or_else(|_| PathBuf::from("cargo"));
+        let args = vec_args(&["--version"]);
+        let code = run_local_cargo_passthrough(&cargo_bin, &args, dir.path())
+            .await
+            .unwrap();
+        assert_eq!(code, 0);
     }
 }

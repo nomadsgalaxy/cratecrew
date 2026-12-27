@@ -231,6 +231,7 @@ enum PendingComp {
 }
 
 const MAX_PATH_META_CACHE_ENTRIES: usize = 16_384;
+const MAX_MANIFEST_SCAN_ENTRIES: usize = 4_096;
 const FAST_READ_NOFOLLOW: u8 = 1 << 0;
 const FAST_READ_FOLLOW: u8 = 1 << 1;
 
@@ -271,6 +272,7 @@ enum ResolveOutcome {
 /// without seccomp).
 pub(crate) struct ObserverState {
     allow_tier2: bool,
+    allow_failed_git_probe: bool,
     manifest_dir: RootPair,
     out_dir: RootPair,
     private_tmp_dir: RootPair,
@@ -293,6 +295,7 @@ pub(crate) struct ObserverState {
 
     rustc_tgids: HashSet<u32>,
     modified_path_tgids: HashSet<u32>,
+    pending_failed_git_tgids: HashSet<u32>,
     disqualified: Option<DisqualificationReason>,
 
     external_obs: BTreeSet<RawExternalObs>,
@@ -308,6 +311,12 @@ pub(crate) struct ObserverState {
     immutable_read_fast_map: HashMap<OsString, u8>,
     out_dir_fd: Option<OwnedFd>,
     private_tmp_dir_fd: Option<OwnedFd>,
+    out_dir_symlink_free: bool,
+    private_tmp_dir_symlink_free: bool,
+    manifest_dir_symlink_free: bool,
+    out_dir_fast_root_safe: bool,
+    private_tmp_dir_fast_root_safe: bool,
+    manifest_dir_fast_root_safe: bool,
 }
 
 impl ObserverState {
@@ -404,9 +413,42 @@ impl ObserverState {
                 .ok()
             })
             .flatten();
+        let out_dir_symlink_free =
+            out_dir_fd.is_some() && is_dir_shallow_symlink_free(&out_dir.lexical);
+        let private_tmp_dir_symlink_free =
+            private_tmp_dir_fd.is_some() && is_dir_shallow_symlink_free(&private_tmp_pair.lexical);
+        let manifest_dir_disjoint_from_mutable = !roots_overlap(&manifest_dir, &out_dir)
+            && !roots_overlap(&manifest_dir, &private_tmp_pair)
+            && shardc_rw_dirs
+                .iter()
+                .all(|r| !roots_overlap(&manifest_dir, r))
+            && !shardc_staging_dir
+                .as_ref()
+                .is_some_and(|r| roots_overlap(&manifest_dir, r))
+            && !daemon_socket_path
+                .as_ref()
+                .is_some_and(|r| roots_overlap(&manifest_dir, r));
+        let manifest_dir_symlink_free = manifest_dir.lexical.is_absolute()
+            && manifest_dir.lexical != Path::new("/")
+            && manifest_dir_disjoint_from_mutable
+            && !has_git_component(&manifest_dir.lexical)
+            && openat2_o_path(
+                libc::AT_FDCWD,
+                &manifest_dir.lexical,
+                libc::O_DIRECTORY,
+                libc::RESOLVE_NO_SYMLINKS,
+            )
+            .is_ok()
+            && is_tree_symlink_and_git_free(&manifest_dir.lexical, MAX_MANIFEST_SCAN_ENTRIES);
+        let out_dir_fast_root_safe = is_fast_root_safe(&out_dir.lexical, &abs_outer_path_prefix);
+        let private_tmp_dir_fast_root_safe =
+            is_fast_root_safe(&private_tmp_pair.lexical, &abs_outer_path_prefix);
+        let manifest_dir_fast_root_safe =
+            is_fast_root_safe(&manifest_dir.lexical, &abs_outer_path_prefix);
 
         Self {
             allow_tier2: config.allow_tier2,
+            allow_failed_git_probe: config.allow_failed_git_probe,
             manifest_dir,
             out_dir,
             private_tmp_dir: private_tmp_pair,
@@ -427,6 +469,7 @@ impl ObserverState {
             outer_path_entries_empty,
             rustc_tgids: HashSet::new(),
             modified_path_tgids: HashSet::new(),
+            pending_failed_git_tgids: HashSet::new(),
             disqualified: None,
             external_obs: BTreeSet::new(),
             direct_external_obs: HashSet::new(),
@@ -440,6 +483,12 @@ impl ObserverState {
             immutable_read_fast_map: HashMap::new(),
             out_dir_fd,
             private_tmp_dir_fd,
+            out_dir_symlink_free,
+            private_tmp_dir_symlink_free,
+            manifest_dir_symlink_free,
+            out_dir_fast_root_safe,
+            private_tmp_dir_fast_root_safe,
+            manifest_dir_fast_root_safe,
         }
     }
 
@@ -452,6 +501,7 @@ impl ObserverState {
                 .is_some_and(|c| c.starts_with(path))
         {
             self.out_dir_fd = None;
+            self.out_dir_symlink_free = false;
         }
         if self.private_tmp_dir.lexical.starts_with(path)
             || self
@@ -461,7 +511,22 @@ impl ObserverState {
                 .is_some_and(|c| c.starts_with(path))
         {
             self.private_tmp_dir_fd = None;
+            self.private_tmp_dir_symlink_free = false;
         }
+        if self.manifest_dir.lexical.starts_with(path)
+            || self
+                .manifest_dir
+                .canonical
+                .as_deref()
+                .is_some_and(|c| c.starts_with(path))
+        {
+            self.manifest_dir_symlink_free = false;
+        }
+    }
+
+    pub(crate) fn mark_scratch_may_contain_symlinks(&mut self) {
+        self.out_dir_symlink_free = false;
+        self.private_tmp_dir_symlink_free = false;
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -496,7 +561,7 @@ impl ObserverState {
             return;
         }
         if !self.is_cacheable_immutable_path(resolved_path)
-            || self.match_outer_path_indices(raw_path).is_some()
+            || (follow_symlinks && self.match_outer_path_indices(raw_path).is_some())
         {
             return;
         }
@@ -821,6 +886,9 @@ impl ObserverState {
         self.immutable_exec_cache.clear();
         self.out_dir_fd = None;
         self.private_tmp_dir_fd = None;
+        self.out_dir_symlink_free = false;
+        self.private_tmp_dir_symlink_free = false;
+        self.manifest_dir_symlink_free = false;
     }
 
     pub(crate) fn note_process_is_rustc(&mut self, tgid: u32, is_rustc: bool) {
@@ -833,6 +901,22 @@ impl ObserverState {
 
     pub(crate) fn is_rustc_process(&self, tgid: u32) -> bool {
         self.rustc_tgids.contains(&tgid)
+    }
+
+    pub(crate) fn has_rustc_processes(&self) -> bool {
+        !self.rustc_tgids.is_empty()
+    }
+
+    /// Records a process exit (`SYS_exit_group` `status` argument) for `tgid`.
+    /// If `tgid` is a pending failed-git probe:
+    /// - `exit_code != 0` removes `tgid` from `pending_failed_git_tgids`.
+    /// - `exit_code == 0` immediately disqualifies with `DisqualificationReason::VcsOrNestedCargo`.
+    pub(crate) fn observe_process_exit(&mut self, tgid: u32, exit_code: i32) {
+        if self.pending_failed_git_tgids.remove(&tgid) && exit_code == 0 {
+            self.disqualify(DisqualificationReason::VcsOrNestedCargo(
+                "git probe exited 0".to_string(),
+            ));
+        }
     }
 
     /// Lock-free (shared `&self`) fast-path check for hot path operations (`ReadOrStat` and
@@ -849,6 +933,9 @@ impl ObserverState {
     ) -> Option<SyscallReply> {
         if self.is_disqualified() {
             return Some(SyscallReply::Continue);
+        }
+        if !self.pending_failed_git_tgids.is_empty() {
+            return None;
         }
         if raw_path.as_os_str().is_empty() {
             self.notifications_handled.fetch_add(1, Ordering::Relaxed);
@@ -877,8 +964,32 @@ impl ObserverState {
 
         if !restricted_openat2_resolve
             && matches!(kind, AccessKind::ReadOrStat { .. } | AccessKind::DirListing)
-            && (self.out_dir_fd.is_some() || self.private_tmp_dir_fd.is_some())
+            && (self.out_dir_fd.is_some()
+                || self.private_tmp_dir_fd.is_some()
+                || self.manifest_dir_symlink_free)
         {
+            if (self.out_dir_symlink_free
+                && self.out_dir_fast_root_safe
+                && path_is_strictly_beneath_clean(&self.out_dir.lexical, base_dir, raw_path))
+                || (self.private_tmp_dir_symlink_free
+                    && self.private_tmp_dir_fast_root_safe
+                    && path_is_strictly_beneath_clean(
+                        &self.private_tmp_dir.lexical,
+                        base_dir,
+                        raw_path,
+                    ))
+                || (self.manifest_dir_symlink_free
+                    && self.manifest_dir_fast_root_safe
+                    && path_is_strictly_beneath_clean(
+                        &self.manifest_dir.lexical,
+                        base_dir,
+                        raw_path,
+                    ))
+            {
+                self.notifications_handled.fetch_add(1, Ordering::Relaxed);
+                return Some(SyscallReply::Continue);
+            }
+
             let joined = join_raw(base_dir, raw_path);
             if !has_git_component(&joined) && !path_has_parent_dir(&joined) {
                 let lexical_abs = lexical_clean(&joined);
@@ -890,18 +1001,26 @@ impl ObserverState {
                         && let Ok(rel) = lexical_abs.strip_prefix(&self.out_dir.lexical)
                         && !rel.as_os_str().is_empty()
                     {
-                        Some((fd.as_raw_fd(), rel))
+                        Some((fd.as_raw_fd(), rel, self.out_dir_symlink_free))
                     } else if let Some(ref fd) = self.private_tmp_dir_fd
                         && let Ok(rel) = lexical_abs.strip_prefix(&self.private_tmp_dir.lexical)
                         && !rel.as_os_str().is_empty()
                     {
-                        Some((fd.as_raw_fd(), rel))
+                        Some((fd.as_raw_fd(), rel, self.private_tmp_dir_symlink_free))
                     } else {
                         None
                     };
-                    if let Some((root_fd, rel)) = scratch_target
+                    if let Some((root_fd, rel, symlink_free)) = scratch_target {
+                        if self.match_outer_path_indices(&lexical_abs).is_none()
+                            && (symlink_free || verify_rel_beneath_no_symlinks(root_fd, rel))
+                        {
+                            self.notifications_handled.fetch_add(1, Ordering::Relaxed);
+                            return Some(SyscallReply::Continue);
+                        }
+                    } else if self.manifest_dir_symlink_free
+                        && let Ok(rel) = lexical_abs.strip_prefix(&self.manifest_dir.lexical)
+                        && !rel.as_os_str().is_empty()
                         && self.match_outer_path_indices(&lexical_abs).is_none()
-                        && verify_rel_beneath_no_symlinks(root_fd, rel)
                     {
                         self.notifications_handled.fetch_add(1, Ordering::Relaxed);
                         return Some(SyscallReply::Continue);
@@ -987,6 +1106,74 @@ impl ObserverState {
             return SyscallReply::Continue;
         }
 
+        if self.pending_failed_git_tgids.contains(&tgid) {
+            if restricted_openat2_resolve
+                || !matches!(
+                    kind,
+                    AccessKind::ReadOrStat { .. } | AccessKind::Mutation { .. }
+                )
+            {
+                self.disqualify(DisqualificationReason::VcsOrNestedCargo(format!(
+                    "pending git probe performed non-read op: {}",
+                    raw_path.display()
+                )));
+                return SyscallReply::Continue;
+            }
+            let joined = join_raw(base_dir, raw_path);
+            let follow_symlinks = matches!(
+                kind,
+                AccessKind::ReadOrStat { follow_symlinks: true }
+                    | AccessKind::Mutation { follow_symlinks: true }
+            );
+            match self.resolve_path_components(tgid, tid, &joined, follow_symlinks) {
+                ResolveOutcome::Resolved {
+                    path,
+                    missing_intermediate,
+                    ..
+                } => {
+                    if matches!(kind, AccessKind::Mutation { .. }) {
+                        if missing_intermediate || path != Path::new("/dev/null") {
+                            self.disqualify(DisqualificationReason::VcsOrNestedCargo(format!(
+                                "pending git probe performed non-read op: {}",
+                                path.display()
+                            )));
+                        }
+                    } else if has_git_component(&joined) || has_git_component(&path) {
+                        let is_missing = matches!(
+                            std::fs::symlink_metadata(&path),
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+                        );
+                        if !is_missing {
+                            self.disqualify(DisqualificationReason::VcsOrNestedCargo(format!(
+                                "pending git probe accessed existing .git path: {}",
+                                path.display()
+                            )));
+                        }
+                    }
+                }
+                ResolveOutcome::NonFilesystemPseudo => {
+                    if matches!(kind, AccessKind::Mutation { .. }) {
+                        self.disqualify(DisqualificationReason::VcsOrNestedCargo(format!(
+                            "pending git probe performed non-read op: {}",
+                            joined.display()
+                        )));
+                    } else if has_git_component(&joined) {
+                        self.disqualify(DisqualificationReason::VcsOrNestedCargo(format!(
+                            "pending git probe accessed .git pseudo path: {}",
+                            joined.display()
+                        )));
+                    }
+                }
+                _ => {
+                    self.disqualify(DisqualificationReason::VcsOrNestedCargo(format!(
+                        "pending git probe unresolvable path: {}",
+                        joined.display()
+                    )));
+                }
+            }
+            return SyscallReply::Continue;
+        }
+
         if let AccessKind::ReadOrStat { follow_symlinks } = kind
             && !restricted_openat2_resolve
             && raw_path.is_absolute()
@@ -1004,6 +1191,28 @@ impl ObserverState {
             {
                 return SyscallReply::Continue;
             }
+        }
+
+        if !restricted_openat2_resolve
+            && !matches!(kind, AccessKind::Exec)
+            && ((self.out_dir_symlink_free
+                && self.out_dir_fast_root_safe
+                && path_is_strictly_beneath_clean(&self.out_dir.lexical, base_dir, raw_path))
+                || (self.private_tmp_dir_symlink_free
+                    && self.private_tmp_dir_fast_root_safe
+                    && path_is_strictly_beneath_clean(
+                        &self.private_tmp_dir.lexical,
+                        base_dir,
+                        raw_path,
+                    )))
+        {
+            // `invalidate_scratch_fds_for_path` is unnecessary here: `path_is_strictly_beneath_clean`
+            // proves the path is strictly beneath `out_dir`/`private_tmp_dir` (never the root or an
+            // ancestor), `is_dir_shallow_symlink_free` rejects pre-existing subdirs so neither scratch
+            // root can contain the other, and `manifest_dir_symlink_free` enforces `!roots_overlap`
+            // with both. `manifest_dir` is intentionally omitted here because mutations in
+            // `manifest_dir` must still disqualify in Rule C.
+            return SyscallReply::Continue;
         }
 
         let joined = join_raw(base_dir, raw_path);
@@ -1035,18 +1244,18 @@ impl ObserverState {
                 && let Ok(rel) = lexical_abs.strip_prefix(&self.out_dir.lexical)
                 && !rel.as_os_str().is_empty()
             {
-                Some((fd.as_raw_fd(), rel))
+                Some((fd.as_raw_fd(), rel, self.out_dir_symlink_free))
             } else if let Some(ref fd) = self.private_tmp_dir_fd
                 && let Ok(rel) = lexical_abs.strip_prefix(&self.private_tmp_dir.lexical)
                 && !rel.as_os_str().is_empty()
             {
-                Some((fd.as_raw_fd(), rel))
+                Some((fd.as_raw_fd(), rel, self.private_tmp_dir_symlink_free))
             } else {
                 None
             };
-            if let Some((root_fd, rel)) = scratch_target
+            if let Some((root_fd, rel, symlink_free)) = scratch_target
                 && self.match_outer_path_indices(&lexical_abs).is_none()
-                && verify_rel_beneath_no_symlinks(root_fd, rel)
+                && (symlink_free || verify_rel_beneath_no_symlinks(root_fd, rel))
             {
                 if matches!(kind, AccessKind::Mutation { .. }) {
                     self.invalidate_scratch_fds_for_path(&lexical_abs);
@@ -1459,6 +1668,15 @@ impl ObserverState {
             return;
         }
         self.notifications_handled.fetch_add(1, Ordering::Relaxed);
+        if self.pending_failed_git_tgids.contains(&tgid) {
+            self.disqualify(DisqualificationReason::VcsOrNestedCargo(format!(
+                "pending git probe performed dual-path mutation: {} -> {}",
+                old_raw.display(),
+                new_raw.display()
+            )));
+            self.immutable_meta_cache.clear();
+            return;
+        }
         self.observe_dual_path_mutation_inner(
             tgid,
             tid,
@@ -1555,6 +1773,17 @@ impl ObserverState {
             )));
             return;
         }
+        if self.out_dir_symlink_free
+            && (self.out_dir.contains(&old_resolved) != self.out_dir.contains(&new_resolved))
+        {
+            self.out_dir_symlink_free = false;
+        }
+        if self.private_tmp_dir_symlink_free
+            && (self.private_tmp_dir.contains(&old_resolved)
+                != self.private_tmp_dir.contains(&new_resolved))
+        {
+            self.private_tmp_dir_symlink_free = false;
+        }
         self.invalidate_scratch_fds_for_path(&old_resolved);
         self.invalidate_scratch_fds_for_path(&new_resolved);
     }
@@ -1572,6 +1801,12 @@ impl ObserverState {
             return;
         }
         self.notifications_handled.fetch_add(1, Ordering::Relaxed);
+        if self.pending_failed_git_tgids.contains(&tgid) {
+            self.disqualify(DisqualificationReason::VcsOrNestedCargo(
+                "pending git probe executed nested binary".to_string(),
+            ));
+            return;
+        }
 
         let path_modified = match child_path_env {
             Some(p) => p != self.raw_outer_path_joined,
@@ -1585,7 +1820,9 @@ impl ObserverState {
             return;
         }
 
-        if is_forbidden_tool_name(raw_path) {
+        if is_forbidden_tool_name(raw_path)
+            && !(self.allow_failed_git_probe && is_git_tool_name(raw_path))
+        {
             self.disqualify(DisqualificationReason::VcsOrNestedCargo(format!(
                 "forbidden tool exec: {}",
                 raw_path.display()
@@ -1601,9 +1838,34 @@ impl ObserverState {
                     missing_intermediate,
                     ..
                 } => {
-                    if is_forbidden_tool_name(&path) {
+                    if is_forbidden_tool_name(raw_path) || is_forbidden_tool_name(&path) {
+                        let allowed_git_probe = self.allow_failed_git_probe
+                            && is_git_tool_name(&path)
+                            && tracee_cwd
+                                .is_some_and(|c| self.manifest_dir.contains(&lexical_clean(c)))
+                            && self.manifest_ancestors_contain_no_dot_git();
+                        if !allowed_git_probe {
+                            self.disqualify(DisqualificationReason::VcsOrNestedCargo(format!(
+                                "forbidden tool exec (resolved): {}",
+                                path.display()
+                            )));
+                            return;
+                        }
+                        if missing_intermediate
+                            || matches!(
+                                fs::symlink_metadata(&path),
+                                Err(e) if e.kind() == std::io::ErrorKind::NotFound
+                            )
+                        {
+                            return;
+                        }
+                        let info = self.lookup_exec_info(&path);
+                        if info.is_regular_file && info.is_executable && info.shebang.is_none() {
+                            self.pending_failed_git_tgids.insert(tgid);
+                            return;
+                        }
                         self.disqualify(DisqualificationReason::VcsOrNestedCargo(format!(
-                            "forbidden tool exec (resolved): {}",
+                            "forbidden git probe executable: {}",
                             path.display()
                         )));
                         return;
@@ -1623,7 +1885,18 @@ impl ObserverState {
                         None
                     }
                 }
-                _ => None,
+                ResolveOutcome::NonFilesystemPseudo
+                | ResolveOutcome::ProcLinkReadError(_)
+                | ResolveOutcome::SymlinkLoop => {
+                    if is_forbidden_tool_name(raw_path) {
+                        self.disqualify(DisqualificationReason::VcsOrNestedCargo(format!(
+                            "forbidden tool exec (unresolvable): {}",
+                            raw_path.display()
+                        )));
+                        return;
+                    }
+                    None
+                }
             };
 
         let _ = self.observe_path_op_inner(
@@ -1722,6 +1995,15 @@ impl ObserverState {
             return;
         }
         self.notifications_handled.fetch_add(1, Ordering::Relaxed);
+        if self.pending_failed_git_tgids.contains(&tgid) {
+            self.disqualify(DisqualificationReason::VcsOrNestedCargo(format!(
+                "pending git probe performed socket op: {op_name}"
+            )));
+            if is_bind {
+                self.immutable_meta_cache.clear();
+            }
+            return;
+        }
         self.observe_socket_op_inner(tgid, tid, op_name, is_bind, base_dir, endpoint);
         if is_bind && self.is_disqualified() {
             self.immutable_meta_cache.clear();
@@ -1811,6 +2093,15 @@ impl ObserverState {
             let stats = self.build_stats();
             return (
                 ObservedOutcome::Disqualified(DisqualificationReason::NonZeroExit(exit_code)),
+                stats,
+            );
+        }
+        if !self.pending_failed_git_tgids.is_empty() {
+            let stats = self.build_stats();
+            return (
+                ObservedOutcome::Disqualified(DisqualificationReason::VcsOrNestedCargo(
+                    "pending git probe did not exit non-zero".to_string(),
+                )),
                 stats,
             );
         }
@@ -2081,6 +2372,15 @@ impl ObserverState {
                 .is_some_and(|c| resolved_path == c.join(".git"))
     }
 
+    fn manifest_ancestors_contain_no_dot_git(&self) -> bool {
+        ancestors_contain_no_dot_git(&self.manifest_dir.lexical)
+            && self
+                .manifest_dir
+                .canonical
+                .as_deref()
+                .is_none_or(ancestors_contain_no_dot_git)
+    }
+
     fn is_allowed_single_mutation(&self, resolved_path: &Path, tgid: u32, tid: u32) -> bool {
         self.is_in_scratch_roots(resolved_path)
             || resolved_path == Path::new("/dev/null")
@@ -2195,6 +2495,10 @@ impl ObserverState {
             || resolved_path == Path::new("/dev/null")
             || resolved_path == Path::new("/dev/urandom")
             || resolved_path == Path::new("/proc/cpuinfo")
+            || resolved_path == Path::new("/proc/meminfo")
+            || resolved_path == Path::new("/proc/stat")
+            || resolved_path == Path::new("/proc/loadavg")
+            || resolved_path == Path::new("/proc/uptime")
             || resolved_path == Path::new("/proc/sys/vm/overcommit_memory")
             || resolved_path == Path::new("/sys/kernel/mm/transparent_hugepage/enabled")
             || resolved_path == Path::new("/sys/devices/system/cpu")
@@ -2319,6 +2623,19 @@ fn is_forbidden_tool_name(path: &Path) -> bool {
     path.file_name()
         .and_then(|f| f.to_str())
         .is_some_and(|name| FORBIDDEN_VCS_OR_CARGO_TOOLS.contains(&name))
+}
+
+fn is_git_tool_name(path: &Path) -> bool {
+    path.file_name().and_then(|s| s.to_str()) == Some("git")
+}
+
+fn ancestors_contain_no_dot_git(dir: &Path) -> bool {
+    dir.ancestors().all(|a| {
+        matches!(
+            fs::symlink_metadata(a.join(".git")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+        )
+    })
 }
 
 fn is_hwcaps_or_tls_rel_path(rel: &Path) -> bool {
@@ -2537,6 +2854,145 @@ fn fstatat_is_enoent_nofollow(dirfd: RawFd, name: &OsStr) -> bool {
     std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT)
 }
 
+/// Returns `true` iff `path` is readable as a directory and contains zero symlinks
+/// and zero subdirectories (flat regular files / FIFOs such as `.shardc-jobserver.fifo`
+/// are allowed because they cannot be traversed as symlinks or contain nested symlinks).
+fn is_dir_shallow_symlink_free(path: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(path) else {
+        return false;
+    };
+    for entry_res in entries {
+        let Ok(entry) = entry_res else {
+            return false;
+        };
+        let Ok(ft) = entry.file_type() else {
+            return false;
+        };
+        if ft.is_symlink() || ft.is_dir() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Returns `true` iff `a` and `b` overlap in either direction across both their
+/// lexical and canonical paths (e.g., `out_dir` nested inside `manifest_dir` or
+/// `manifest_dir` nested inside `out_dir`).
+fn roots_overlap(a: &RootPair, b: &RootPair) -> bool {
+    a.contains(&b.lexical)
+        || b.contains(&a.lexical)
+        || b.canonical.as_deref().is_some_and(|c| a.contains(c))
+        || a.canonical.as_deref().is_some_and(|c| b.contains(c))
+}
+
+/// Iterative bounded walk of `root` returning `true` iff every visited entry
+/// (up to `max_entries` total across all subdirectories) is readable, is NOT a
+/// symlink, and is NOT named `.git`. Returns `false` if any I/O error occurs,
+/// any symlink or `.git` entry is found, or the entry count exceeds `max_entries`.
+fn is_tree_symlink_and_git_free(root: &Path, max_entries: usize) -> bool {
+    let mut stack = vec![root.to_path_buf()];
+    let mut visited = 0usize;
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            return false;
+        };
+        for entry_res in entries {
+            let Ok(entry) = entry_res else {
+                return false;
+            };
+            visited += 1;
+            if visited > max_entries {
+                return false;
+            }
+            if entry.file_name() == OsStr::new(".git") {
+                return false;
+            }
+            let Ok(ft) = entry.file_type() else {
+                return false;
+            };
+            if ft.is_symlink() {
+                return false;
+            }
+            if ft.is_dir() {
+                stack.push(entry.path());
+            }
+        }
+    }
+    true
+}
+
+/// Returns `true` iff `root` is an absolute non-root path (`root != "/"`) that does not
+/// overlap any entry in `abs_outer_path_prefix` (in either prefix direction) and cannot
+/// contain or equal `/dev/tty`, `/etc/ld.so.preload`, or `/etc/malloc.conf`.
+fn is_fast_root_safe(root: &Path, abs_outer_path_prefix: &[PathBuf]) -> bool {
+    if !root.is_absolute() || root == Path::new("/") || has_git_component(root) {
+        return false;
+    }
+    if abs_outer_path_prefix
+        .iter()
+        .any(|p| root.starts_with(p) || p.starts_with(root))
+    {
+        return false;
+    }
+    for special in [
+        Path::new("/dev/tty"),
+        Path::new("/etc/ld.so.preload"),
+        Path::new("/etc/malloc.conf"),
+    ] {
+        if special.starts_with(root) || root.starts_with(special) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Zero-allocation byte-slice check: returns `true` iff `join(base_dir, raw_path)` is
+/// guaranteed to have no `..` or `.git` components and to lie strictly beneath `root`
+/// (with at least one real path component below `root`). Returns `false` conservatively
+/// on any `..`, `.git`, empty `raw_path`, non-strict match (`root/.`), or non-prefix.
+fn path_is_strictly_beneath_clean(root: &Path, base_dir: &Path, raw_path: &Path) -> bool {
+    let mut root_bytes = root.as_os_str().as_bytes();
+    while root_bytes.len() > 1 && root_bytes.ends_with(b"/") {
+        root_bytes = &root_bytes[..root_bytes.len() - 1];
+    }
+    if !root_bytes.starts_with(b"/") || root_bytes == b"/" {
+        return false;
+    }
+    let raw_bytes = raw_path.as_os_str().as_bytes();
+    if raw_bytes.is_empty() {
+        return false;
+    }
+    let has_dotdot_or_git =
+        |b: &[u8]| b.split(|&c| c == b'/').any(|seg| seg == b".." || seg == b".git");
+    let has_real_component =
+        |b: &[u8]| b.split(|&c| c == b'/').any(|seg| !seg.is_empty() && seg != b".");
+    if has_dotdot_or_git(raw_bytes) {
+        return false;
+    }
+    if raw_bytes[0] == b'/' {
+        raw_bytes.starts_with(root_bytes)
+            && raw_bytes.get(root_bytes.len()) == Some(&b'/')
+            && has_real_component(&raw_bytes[root_bytes.len() + 1..])
+    } else {
+        let mut base_bytes = base_dir.as_os_str().as_bytes();
+        if has_dotdot_or_git(base_bytes) {
+            return false;
+        }
+        while base_bytes.len() > 1 && base_bytes.ends_with(b"/") {
+            base_bytes = &base_bytes[..base_bytes.len() - 1];
+        }
+        if base_bytes == root_bytes {
+            has_real_component(raw_bytes)
+        } else if base_bytes.starts_with(root_bytes)
+            && base_bytes.get(root_bytes.len()) == Some(&b'/')
+        {
+            has_real_component(&base_bytes[root_bytes.len() + 1..]) || has_real_component(raw_bytes)
+        } else {
+            false
+        }
+    }
+}
+
 /// Returns `true` iff the Linux kernel proves that `rel` stays strictly beneath `root_fd`
 /// with zero symlinks on every traversed component (either existing or missing leaf whose
 /// parent exists with zero symlinks and whose leaf returns `ENOENT` on `fstatat(AT_SYMLINK_NOFOLLOW)`).
@@ -2618,6 +3074,7 @@ mod tests {
             daemon_socket_parent_dir: Some(root.join("runtime")),
             outer_path_entries: Vec::new(),
             allow_tier2: true,
+            allow_failed_git_probe: false,
             private_jobserver_tokens: None,
         }
     }
@@ -5450,5 +5907,1070 @@ mod tests {
             state.immutable_exec_cache.is_empty(),
             "immutable_exec_cache must be cleared on disqualification"
         );
+    }
+
+    #[test]
+    fn scratch_symlink_free_flag_startup_and_invalidation() {
+        let td = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let root = fs::canonicalize(td.path()).unwrap();
+
+        // 1. Empty `out_dir` + `private_tmp_dir` containing a flat regular file initialize both
+        //    `out_dir_symlink_free == true` and `private_tmp_dir_symlink_free == true`.
+        let priv_tmp = root.join("priv");
+        fs::create_dir_all(&priv_tmp).unwrap();
+        fs::write(priv_tmp.join(".shardc-jobserver.fifo"), b"flat").unwrap();
+        let mut cfg = base_test_config(&root);
+        cfg.allow_tier2 = false;
+        fs::create_dir_all(&cfg.manifest_dir).unwrap();
+        fs::create_dir_all(&cfg.out_dir).unwrap();
+
+        let mut state = ObserverState::new(&cfg, priv_tmp.clone());
+        assert!(state.out_dir_fd.is_some());
+        assert!(state.private_tmp_dir_fd.is_some());
+        assert!(state.out_dir_symlink_free);
+        assert!(state.private_tmp_dir_symlink_free);
+
+        // 2. `out_dir` containing a subdirectory or symlink initializes `out_dir_symlink_free == false`.
+        let sub_dir_root = root.join("with_subdir");
+        let sub_priv = sub_dir_root.join("priv");
+        fs::create_dir_all(&sub_priv).unwrap();
+        let sub_cfg = base_test_config(&sub_dir_root);
+        fs::create_dir_all(&sub_cfg.manifest_dir).unwrap();
+        fs::create_dir_all(sub_cfg.out_dir.join("nested")).unwrap();
+        let sub_state = ObserverState::new(&sub_cfg, sub_priv);
+        assert!(sub_state.out_dir_fd.is_some());
+        assert!(!sub_state.out_dir_symlink_free);
+        assert!(sub_state.private_tmp_dir_symlink_free);
+
+        let sym_root = root.join("with_symlink");
+        let sym_priv = sym_root.join("priv");
+        fs::create_dir_all(&sym_priv).unwrap();
+        let sym_cfg = base_test_config(&sym_root);
+        fs::create_dir_all(&sym_cfg.manifest_dir).unwrap();
+        fs::create_dir_all(&sym_cfg.out_dir).unwrap();
+        symlink("/etc/passwd", sym_cfg.out_dir.join("escape")).unwrap();
+        let sym_state = ObserverState::new(&sym_cfg, sym_priv);
+        assert!(sym_state.out_dir_fd.is_some());
+        assert!(!sym_state.out_dir_symlink_free);
+        assert!(sym_state.private_tmp_dir_symlink_free);
+
+        // 3. Calling `mark_scratch_may_contain_symlinks()` flips both to `false`, and a
+        //    subsequent read of a symlink escaping `out_dir` falls back to
+        //    `verify_rel_beneath_no_symlinks` -> `resolve_path_components` and disqualifies in Tier-1.
+        let escape_link = cfg.out_dir.join("escape");
+        symlink("/etc/passwd", &escape_link).unwrap();
+        state.mark_scratch_may_contain_symlinks();
+        assert!(!state.out_dir_symlink_free);
+        assert!(!state.private_tmp_dir_symlink_free);
+        assert_eq!(
+            state.try_fast_observe_path_op(
+                1,
+                Path::new("/"),
+                &escape_link,
+                AccessKind::ReadOrStat {
+                    follow_symlinks: true,
+                },
+                false,
+            ),
+            None
+        );
+        state.observe_path_op_with_tty_ctx(
+            1,
+            1,
+            Path::new("/"),
+            &escape_link,
+            AccessKind::ReadOrStat {
+                follow_symlinks: true,
+            },
+            TtyPathContext::OpenReadOnly,
+            false,
+        );
+        assert!(matches!(
+            state.disqualified,
+            Some(DisqualificationReason::ExternalDependencyInTier1Only(_))
+        ));
+        assert!(!state.out_dir_symlink_free);
+        assert!(!state.private_tmp_dir_symlink_free);
+
+        // 4. Cross-root `observe_dual_path_mutation` in BOTH directions (`private_tmp_dir -> out_dir`
+        //    and `out_dir -> private_tmp_dir`, modeling `RENAME_EXCHANGE`) flips `out_dir_symlink_free`
+        //    to `false`.
+        let dir_a_root = root.join("cross_a");
+        let dir_a_priv = dir_a_root.join("priv");
+        fs::create_dir_all(&dir_a_priv).unwrap();
+        let cfg_a = base_test_config(&dir_a_root);
+        fs::create_dir_all(&cfg_a.manifest_dir).unwrap();
+        fs::create_dir_all(&cfg_a.out_dir).unwrap();
+        let mut state_a = ObserverState::new(&cfg_a, dir_a_priv.clone());
+        assert!(state_a.out_dir_symlink_free);
+        assert!(state_a.private_tmp_dir_symlink_free);
+        state_a.observe_dual_path_mutation(
+            1,
+            1,
+            Path::new("/"),
+            &dir_a_priv.join("src"),
+            false,
+            Path::new("/"),
+            &cfg_a.out_dir.join("dst"),
+            true,
+        );
+        assert!(!state_a.is_disqualified());
+        assert!(!state_a.out_dir_symlink_free);
+        assert!(!state_a.private_tmp_dir_symlink_free);
+
+        let dir_b_root = root.join("cross_b");
+        let dir_b_priv = dir_b_root.join("priv");
+        fs::create_dir_all(&dir_b_priv).unwrap();
+        let cfg_b = base_test_config(&dir_b_root);
+        fs::create_dir_all(&cfg_b.manifest_dir).unwrap();
+        fs::create_dir_all(&cfg_b.out_dir).unwrap();
+        let mut state_b = ObserverState::new(&cfg_b, dir_b_priv.clone());
+        assert!(state_b.out_dir_symlink_free);
+        assert!(state_b.private_tmp_dir_symlink_free);
+        state_b.observe_dual_path_mutation(
+            1,
+            1,
+            Path::new("/"),
+            &cfg_b.out_dir.join("src"),
+            false,
+            Path::new("/"),
+            &dir_b_priv.join("dst"),
+            true,
+        );
+        assert!(!state_b.is_disqualified());
+        assert!(!state_b.out_dir_symlink_free);
+        assert!(!state_b.private_tmp_dir_symlink_free);
+    }
+
+    #[test]
+    fn immutable_read_fast_map_caches_nofollow_under_outer_path_only() {
+        let td = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        assert!(
+            !td.path().starts_with("/tmp"),
+            "tempdir_in(current_dir) must not live under /tmp: {}",
+            td.path().display()
+        );
+        let root = fs::canonicalize(td.path()).unwrap();
+        let dep_root = root.join("dep_root");
+        fs::create_dir_all(&dep_root).unwrap();
+        let tool = dep_root.join("gcc");
+        fs::write(&tool, b"#!/bin/sh\n").unwrap();
+
+        let priv_tmp = root.join("priv");
+        fs::create_dir_all(&priv_tmp).unwrap();
+        let mut cfg = base_test_config(&root);
+        fs::create_dir_all(&cfg.manifest_dir).unwrap();
+        fs::create_dir_all(&cfg.out_dir).unwrap();
+        cfg.relocatable_dep_roots = vec![("DEP_TEST_ROOT".to_string(), dep_root.clone())];
+        cfg.outer_path_entries = vec![dep_root];
+
+        let mut state = ObserverState::new(&cfg, priv_tmp);
+
+        // `follow_symlinks: true` under outer_path_entries must NOT be cached.
+        assert_eq!(
+            state.observe_path_op_with_tty_ctx(
+                1,
+                1,
+                Path::new("/"),
+                &tool,
+                AccessKind::ReadOrStat {
+                    follow_symlinks: true,
+                },
+                TtyPathContext::OpenReadOnly,
+                false,
+            ),
+            SyscallReply::Continue
+        );
+        assert_eq!(
+            state.immutable_read_fast_map.get(tool.as_os_str()).copied(),
+            None
+        );
+
+        // `follow_symlinks: false` under outer_path_entries IS cached with FAST_READ_NOFOLLOW only.
+        assert_eq!(
+            state.observe_path_op_with_tty_ctx(
+                1,
+                1,
+                Path::new("/"),
+                &tool,
+                AccessKind::ReadOrStat {
+                    follow_symlinks: false,
+                },
+                TtyPathContext::MetadataProbe,
+                false,
+            ),
+            SyscallReply::Continue
+        );
+        assert_eq!(
+            state.immutable_read_fast_map.get(tool.as_os_str()).copied(),
+            Some(FAST_READ_NOFOLLOW)
+        );
+        assert_eq!(
+            state.try_fast_observe_path_op(
+                1,
+                Path::new("/"),
+                &tool,
+                AccessKind::ReadOrStat {
+                    follow_symlinks: false,
+                },
+                false,
+            ),
+            Some(SyscallReply::Continue)
+        );
+        assert_eq!(
+            state.try_fast_observe_path_op(
+                1,
+                Path::new("/"),
+                &tool,
+                AccessKind::ReadOrStat {
+                    follow_symlinks: true,
+                },
+                false,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn manifest_dir_symlink_free_startup_and_fast_path() {
+        let td = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let root = fs::canonicalize(td.path()).unwrap();
+
+        // 1. Clean `manifest_dir` (with nested subdir + file) sets `manifest_dir_symlink_free == true`
+        //    and hits `try_fast_observe_path_op` for both relative and absolute ReadOrStat/DirListing,
+        //    while missing for Mutation and Exec.
+        let clean_root = root.join("clean");
+        let clean_priv = clean_root.join("priv");
+        fs::create_dir_all(&clean_priv).unwrap();
+        let clean_cfg = base_test_config(&clean_root);
+        let sub = clean_cfg.manifest_dir.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        let file_h = sub.join("file.h");
+        fs::write(&file_h, b"// ok\n").unwrap();
+        fs::create_dir_all(&clean_cfg.out_dir).unwrap();
+
+        let mut clean_state = ObserverState::new(&clean_cfg, clean_priv);
+        assert!(clean_state.manifest_dir_symlink_free);
+        assert_eq!(
+            clean_state.try_fast_observe_path_op(
+                1,
+                &clean_cfg.manifest_dir,
+                Path::new("sub/file.h"),
+                AccessKind::ReadOrStat {
+                    follow_symlinks: true,
+                },
+                false,
+            ),
+            Some(SyscallReply::Continue)
+        );
+        assert_eq!(
+            clean_state.try_fast_observe_path_op(
+                1,
+                Path::new("/"),
+                &file_h,
+                AccessKind::ReadOrStat {
+                    follow_symlinks: false,
+                },
+                false,
+            ),
+            Some(SyscallReply::Continue)
+        );
+        assert_eq!(
+            clean_state.try_fast_observe_path_op(
+                1,
+                Path::new("/"),
+                &sub,
+                AccessKind::DirListing,
+                false,
+            ),
+            Some(SyscallReply::Continue)
+        );
+        assert_eq!(
+            clean_state.try_fast_observe_path_op(
+                1,
+                &clean_cfg.manifest_dir,
+                Path::new("sub/file.h"),
+                AccessKind::Mutation {
+                    follow_symlinks: true,
+                },
+                false,
+            ),
+            None
+        );
+        assert_eq!(
+            clean_state.try_fast_observe_path_op(
+                1,
+                &clean_cfg.manifest_dir,
+                Path::new("sub/file.h"),
+                AccessKind::Exec,
+                false,
+            ),
+            None
+        );
+
+        // 5. `mark_scratch_may_contain_symlinks()` keeps `manifest_dir_symlink_free == true`,
+        //    while `disqualify(...)` clears it to `false`.
+        clean_state.mark_scratch_may_contain_symlinks();
+        assert!(clean_state.manifest_dir_symlink_free);
+        clean_state.disqualify(DisqualificationReason::NonZeroExit(1));
+        assert!(!clean_state.manifest_dir_symlink_free);
+
+        // 2. `manifest_dir` containing a nested symlink sets `manifest_dir_symlink_free == false`.
+        let sym_root = root.join("sym_inside");
+        let sym_priv = sym_root.join("priv");
+        fs::create_dir_all(&sym_priv).unwrap();
+        let sym_cfg = base_test_config(&sym_root);
+        fs::create_dir_all(sym_cfg.manifest_dir.join("sub")).unwrap();
+        fs::create_dir_all(&sym_cfg.out_dir).unwrap();
+        symlink("/etc/passwd", sym_cfg.manifest_dir.join("sub/link")).unwrap();
+        let sym_state = ObserverState::new(&sym_cfg, sym_priv);
+        assert!(!sym_state.manifest_dir_symlink_free);
+
+        // 3. `manifest_dir` containing a `.git` file or dir sets `manifest_dir_symlink_free == false`.
+        let git_file_root = root.join("git_file");
+        let git_file_priv = git_file_root.join("priv");
+        fs::create_dir_all(&git_file_priv).unwrap();
+        let git_file_cfg = base_test_config(&git_file_root);
+        fs::create_dir_all(&git_file_cfg.manifest_dir).unwrap();
+        fs::create_dir_all(&git_file_cfg.out_dir).unwrap();
+        fs::write(git_file_cfg.manifest_dir.join(".git"), b"gitdir: ../.git\n").unwrap();
+        let git_file_state = ObserverState::new(&git_file_cfg, git_file_priv);
+        assert!(!git_file_state.manifest_dir_symlink_free);
+
+        let git_dir_root = root.join("git_dir");
+        let git_dir_priv = git_dir_root.join("priv");
+        fs::create_dir_all(&git_dir_priv).unwrap();
+        let git_dir_cfg = base_test_config(&git_dir_root);
+        fs::create_dir_all(git_dir_cfg.manifest_dir.join(".git")).unwrap();
+        fs::create_dir_all(&git_dir_cfg.out_dir).unwrap();
+        let git_dir_state = ObserverState::new(&git_dir_cfg, git_dir_priv);
+        assert!(!git_dir_state.manifest_dir_symlink_free);
+
+        // 4. Overlap with mutable roots and symlinked parent all set `manifest_dir_symlink_free == false`.
+        // 4a. `manifest_dir` nested inside `out_dir`.
+        let nested_in_out_root = root.join("nested_in_out");
+        let nested_in_out_priv = nested_in_out_root.join("priv");
+        fs::create_dir_all(&nested_in_out_priv).unwrap();
+        let mut nested_in_out_cfg = base_test_config(&nested_in_out_root);
+        nested_in_out_cfg.manifest_dir = nested_in_out_cfg.out_dir.join("manifest");
+        fs::create_dir_all(&nested_in_out_cfg.manifest_dir).unwrap();
+        let nested_in_out_state = ObserverState::new(&nested_in_out_cfg, nested_in_out_priv);
+        assert!(!nested_in_out_state.manifest_dir_symlink_free);
+
+        // 4b. `out_dir` nested inside `manifest_dir` (Cargo default `<manifest_dir>/target/.../out`).
+        let out_in_manifest_root = root.join("out_in_manifest");
+        let out_in_manifest_priv = out_in_manifest_root.join("priv");
+        fs::create_dir_all(&out_in_manifest_priv).unwrap();
+        let mut out_in_manifest_cfg = base_test_config(&out_in_manifest_root);
+        out_in_manifest_cfg.out_dir = out_in_manifest_cfg.manifest_dir.join("target/debug/out");
+        fs::create_dir_all(&out_in_manifest_cfg.out_dir).unwrap();
+        let out_in_manifest_state = ObserverState::new(&out_in_manifest_cfg, out_in_manifest_priv);
+        assert!(!out_in_manifest_state.manifest_dir_symlink_free);
+
+        // 4c. `shardc_rw_dirs` overlapping `manifest_dir`.
+        let rw_overlap_root = root.join("rw_overlap");
+        let rw_overlap_priv = rw_overlap_root.join("priv");
+        fs::create_dir_all(&rw_overlap_priv).unwrap();
+        let mut rw_overlap_cfg = base_test_config(&rw_overlap_root);
+        fs::create_dir_all(&rw_overlap_cfg.manifest_dir).unwrap();
+        fs::create_dir_all(&rw_overlap_cfg.out_dir).unwrap();
+        rw_overlap_cfg.shardc_rw_dirs.push(rw_overlap_cfg.manifest_dir.join("rw"));
+        let rw_overlap_state = ObserverState::new(&rw_overlap_cfg, rw_overlap_priv);
+        assert!(!rw_overlap_state.manifest_dir_symlink_free);
+
+        // 4d. `shardc_staging_dir` overlapping `manifest_dir`.
+        let staging_overlap_root = root.join("staging_overlap");
+        let staging_overlap_priv = staging_overlap_root.join("priv");
+        fs::create_dir_all(&staging_overlap_priv).unwrap();
+        let mut staging_overlap_cfg = base_test_config(&staging_overlap_root);
+        fs::create_dir_all(&staging_overlap_cfg.manifest_dir).unwrap();
+        fs::create_dir_all(&staging_overlap_cfg.out_dir).unwrap();
+        staging_overlap_cfg.shardc_staging_dir =
+            Some(staging_overlap_cfg.manifest_dir.join("staging"));
+        let staging_overlap_state = ObserverState::new(&staging_overlap_cfg, staging_overlap_priv);
+        assert!(!staging_overlap_state.manifest_dir_symlink_free);
+
+        // 4e. `daemon_socket_path` overlapping `manifest_dir`.
+        let sock_overlap_root = root.join("sock_overlap");
+        let sock_overlap_priv = sock_overlap_root.join("priv");
+        fs::create_dir_all(&sock_overlap_priv).unwrap();
+        let mut sock_overlap_cfg = base_test_config(&sock_overlap_root);
+        fs::create_dir_all(&sock_overlap_cfg.manifest_dir).unwrap();
+        fs::create_dir_all(&sock_overlap_cfg.out_dir).unwrap();
+        sock_overlap_cfg.daemon_socket_path =
+            Some(sock_overlap_cfg.manifest_dir.join("daemon.sock"));
+        let sock_overlap_state = ObserverState::new(&sock_overlap_cfg, sock_overlap_priv);
+        assert!(!sock_overlap_state.manifest_dir_symlink_free);
+
+        // 4f. `manifest_dir` behind a symlinked parent.
+        let parent_sym_root = root.join("parent_sym");
+        let parent_sym_priv = parent_sym_root.join("priv");
+        fs::create_dir_all(&parent_sym_priv).unwrap();
+        let real_parent = parent_sym_root.join("real_parent");
+        fs::create_dir_all(real_parent.join("manifest")).unwrap();
+        let sym_parent = parent_sym_root.join("sym_parent");
+        symlink(&real_parent, &sym_parent).unwrap();
+        let mut parent_sym_cfg = base_test_config(&parent_sym_root);
+        parent_sym_cfg.manifest_dir = sym_parent.join("manifest");
+        fs::create_dir_all(&parent_sym_cfg.out_dir).unwrap();
+        let parent_sym_state = ObserverState::new(&parent_sym_cfg, parent_sym_priv);
+        assert!(!parent_sym_state.manifest_dir_symlink_free);
+
+        // 6. `is_tree_symlink_and_git_free` entry limit check (3 files: false for 2, true for 3).
+        let bound_dir = root.join("bound_dir");
+        fs::create_dir_all(&bound_dir).unwrap();
+        fs::write(bound_dir.join("a"), b"1").unwrap();
+        fs::write(bound_dir.join("b"), b"2").unwrap();
+        fs::write(bound_dir.join("c"), b"3").unwrap();
+        assert!(!is_tree_symlink_and_git_free(&bound_dir, 2));
+        assert!(is_tree_symlink_and_git_free(&bound_dir, 3));
+    }
+
+    #[test]
+    fn path_is_strictly_beneath_clean_handles_edge_cases() {
+        let root = Path::new("/tmp/out");
+        assert!(path_is_strictly_beneath_clean(
+            root,
+            root,
+            Path::new("conftest.c")
+        ));
+        assert!(path_is_strictly_beneath_clean(
+            root,
+            Path::new("/tmp/out/sub"),
+            Path::new(".")
+        ));
+        assert!(path_is_strictly_beneath_clean(
+            root,
+            Path::new("/"),
+            Path::new("/tmp/out/a/b.o")
+        ));
+        assert!(path_is_strictly_beneath_clean(
+            root,
+            Path::new("/"),
+            Path::new("/tmp/out//a")
+        ));
+
+        assert!(!path_is_strictly_beneath_clean(root, root, Path::new("")));
+        assert!(!path_is_strictly_beneath_clean(root, root, Path::new(".")));
+        assert!(!path_is_strictly_beneath_clean(
+            root,
+            root,
+            Path::new("./.")
+        ));
+        assert!(!path_is_strictly_beneath_clean(
+            root,
+            Path::new("/tmp/out/."),
+            Path::new(".")
+        ));
+        assert!(!path_is_strictly_beneath_clean(
+            root,
+            Path::new("/"),
+            Path::new("/tmp/out")
+        ));
+        assert!(!path_is_strictly_beneath_clean(
+            root,
+            Path::new("/"),
+            Path::new("/tmp/out/")
+        ));
+        assert!(!path_is_strictly_beneath_clean(
+            root,
+            Path::new("/"),
+            Path::new("/tmp/out/.")
+        ));
+        assert!(!path_is_strictly_beneath_clean(
+            root,
+            Path::new("/"),
+            Path::new("/tmp/out2/foo")
+        ));
+        assert!(!path_is_strictly_beneath_clean(
+            root,
+            root,
+            Path::new("../escape")
+        ));
+        assert!(!path_is_strictly_beneath_clean(
+            root,
+            root,
+            Path::new("sub/.git/HEAD")
+        ));
+        assert!(!path_is_strictly_beneath_clean(
+            root,
+            Path::new("/tmp/out/.git"),
+            Path::new("HEAD")
+        ));
+        assert!(!path_is_strictly_beneath_clean(
+            Path::new("/"),
+            Path::new("/"),
+            Path::new("tmp/out/foo")
+        ));
+    }
+
+    #[test]
+    fn is_fast_root_safe_rejects_outer_path_and_special_overlaps() {
+        let outer = vec![PathBuf::from("/usr/bin")];
+        assert!(!is_fast_root_safe(Path::new("/"), &outer));
+        assert!(!is_fast_root_safe(Path::new("/dev"), &outer));
+        assert!(!is_fast_root_safe(Path::new("/etc"), &outer));
+        assert!(!is_fast_root_safe(Path::new("/usr/bin"), &outer));
+        assert!(!is_fast_root_safe(Path::new("/usr/bin/sub"), &outer));
+        assert!(!is_fast_root_safe(Path::new("/usr"), &outer));
+        assert!(is_fast_root_safe(Path::new("/tmp/out"), &outer));
+
+        // Verify `observe_path_op_with_tty_ctx` with `AccessKind::Mutation` strictly beneath
+        // `manifest_dir` still disqualifies, while the same under `out_dir` succeeds.
+        let td = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        let root = fs::canonicalize(td.path()).unwrap();
+        let priv_tmp = root.join("priv");
+        fs::create_dir_all(&priv_tmp).unwrap();
+        let cfg = base_test_config(&root);
+        fs::create_dir_all(&cfg.manifest_dir).unwrap();
+        fs::create_dir_all(&cfg.out_dir).unwrap();
+
+        let mut out_state = ObserverState::new(&cfg, priv_tmp.clone());
+        assert!(out_state.out_dir_symlink_free);
+        assert!(out_state.out_dir_fast_root_safe);
+        assert!(out_state.manifest_dir_symlink_free);
+        assert!(out_state.manifest_dir_fast_root_safe);
+        assert_eq!(
+            out_state.observe_path_op_with_tty_ctx(
+                1,
+                1,
+                &cfg.out_dir,
+                Path::new("generated.c"),
+                AccessKind::Mutation {
+                    follow_symlinks: true,
+                },
+                TtyPathContext::OpenWriteOrCreate,
+                false,
+            ),
+            SyscallReply::Continue
+        );
+        assert!(!out_state.is_disqualified());
+
+        let mut manifest_state = ObserverState::new(&cfg, priv_tmp);
+        assert!(manifest_state.manifest_dir_symlink_free);
+        assert!(manifest_state.manifest_dir_fast_root_safe);
+        assert_eq!(
+            manifest_state.observe_path_op_with_tty_ctx(
+                1,
+                1,
+                &cfg.manifest_dir,
+                Path::new("dirty.c"),
+                AccessKind::Mutation {
+                    follow_symlinks: true,
+                },
+                TtyPathContext::OpenWriteOrCreate,
+                false,
+            ),
+            SyscallReply::Continue
+        );
+        assert!(matches!(
+            manifest_state.disqualified,
+            Some(DisqualificationReason::SideEffectOutsideOutDir(_))
+        ));
+    }
+
+    #[test]
+    fn volatile_proc_telemetry_files_are_exempt_from_external_deps() {
+        let td = tempfile::tempdir().unwrap();
+        let root = td.path();
+        let priv_tmp = root.join("private_tmp");
+        fs::create_dir_all(&priv_tmp).unwrap();
+        let cfg = base_test_config(root);
+
+        let mut state = ObserverState::new(&cfg, priv_tmp.clone());
+        for p in [
+            "/proc/meminfo",
+            "/proc/stat",
+            "/proc/loadavg",
+            "/proc/uptime",
+        ] {
+            let reply = state.observe_path_op(
+                100,
+                100,
+                Path::new("/"),
+                Path::new(p),
+                AccessKind::ReadOrStat {
+                    follow_symlinks: true,
+                },
+                false,
+                false,
+            );
+            assert_eq!(reply, SyscallReply::Continue);
+        }
+        let (outcome, _) = state.finish(0);
+        assert!(
+            matches!(
+                outcome,
+                ObservedOutcome::Qualified {
+                    tier: ObservedTier::Tier1Portable,
+                    ref external_deps,
+                } if external_deps.is_empty()
+            ),
+            "volatile /proc telemetry files must be exempt, got {outcome:?}"
+        );
+
+        let mut non_exempt_state = ObserverState::new(&cfg, priv_tmp);
+        let reply = non_exempt_state.observe_path_op(
+            100,
+            100,
+            Path::new("/"),
+            Path::new("/proc/filesystems"),
+            AccessKind::ReadOrStat {
+                follow_symlinks: true,
+            },
+            false,
+            false,
+        );
+        assert_eq!(reply, SyscallReply::Continue);
+        let (non_exempt_outcome, _) = non_exempt_state.finish(0);
+        assert!(
+            matches!(
+                non_exempt_outcome,
+                ObservedOutcome::Qualified {
+                    tier: ObservedTier::Tier2Observed,
+                    ref external_deps,
+                } if external_deps.iter().any(|obs| matches!(
+                    obs,
+                    RawExternalObs::FileExists {
+                        spec: ObservedPathSpec::Absolute(p),
+                        ..
+                    } | RawExternalObs::PathMissing {
+                        spec: ObservedPathSpec::Absolute(p),
+                        ..
+                    } if p == Path::new("/proc/filesystems")
+                ))
+            ),
+            "non-exempt /proc/filesystems must still be recorded, got {non_exempt_outcome:?}"
+        );
+    }
+
+    fn write_dummy_elf_exe(path: &Path) {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(path, b"\x7fELF\x02\x01\x01\x00").unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn failed_git_probe_allowed_when_enabled_handles_path_misses_and_exits_nonzero() {
+        let td = tempfile::tempdir().unwrap();
+        let root = td.path();
+        let priv_tmp = root.join("private_tmp");
+        let mut cfg = base_test_config(root);
+        cfg.allow_tier2 = false;
+        cfg.allow_failed_git_probe = true;
+        fs::create_dir_all(&cfg.manifest_dir).unwrap();
+        fs::create_dir_all(&cfg.out_dir).unwrap();
+        fs::create_dir_all(&priv_tmp).unwrap();
+
+        let bin_dir = root.join("bin_dir");
+        let git_bin = bin_dir.join("git");
+        write_dummy_elf_exe(&git_bin);
+        let missing_git = root.join("missing_dir/git");
+
+        let mut state = ObserverState::new(&cfg, priv_tmp);
+        let git_tgid = 200;
+
+        // Missing $PATH probe on git_tgid is ignored without polluting external_deps.
+        state.observe_exec(
+            git_tgid,
+            git_tgid,
+            Path::new("/"),
+            &missing_git,
+            Some(&cfg.manifest_dir),
+            None,
+        );
+        assert!(!state.is_disqualified());
+        assert!(state.pending_failed_git_tgids.is_empty());
+
+        // Real ELF git executable marks git_tgid pending.
+        state.observe_exec(
+            git_tgid,
+            git_tgid,
+            Path::new("/"),
+            &git_bin,
+            Some(&cfg.manifest_dir),
+            None,
+        );
+        assert!(!state.is_disqualified());
+        assert!(state.pending_failed_git_tgids.contains(&git_tgid));
+
+        // Fast path must return None while a pending git probe exists.
+        assert!(
+            state
+                .try_fast_observe_path_op(
+                    git_tgid,
+                    &cfg.manifest_dir,
+                    Path::new("Cargo.toml"),
+                    AccessKind::ReadOrStat {
+                        follow_symlinks: true,
+                    },
+                    false,
+                )
+                .is_none()
+        );
+
+        // ReadOrStat probes on missing .git paths (manifest, nested HEAD, parent) and /etc/gitconfig
+        // stay allowed and do not pollute external_deps.
+        let parent_dir = cfg.manifest_dir.parent().unwrap().to_path_buf();
+        for probe_path in [
+            cfg.manifest_dir.join(".git"),
+            cfg.manifest_dir.join(".git/HEAD"),
+            parent_dir.join(".git"),
+            PathBuf::from("/etc/gitconfig"),
+        ] {
+            let reply = state.observe_path_op(
+                git_tgid,
+                git_tgid,
+                Path::new("/"),
+                &probe_path,
+                AccessKind::ReadOrStat {
+                    follow_symlinks: true,
+                },
+                false,
+                false,
+            );
+            assert_eq!(reply, SyscallReply::Continue);
+            assert!(!state.is_disqualified(), "unexpected disq on {probe_path:?}");
+        }
+
+        // `openat("/dev/null", O_RDWR)` (Mutation) is allowed without polluting external_deps.
+        let reply = state.observe_path_op(
+            git_tgid,
+            git_tgid,
+            Path::new("/"),
+            Path::new("/dev/null"),
+            AccessKind::Mutation {
+                follow_symlinks: true,
+            },
+            false,
+            false,
+        );
+        assert_eq!(reply, SyscallReply::Continue);
+        assert!(!state.is_disqualified(), "unexpected disq on /dev/null Mutation");
+
+        state.observe_process_exit(git_tgid, 128);
+        assert!(state.pending_failed_git_tgids.is_empty());
+
+        let (outcome, _stats) = state.finish(0);
+        match outcome {
+            ObservedOutcome::Qualified {
+                tier,
+                external_deps,
+            } => {
+                assert_eq!(tier, ObservedTier::Tier1Portable);
+                assert!(
+                    external_deps.is_empty(),
+                    "expected empty external_deps, got {external_deps:?}"
+                );
+            }
+            other => panic!("expected Tier1Portable, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn failed_git_probe_disqualifies_on_exit_zero_missing_exit_existing_dot_git_mutation_shebang_or_symlink() {
+        // 1. exit_code == 0 disqualifies.
+        {
+            let td = tempfile::tempdir().unwrap();
+            let root = td.path();
+            let priv_tmp = root.join("private_tmp");
+            let mut cfg = base_test_config(root);
+            cfg.allow_failed_git_probe = true;
+            fs::create_dir_all(&cfg.manifest_dir).unwrap();
+            fs::create_dir_all(&cfg.out_dir).unwrap();
+            fs::create_dir_all(&priv_tmp).unwrap();
+            let git_bin = root.join("bin/git");
+            write_dummy_elf_exe(&git_bin);
+
+            let mut state = ObserverState::new(&cfg, priv_tmp);
+            state.observe_exec(201, 201, Path::new("/"), &git_bin, Some(&cfg.manifest_dir), None);
+            state.observe_process_exit(201, 0);
+            assert!(matches!(
+                state.finish(0).0,
+                ObservedOutcome::Disqualified(DisqualificationReason::VcsOrNestedCargo(_))
+            ));
+        }
+
+        // 2. Missing exit before finish() disqualifies.
+        {
+            let td = tempfile::tempdir().unwrap();
+            let root = td.path();
+            let priv_tmp = root.join("private_tmp");
+            let mut cfg = base_test_config(root);
+            cfg.allow_failed_git_probe = true;
+            fs::create_dir_all(&cfg.manifest_dir).unwrap();
+            fs::create_dir_all(&cfg.out_dir).unwrap();
+            fs::create_dir_all(&priv_tmp).unwrap();
+            let git_bin = root.join("bin/git");
+            write_dummy_elf_exe(&git_bin);
+
+            let mut state = ObserverState::new(&cfg, priv_tmp);
+            state.observe_exec(202, 202, Path::new("/"), &git_bin, Some(&cfg.manifest_dir), None);
+            assert!(matches!(
+                state.finish(0).0,
+                ObservedOutcome::Disqualified(DisqualificationReason::VcsOrNestedCargo(_))
+            ));
+        }
+
+        // 3a. Existing .git directory in manifest_dir disqualifies on exec.
+        {
+            let td = tempfile::tempdir().unwrap();
+            let root = td.path();
+            let priv_tmp = root.join("private_tmp");
+            let mut cfg = base_test_config(root);
+            cfg.allow_failed_git_probe = true;
+            fs::create_dir_all(cfg.manifest_dir.join(".git")).unwrap();
+            fs::create_dir_all(&cfg.out_dir).unwrap();
+            fs::create_dir_all(&priv_tmp).unwrap();
+            let git_bin = root.join("bin/git");
+            write_dummy_elf_exe(&git_bin);
+
+            let mut state = ObserverState::new(&cfg, priv_tmp);
+            state.observe_exec(203, 203, Path::new("/"), &git_bin, Some(&cfg.manifest_dir), None);
+            assert!(matches!(
+                state.finish(0).0,
+                ObservedOutcome::Disqualified(DisqualificationReason::VcsOrNestedCargo(_))
+            ));
+        }
+
+        // 3b. Existing .git regular file in ancestor disqualifies on exec.
+        {
+            let td = tempfile::tempdir().unwrap();
+            let root = td.path();
+            let priv_tmp = root.join("private_tmp");
+            let mut cfg = base_test_config(root);
+            cfg.allow_failed_git_probe = true;
+            fs::create_dir_all(&cfg.manifest_dir).unwrap();
+            fs::create_dir_all(&cfg.out_dir).unwrap();
+            fs::create_dir_all(&priv_tmp).unwrap();
+            fs::write(root.join(".git"), b"gitdir: /somewhere\n").unwrap();
+            let git_bin = root.join("bin/git");
+            write_dummy_elf_exe(&git_bin);
+
+            let mut state = ObserverState::new(&cfg, priv_tmp);
+            state.observe_exec(204, 204, Path::new("/"), &git_bin, Some(&cfg.manifest_dir), None);
+            assert!(matches!(
+                state.finish(0).0,
+                ObservedOutcome::Disqualified(DisqualificationReason::VcsOrNestedCargo(_))
+            ));
+        }
+
+        // 3c. Existing .git file probed while pending disqualifies.
+        {
+            let td = tempfile::tempdir().unwrap();
+            let root = td.path();
+            let priv_tmp = root.join("private_tmp");
+            let mut cfg = base_test_config(root);
+            cfg.allow_failed_git_probe = true;
+            fs::create_dir_all(&cfg.manifest_dir).unwrap();
+            fs::create_dir_all(&cfg.out_dir).unwrap();
+            fs::create_dir_all(&priv_tmp).unwrap();
+            let other_git = root.join("other/.git");
+            fs::create_dir_all(other_git.parent().unwrap()).unwrap();
+            fs::write(&other_git, b"gitdir: /x\n").unwrap();
+            let git_bin = root.join("bin/git");
+            write_dummy_elf_exe(&git_bin);
+
+            let mut state = ObserverState::new(&cfg, priv_tmp);
+            state.observe_exec(205, 205, Path::new("/"), &git_bin, Some(&cfg.manifest_dir), None);
+            state.observe_path_op(
+                205,
+                205,
+                Path::new("/"),
+                &other_git,
+                AccessKind::ReadOrStat {
+                    follow_symlinks: true,
+                },
+                false,
+                false,
+            );
+            state.observe_process_exit(205, 128);
+            assert!(matches!(
+                state.finish(0).0,
+                ObservedOutcome::Disqualified(DisqualificationReason::VcsOrNestedCargo(_))
+            ));
+        }
+
+        // 4. Mutation in out_dir while pending disqualifies.
+        {
+            let td = tempfile::tempdir().unwrap();
+            let root = td.path();
+            let priv_tmp = root.join("private_tmp");
+            let mut cfg = base_test_config(root);
+            cfg.allow_failed_git_probe = true;
+            fs::create_dir_all(&cfg.manifest_dir).unwrap();
+            fs::create_dir_all(&cfg.out_dir).unwrap();
+            fs::create_dir_all(&priv_tmp).unwrap();
+            let git_bin = root.join("bin/git");
+            write_dummy_elf_exe(&git_bin);
+
+            let mut state = ObserverState::new(&cfg, priv_tmp);
+            state.observe_exec(206, 206, Path::new("/"), &git_bin, Some(&cfg.manifest_dir), None);
+            state.observe_path_op(
+                206,
+                206,
+                &cfg.out_dir,
+                Path::new("touched.txt"),
+                AccessKind::Mutation {
+                    follow_symlinks: true,
+                },
+                false,
+                false,
+            );
+            state.observe_process_exit(206, 128);
+            assert!(matches!(
+                state.finish(0).0,
+                ObservedOutcome::Disqualified(DisqualificationReason::VcsOrNestedCargo(_))
+            ));
+        }
+
+        // 4b. Mutation via symlink to non-/dev/null and restricted_openat2_resolve /dev/null disqualify.
+        {
+            let td = tempfile::tempdir().unwrap();
+            let root = td.path();
+            let priv_tmp = root.join("private_tmp");
+            let mut cfg = base_test_config(root);
+            cfg.allow_failed_git_probe = true;
+            fs::create_dir_all(&cfg.manifest_dir).unwrap();
+            fs::create_dir_all(&cfg.out_dir).unwrap();
+            fs::create_dir_all(&priv_tmp).unwrap();
+            let git_bin = root.join("bin/git");
+            write_dummy_elf_exe(&git_bin);
+            let real_target = cfg.out_dir.join("real.txt");
+            fs::write(&real_target, b"x").unwrap();
+            let sym_null = cfg.out_dir.join("fake_null");
+            std::os::unix::fs::symlink(&real_target, &sym_null).unwrap();
+
+            let mut state = ObserverState::new(&cfg, priv_tmp.clone());
+            state.observe_exec(2061, 2061, Path::new("/"), &git_bin, Some(&cfg.manifest_dir), None);
+            state.observe_path_op(
+                2061,
+                2061,
+                Path::new("/"),
+                &sym_null,
+                AccessKind::Mutation {
+                    follow_symlinks: true,
+                },
+                false,
+                false,
+            );
+            state.observe_process_exit(2061, 128);
+            assert!(matches!(
+                state.finish(0).0,
+                ObservedOutcome::Disqualified(DisqualificationReason::VcsOrNestedCargo(_))
+            ));
+
+            let mut state_openat2 = ObserverState::new(&cfg, priv_tmp.clone());
+            state_openat2.observe_exec(2062, 2062, Path::new("/"), &git_bin, Some(&cfg.manifest_dir), None);
+            state_openat2.observe_path_op(
+                2062,
+                2062,
+                Path::new("/"),
+                Path::new("/dev/null"),
+                AccessKind::Mutation {
+                    follow_symlinks: true,
+                },
+                false,
+                true,
+            );
+            state_openat2.observe_process_exit(2062, 128);
+            assert!(matches!(
+                state_openat2.finish(0).0,
+                ObservedOutcome::Disqualified(DisqualificationReason::VcsOrNestedCargo(_))
+            ));
+
+            let mut state_dir = ObserverState::new(&cfg, priv_tmp);
+            state_dir.observe_exec(2063, 2063, Path::new("/"), &git_bin, Some(&cfg.manifest_dir), None);
+            state_dir.observe_path_op(
+                2063,
+                2063,
+                Path::new("/"),
+                &cfg.manifest_dir,
+                AccessKind::DirListing,
+                false,
+                false,
+            );
+            state_dir.observe_process_exit(2063, 128);
+            assert!(matches!(
+                state_dir.finish(0).0,
+                ObservedOutcome::Disqualified(DisqualificationReason::VcsOrNestedCargo(_))
+            ));
+        }
+
+        // 5. `#!` wrapper script named `git` disqualifies.
+        {
+            let td = tempfile::tempdir().unwrap();
+            let root = td.path();
+            let priv_tmp = root.join("private_tmp");
+            let mut cfg = base_test_config(root);
+            cfg.allow_failed_git_probe = true;
+            fs::create_dir_all(&cfg.manifest_dir).unwrap();
+            fs::create_dir_all(&cfg.out_dir).unwrap();
+            fs::create_dir_all(&priv_tmp).unwrap();
+            let git_script = root.join("bin/git");
+            fs::create_dir_all(git_script.parent().unwrap()).unwrap();
+            fs::write(&git_script, b"#!/bin/sh\nexit 1\n").unwrap();
+            fs::set_permissions(&git_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let mut state = ObserverState::new(&cfg, priv_tmp);
+            state.observe_exec(207, 207, Path::new("/"), &git_script, Some(&cfg.manifest_dir), None);
+            assert!(matches!(
+                state.finish(0).0,
+                ObservedOutcome::Disqualified(DisqualificationReason::VcsOrNestedCargo(_))
+            ));
+        }
+
+        // 6. Symlink `git -> fake_tool` disqualifies.
+        {
+            let td = tempfile::tempdir().unwrap();
+            let root = td.path();
+            let priv_tmp = root.join("private_tmp");
+            let mut cfg = base_test_config(root);
+            cfg.allow_failed_git_probe = true;
+            fs::create_dir_all(&cfg.manifest_dir).unwrap();
+            fs::create_dir_all(&cfg.out_dir).unwrap();
+            fs::create_dir_all(&priv_tmp).unwrap();
+            let fake_tool = root.join("bin/fake_tool");
+            write_dummy_elf_exe(&fake_tool);
+            let git_link = root.join("bin/git");
+            symlink(&fake_tool, &git_link).unwrap();
+
+            let mut state = ObserverState::new(&cfg, priv_tmp);
+            state.observe_exec(208, 208, Path::new("/"), &git_link, Some(&cfg.manifest_dir), None);
+            assert!(matches!(
+                state.finish(0).0,
+                ObservedOutcome::Disqualified(DisqualificationReason::VcsOrNestedCargo(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn failed_git_probe_disabled_by_default_still_disqualifies() {
+        let td = tempfile::tempdir().unwrap();
+        let root = td.path();
+        let priv_tmp = root.join("private_tmp");
+        let cfg = base_test_config(root);
+        assert!(!cfg.allow_failed_git_probe);
+        fs::create_dir_all(&cfg.manifest_dir).unwrap();
+        fs::create_dir_all(&cfg.out_dir).unwrap();
+        fs::create_dir_all(&priv_tmp).unwrap();
+        let git_bin = root.join("bin/git");
+        write_dummy_elf_exe(&git_bin);
+
+        let mut state = ObserverState::new(&cfg, priv_tmp);
+        state.observe_exec(
+            209,
+            209,
+            Path::new("/"),
+            &git_bin,
+            Some(&cfg.manifest_dir),
+            None,
+        );
+        assert!(matches!(
+            state.finish(0).0,
+            ObservedOutcome::Disqualified(DisqualificationReason::VcsOrNestedCargo(_))
+        ));
     }
 }

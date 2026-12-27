@@ -46,7 +46,7 @@ pub(crate) const MAX_EMIT_DIR_TOTAL_BYTES: u64 = 4 * 1024 * 1024 * 1024; // 4 Gi
 pub(crate) const DTLTO_IPC_READ_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const DTLTO_IPC_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const MAX_DTLTO_IPC_REQUEST_BYTES: usize = 8 * 1024 * 1024;
-pub(crate) const MAX_DTLTO_IPC_ACCEPTS_PER_JOB: usize = 6;
+pub(crate) const MAX_DTLTO_IPC_ACCEPTS_PER_JOB: usize = 8;
 pub(crate) const MAX_DIST_FILE_JSON_BYTES: usize = 64 * 1024 * 1024;
 const DTLTO_MATERIALIZE_CONCURRENCY: usize = 32;
 const DTLTO_RESULT_CHANNEL_CAP: usize = 64;
@@ -177,6 +177,7 @@ pub enum ExecutionOutcome {
         inline_outputs: Vec<InlineBlob>,
         dtlto_fallback: bool,
         dtlto_telemetry: Option<crate::proto::DtltoJobTelemetry>,
+        fast_rmeta_mismatch: bool,
     },
     ShardCompleted {
         all_cgu_names: Vec<String>,
@@ -196,6 +197,7 @@ pub struct PipelinedMetadataEmit {
     pub metadata: OutputFile,
     pub json_artifact_line: Vec<u8>,
     pub inline_blob: Option<InlineBlob>,
+    pub defer_slot_release: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -790,6 +792,7 @@ pub struct ExecutionContext {
     pub dtlto_config: Option<DtltoLinkLeaderConfig>,
     pub real_ws_manifest_root: Option<String>,
     pub post_link_bg_tx: Option<tokio::sync::oneshot::Sender<Box<dyn FnOnce() + Send>>>,
+    pub fast_rmeta: Option<crate::worker::fast_rmeta::FastRmetaJobConfig>,
 }
 
 #[derive(Debug)]
@@ -819,27 +822,37 @@ pub(crate) struct SlotReclaimTracker {
     stable_ticks: u32,
     stable_min_idle: u32,
     required_stable_ticks: u32,
+    arm_min_in_use: u32,
 }
 
 impl SlotReclaimTracker {
+    #[cfg(test)]
     pub(crate) fn new(required_stable_ticks: u32) -> Self {
+        Self::new_with_arm_threshold(required_stable_ticks, 2)
+    }
+
+    pub(crate) fn new_with_arm_threshold(
+        required_stable_ticks: u32,
+        arm_min_in_use: u32,
+    ) -> Self {
         Self {
             armed: false,
             stable_ticks: 0,
             stable_min_idle: 0,
             required_stable_ticks: required_stable_ticks.max(1),
+            arm_min_in_use: arm_min_in_use.max(2),
         }
     }
 
     /// Uses `in_use = current_capacity.saturating_sub(idle_tokens)` (safe against adversarial
     /// sandbox writes making `idle_tokens > current_capacity`).
-    /// Arms once `in_use >= 2`. Once armed, after `required_stable_ticks` consecutive ticks with
-    /// `idle_tokens > 0`, returns `stable_min_idle.min(current_capacity.saturating_sub(1))` and
-    /// resets the window.
+    /// Arms once `in_use >= self.arm_min_in_use`. Once armed, after `required_stable_ticks`
+    /// consecutive ticks with `idle_tokens > 0`, returns
+    /// `stable_min_idle.min(current_capacity.saturating_sub(1))` and resets the window.
     pub(crate) fn observe(&mut self, current_capacity: u32, idle_tokens: u32) -> u32 {
         let in_use = current_capacity.saturating_sub(idle_tokens);
         if !self.armed {
-            if in_use >= 2 {
+            if in_use >= self.arm_min_in_use {
                 self.armed = true;
             } else {
                 return 0;
@@ -866,6 +879,26 @@ impl SlotReclaimTracker {
         } else {
             0
         }
+    }
+}
+
+pub(crate) fn slot_reclaim_arm_min_in_use(
+    current_held_slots: u32,
+    parallel_frontend_threads: u32,
+    pipelined_rmeta_expected: bool,
+) -> u32 {
+    if parallel_frontend_threads >= 2 {
+        if current_held_slots > parallel_frontend_threads {
+            parallel_frontend_threads.saturating_add(1)
+        } else if pipelined_rmeta_expected {
+            2
+        } else {
+            // Cannot distinguish -Z threads=P frontend from codegen when slots <= P without .rmeta;
+            // keep threshold > current_held_slots so tracker never arms prematurely.
+            parallel_frontend_threads.saturating_add(1)
+        }
+    } else {
+        2
     }
 }
 
@@ -1816,6 +1849,14 @@ impl ProcessGroupGuard {
         }
     }
 
+    fn new_stderr_only(pid: Option<u32>, stderr_abort: tokio::task::AbortHandle) -> Self {
+        Self {
+            pid,
+            stdout_abort: None,
+            stderr_abort: Some(stderr_abort),
+        }
+    }
+
     fn disarm_process(&mut self) {
         self.pid = None;
     }
@@ -2130,6 +2171,11 @@ struct DtltoHostStageContext {
 #[derive(Debug, Clone, Default)]
 struct DtltoPhaseTelemetry {
     stage_ms: u64,
+    stage_breakdown: String,
+    stage_breakdown_max_ms: u64,
+    thin_link_ms: u64,
+    thin_link_backend: String,
+    thin_link_stats_tag: String,
     parse_dist_ms: u64,
     s3_upload_ms: u64,
     materialize_ms: u64,
@@ -2174,6 +2220,7 @@ struct DtltoAbortState {
     /// `CleanupForFallback`, `Distribute` error, or transparent DTLTO retry.
     tier1_dwo_rels: std::sync::Mutex<Vec<PathBuf>>,
     staged_bc_digests: std::sync::Mutex<HashMap<String, (String, u64)>>,
+    thin_link_fallback_used: std::sync::atomic::AtomicBool,
     telemetry: std::sync::Mutex<DtltoPhaseTelemetry>,
 }
 
@@ -2385,13 +2432,115 @@ pub(crate) fn compute_confined_canonical_thinlto_index_digest(
 
 type ParallelSlot<T> = std::sync::Mutex<Option<Result<T, String>>>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum DistInputRoot {
+    Dtlto,
+    Emit,
+}
+
+struct DistUniqueInput {
+    root: DistInputRoot,
+    rel_path: PathBuf,
+    is_index: bool,
+}
+
 struct ParsedDistJobPaths {
-    primary_rel: PathBuf,
+    primary_id: usize,
     primary_bc_name: String,
-    idx_root: PathBuf,
-    idx_rel: PathBuf,
-    imp_rels: Vec<(PathBuf, String)>,
+    idx_id: usize,
+    imp_ids: Vec<(usize, String)>,
     dwo_file_name: String,
+}
+
+struct TrackedEmitGuard<'a> {
+    target: &'a std::sync::Mutex<HashSet<PathBuf>>,
+    pending: Vec<PathBuf>,
+}
+
+impl Drop for TrackedEmitGuard<'_> {
+    fn drop(&mut self) {
+        if !self.pending.is_empty() {
+            let mut guard = self.target.lock().unwrap_or_else(|e| e.into_inner());
+            guard.extend(self.pending.drain(..));
+        }
+    }
+}
+
+/// Resolves or hashes one confined DTLTO input. When `is_index` is `true` and the
+/// file fits within `MAX_CANONICAL_INDEX_BC_BYTES`, reads the file ONCE to compute
+/// both the raw BLAKE3 digest and the canonical ThinLTO index digest from the same
+/// buffer; otherwise preserves exact streaming size-cap error, `precomputed_bc_digests`
+/// reuse, and fail-open empty canonical digest semantics.
+fn resolve_or_hash_dtlto_input_with_canonical(
+    root_dir: &Path,
+    rel_path: &Path,
+    dtlto_dir: &Path,
+    precomputed_bc_digests: &HashMap<String, (String, u64)>,
+    is_index: bool,
+) -> Result<(String, u64, Option<String>), String> {
+    if !is_index {
+        let (digest, size_bytes) = resolve_or_hash_confined_dtlto_input(
+            root_dir,
+            rel_path,
+            dtlto_dir,
+            precomputed_bc_digests,
+        )?;
+        return Ok((digest, size_bytes, None));
+    }
+
+    let mut file = safe_fs::open_confined_regular_file(root_dir, rel_path).map_err(|e| {
+        format!(
+            "failed opening confined DTLTO input {}: {e}",
+            rel_path.display()
+        )
+    })?;
+    let meta_len = file
+        .metadata()
+        .map_err(|e| {
+            format!(
+                "failed stat on confined DTLTO input {}: {e}",
+                rel_path.display()
+            )
+        })?
+        .len();
+    if meta_len > crate::dtlto_validate::MAX_DTLTO_SINGLE_INPUT_BYTES {
+        return Err(format!(
+            "DTLTO input {} size ({meta_len}) exceeds cap ({})",
+            rel_path.display(),
+            crate::dtlto_validate::MAX_DTLTO_SINGLE_INPUT_BYTES
+        ));
+    }
+
+    if meta_len <= crate::thinlto_index_hash::MAX_CANONICAL_INDEX_BC_BYTES as u64
+        && let Ok(bytes) = safe_fs::read_opened_file_bounded(
+            &mut file,
+            crate::thinlto_index_hash::MAX_CANONICAL_INDEX_BC_BYTES,
+        )
+    {
+        let size_bytes = bytes.len() as u64;
+        let canon = crate::thinlto_index_hash::compute_canonical_thinlto_index_digest(&bytes)
+            .unwrap_or_default();
+        let raw_digest = if root_dir == dtlto_dir
+            && rel_path.components().count() == 1
+            && let Some(file_name) = rel_path.to_str()
+            && let Some((digest, expected_size)) = precomputed_bc_digests.get(file_name)
+            && crate::dtlto_validate::is_valid_blake3_hex(digest)
+            && *expected_size == size_bytes
+        {
+            digest.clone()
+        } else {
+            blake3::hash(&bytes).to_hex().to_string()
+        };
+        return Ok((raw_digest, size_bytes, Some(canon)));
+    }
+
+    let (digest, size_bytes) = resolve_or_hash_confined_dtlto_input(
+        root_dir,
+        rel_path,
+        dtlto_dir,
+        precomputed_bc_digests,
+    )?;
+    Ok((digest, size_bytes, Some(String::new())))
 }
 
 fn resolve_or_hash_confined_dtlto_input(
@@ -2441,14 +2590,16 @@ fn parse_and_validate_dist_file(
     split_dwarf: Option<&DtltoSplitDwarfConfig>,
     precomputed_bc_digests: &HashMap<String, (String, u64)>,
 ) -> Result<ParsedDistFile, String> {
+    let mut tracked_guard = TrackedEmitGuard {
+        target: tracked_emit_intermediates,
+        pending: Vec::new(),
+    };
+
     let raw_path = Path::new(dist_file_path);
     let (dist_root, dist_rel) = if let Some(rel) =
         safe_fs::resolve_rel_under_root(emit_dir, "/__shardc__/emit", raw_path)
     {
-        tracked_emit_intermediates
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(rel.clone());
+        tracked_guard.pending.push(rel.clone());
         (emit_dir, rel)
     } else if let Some(rel) = safe_fs::resolve_rel_under_root(
         dtlto_dir,
@@ -2499,9 +2650,33 @@ fn parse_and_validate_dist_file(
     let mut job_out_rels = Vec::with_capacity(dist.jobs.len());
     let mut seen_dwo_rels: HashSet<String> = HashSet::new();
     let mut job_dwo_rel_paths: Vec<Option<String>> = Vec::with_capacity(dist.jobs.len());
-    let mut unique_inputs: Vec<(PathBuf, PathBuf)> = Vec::new();
-    let mut seen_inputs: HashSet<(PathBuf, PathBuf)> = HashSet::new();
-    let mut seen_indexes: HashSet<(PathBuf, PathBuf)> = HashSet::new();
+    let mut unique_inputs: Vec<DistUniqueInput> = Vec::new();
+    let mut input_ids: HashMap<(DistInputRoot, PathBuf), usize> = HashMap::new();
+    let mut dtlto_path_cache: HashMap<&str, (usize, String)> = HashMap::new();
+
+    let mut intern_input = |root: DistInputRoot, rel: PathBuf, is_index: bool| -> usize {
+        use std::collections::hash_map::Entry;
+        match input_ids.entry((root, rel)) {
+            Entry::Occupied(entry) => {
+                let id = *entry.get();
+                if is_index {
+                    unique_inputs[id].is_index = true;
+                }
+                id
+            }
+            Entry::Vacant(entry) => {
+                let id = unique_inputs.len();
+                let rel_path = entry.key().1.clone();
+                unique_inputs.push(DistUniqueInput {
+                    root,
+                    rel_path,
+                    is_index,
+                });
+                entry.insert(id);
+                id
+            }
+        }
+    };
 
     for (idx, job) in dist.jobs.iter().enumerate() {
         let (primary, idx_path, out_path) = parse_single_dtlto_job_args(&job.args)?;
@@ -2516,10 +2691,7 @@ fn parse_and_validate_dist_file(
                 .ok_or_else(|| {
                     format!("DTLTO job {idx} output {out_path:?} escapes emit_dir")
                 })?;
-        tracked_emit_intermediates
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(out_rel.clone());
+        tracked_guard.pending.push(out_rel.clone());
         job_out_rels.push(out_rel);
 
         if job.inputs.len() < 2 || job.inputs[0] != primary || job.inputs[1] != idx_path {
@@ -2535,23 +2707,31 @@ fn parse_and_validate_dist_file(
             ));
         }
 
-        let primary_rel = safe_fs::resolve_rel_under_root(
-            dtlto_dir,
-            crate::dtlto_validate::DTLTO_CANONICAL_DIR,
-            Path::new(primary),
-        )
-        .ok_or_else(|| {
-            format!("DTLTO job {idx} primary {primary:?} must reside under /__shardc__/dtlto")
-        })?;
-        if primary_rel.components().count() != 1 {
-            return Err(format!(
-                "DTLTO job {idx} primary {primary:?} must be a single-component filename under /__shardc__/dtlto"
-            ));
-        }
-        let primary_bc_name = primary_rel
-            .to_str()
-            .ok_or_else(|| format!("DTLTO job {idx} primary filename is not UTF-8"))?
-            .to_string();
+        let (primary_id, primary_bc_name) = if let Some((id, name)) = dtlto_path_cache.get(primary)
+        {
+            (*id, name.clone())
+        } else {
+            let primary_rel = safe_fs::resolve_rel_under_root(
+                dtlto_dir,
+                crate::dtlto_validate::DTLTO_CANONICAL_DIR,
+                Path::new(primary),
+            )
+            .ok_or_else(|| {
+                format!("DTLTO job {idx} primary {primary:?} must reside under /__shardc__/dtlto")
+            })?;
+            if primary_rel.components().count() != 1 {
+                return Err(format!(
+                    "DTLTO job {idx} primary {primary:?} must be a single-component filename under /__shardc__/dtlto"
+                ));
+            }
+            let primary_bc_name = primary_rel
+                .to_str()
+                .ok_or_else(|| format!("DTLTO job {idx} primary filename is not UTF-8"))?
+                .to_string();
+            let id = intern_input(DistInputRoot::Dtlto, primary_rel, false);
+            dtlto_path_cache.insert(primary, (id, primary_bc_name.clone()));
+            (id, primary_bc_name)
+        };
         let dwo_file_name = if let Some(sd) = split_dwarf {
             let stem = primary_bc_name
                 .strip_suffix(".bc")
@@ -2575,108 +2755,96 @@ fn parse_and_validate_dist_file(
             job_dwo_rel_paths.push(None);
             String::new()
         };
-        let primary_key = (dtlto_dir.to_path_buf(), primary_rel.clone());
-        if seen_inputs.insert(primary_key.clone()) {
-            unique_inputs.push(primary_key);
-        }
 
         let (idx_root, idx_rel) = if let Some(rel) =
             safe_fs::resolve_rel_under_root(emit_dir, "/__shardc__/emit", Path::new(idx_path))
         {
-            {
-                let mut guard = tracked_emit_intermediates
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                guard.insert(rel.clone());
-                if let Some(rel_str) = rel.to_str() {
-                    guard.insert(PathBuf::from(format!("{rel_str}.imports")));
-                }
+            tracked_guard.pending.push(rel.clone());
+            if let Some(rel_str) = rel.to_str() {
+                tracked_guard
+                    .pending
+                    .push(PathBuf::from(format!("{rel_str}.imports")));
             }
-            (emit_dir, rel)
+            (DistInputRoot::Emit, rel)
         } else if let Some(rel) = safe_fs::resolve_rel_under_root(
             dtlto_dir,
             crate::dtlto_validate::DTLTO_CANONICAL_DIR,
             Path::new(idx_path),
         ) {
-            (dtlto_dir, rel)
+            (DistInputRoot::Dtlto, rel)
         } else {
             return Err(format!(
                 "DTLTO job {idx} index {idx_path:?} escapes emit/dtlto roots"
             ));
         };
-        let idx_key = (idx_root.to_path_buf(), idx_rel.clone());
-        seen_indexes.insert(idx_key.clone());
-        if seen_inputs.insert(idx_key.clone()) {
-            unique_inputs.push(idx_key);
-        }
+        let idx_id = intern_input(idx_root, idx_rel, true);
 
-        let mut imp_rels = Vec::with_capacity(job.inputs.len() - 2);
+        let mut imp_ids = Vec::with_capacity(job.inputs.len() - 2);
         for imp_path in &job.inputs[2..] {
-            let imp_rel = safe_fs::resolve_rel_under_root(
-                dtlto_dir,
-                crate::dtlto_validate::DTLTO_CANONICAL_DIR,
-                Path::new(imp_path),
-            )
-            .ok_or_else(|| {
-                format!("DTLTO job {idx} import {imp_path:?} must reside under /__shardc__/dtlto")
-            })?;
-            if imp_rel.components().count() != 1 {
-                return Err(format!(
-                    "DTLTO job {idx} import {imp_path:?} must be a single-component filename under /__shardc__/dtlto"
-                ));
-            }
-            let imp_name = imp_rel
-                .to_str()
-                .ok_or_else(|| format!("DTLTO job {idx} import filename is not UTF-8"))?
-                .to_string();
-            let imp_key = (dtlto_dir.to_path_buf(), imp_rel.clone());
-            if seen_inputs.insert(imp_key.clone()) {
-                unique_inputs.push(imp_key);
-            }
-            imp_rels.push((imp_rel, imp_name));
+            let (imp_id, imp_name) = if let Some((id, name)) = dtlto_path_cache.get(imp_path.as_str())
+            {
+                (*id, name.clone())
+            } else {
+                let imp_rel = safe_fs::resolve_rel_under_root(
+                    dtlto_dir,
+                    crate::dtlto_validate::DTLTO_CANONICAL_DIR,
+                    Path::new(imp_path),
+                )
+                .ok_or_else(|| {
+                    format!("DTLTO job {idx} import {imp_path:?} must reside under /__shardc__/dtlto")
+                })?;
+                if imp_rel.components().count() != 1 {
+                    return Err(format!(
+                        "DTLTO job {idx} import {imp_path:?} must be a single-component filename under /__shardc__/dtlto"
+                    ));
+                }
+                let imp_name = imp_rel
+                    .to_str()
+                    .ok_or_else(|| format!("DTLTO job {idx} import filename is not UTF-8"))?
+                    .to_string();
+                let id = intern_input(DistInputRoot::Dtlto, imp_rel, false);
+                dtlto_path_cache.insert(imp_path.as_str(), (id, imp_name.clone()));
+                (id, imp_name)
+            };
+            imp_ids.push((imp_id, imp_name));
         }
 
         parsed_jobs.push(ParsedDistJobPaths {
-            primary_rel,
+            primary_id,
             primary_bc_name,
-            idx_root: idx_root.to_path_buf(),
-            idx_rel,
-            imp_rels,
+            idx_id,
+            imp_ids,
             dwo_file_name,
         });
     }
+    drop(tracked_guard);
 
     // Pass 2: parallel resolve/hash + .thinlto.bc index canonicalization.
-    let resolve_hash_and_canon =
-        |root_dir: &Path, rel_path: &Path| -> Result<(String, u64, Option<String>), String> {
-            let (digest, size_bytes) = resolve_or_hash_confined_dtlto_input(
-                root_dir,
-                rel_path,
-                dtlto_dir,
-                precomputed_bc_digests,
-            )?;
-            let canonical_index_digest =
-                if seen_indexes.contains(&(root_dir.to_path_buf(), rel_path.to_path_buf())) {
-                    Some(compute_confined_canonical_thinlto_index_digest(
-                        root_dir, rel_path,
-                    ))
-                } else {
-                    None
-                };
-            Ok((digest, size_bytes, canonical_index_digest))
+    let resolve_input = |inp: &DistUniqueInput| -> Result<(String, u64, Option<String>), String> {
+        let root_dir = match inp.root {
+            DistInputRoot::Dtlto => dtlto_dir,
+            DistInputRoot::Emit => emit_dir,
         };
+        resolve_or_hash_dtlto_input_with_canonical(
+            root_dir,
+            &inp.rel_path,
+            dtlto_dir,
+            precomputed_bc_digests,
+            inp.is_index,
+        )
+    };
 
     let mut resolved_slots: Vec<Result<(String, u64, Option<String>), String>> =
         Vec::with_capacity(unique_inputs.len());
     if unique_inputs.len() < 2 {
-        for (root_dir, rel_path) in &unique_inputs {
-            resolved_slots.push(resolve_hash_and_canon(root_dir, rel_path));
+        for inp in &unique_inputs {
+            resolved_slots.push(resolve_input(inp));
         }
     } else {
         let worker_count = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4)
-            .clamp(1, 8)
+            .clamp(1, 32)
             .min(unique_inputs.len());
         let next_idx = AtomicUsize::new(0);
         let abort = AtomicBool::new(false);
@@ -2695,8 +2863,7 @@ fn parse_and_validate_dist_file(
                         if idx >= unique_inputs.len() {
                             break;
                         }
-                        let (root_dir, rel_path) = &unique_inputs[idx];
-                        let res = resolve_hash_and_canon(root_dir, rel_path);
+                        let res = resolve_input(&unique_inputs[idx]);
                         if res.is_err() {
                             abort.store(true, Ordering::Release);
                         }
@@ -2717,14 +2884,12 @@ fn parse_and_validate_dist_file(
     }
 
     // Pass 3: deterministic assembly (first-appearance order & error selection).
-    let mut hashed_cache: HashMap<(PathBuf, PathBuf), (String, u64)> =
-        HashMap::with_capacity(unique_inputs.len());
-    let mut canonical_index_cache: HashMap<(PathBuf, PathBuf), String> =
-        HashMap::with_capacity(seen_indexes.len());
     let mut digest_to_host_file: HashMap<String, ConfinedHostFile> =
         HashMap::with_capacity(unique_inputs.len());
+    let mut resolved_by_id: Vec<(String, u64, Option<String>)> =
+        Vec::with_capacity(unique_inputs.len());
 
-    for (key, slot_res) in unique_inputs.into_iter().zip(resolved_slots) {
+    for (inp, slot_res) in unique_inputs.into_iter().zip(resolved_slots) {
         let (digest, size_bytes, canonical_opt) = slot_res?;
         if !digest_to_host_file.contains_key(&digest) {
             if digest_to_host_file.len() >= crate::dtlto_validate::MAX_DTLTO_UNIQUE_INPUTS_PER_BATCH
@@ -2734,60 +2899,59 @@ fn parse_and_validate_dist_file(
                     crate::dtlto_validate::MAX_DTLTO_UNIQUE_INPUTS_PER_BATCH
                 ));
             }
+            let root_dir = match inp.root {
+                DistInputRoot::Dtlto => dtlto_dir,
+                DistInputRoot::Emit => emit_dir,
+            };
             digest_to_host_file.insert(
                 digest.clone(),
                 ConfinedHostFile {
-                    root_dir: key.0.clone(),
-                    rel_path: key.1.clone(),
+                    root_dir: root_dir.to_path_buf(),
+                    rel_path: inp.rel_path,
                     size_bytes,
                 },
             );
         }
-        if let Some(canon_digest) = canonical_opt {
-            canonical_index_cache.insert(key.clone(), canon_digest);
-        }
-        hashed_cache.insert(key, (digest, size_bytes));
+        resolved_by_id.push((digest, size_bytes, canonical_opt));
     }
 
     let mut job_specs = Vec::with_capacity(parsed_jobs.len());
     for (idx, job) in parsed_jobs.into_iter().enumerate() {
-        let (primary_bc_digest, primary_bc_raw_size) =
-            hashed_cache[&(dtlto_dir.to_path_buf(), job.primary_rel)].clone();
-        let idx_key = (job.idx_root, job.idx_rel);
-        let (index_bc_digest, _index_bc_raw_size) = hashed_cache[&idx_key].clone();
+        let (ref primary_bc_digest, primary_bc_raw_size, _) = resolved_by_id[job.primary_id];
+        let (ref index_bc_digest, _index_bc_raw_size, ref canonical_opt) =
+            resolved_by_id[job.idx_id];
         let index_bc_name = format!("{index_bc_digest}.thinlto.bc");
-        let canonical_index_digest = canonical_index_cache
-            .get(&idx_key)
-            .cloned()
-            .unwrap_or_default();
+        let canonical_index_digest = canonical_opt.as_deref().unwrap_or_default().to_string();
 
-        let mut imports = Vec::with_capacity(job.imp_rels.len());
-        let mut heaviest_import: Option<(u64, String)> = None;
-        for (imp_rel, imp_name) in job.imp_rels {
-            let (imp_digest, imp_size) =
-                hashed_cache[&(dtlto_dir.to_path_buf(), imp_rel)].clone();
-            let replace_heaviest = match &heaviest_import {
+        let mut imports = Vec::with_capacity(job.imp_ids.len());
+        let mut heaviest_import: Option<(u64, &str)> = None;
+        for (imp_id, imp_name) in job.imp_ids {
+            let (ref imp_digest, imp_size, _) = resolved_by_id[imp_id];
+            let replace_heaviest = match heaviest_import {
                 None => true,
                 Some((best_size, best_digest)) => {
-                    imp_size > *best_size || (imp_size == *best_size && imp_digest < *best_digest)
+                    imp_size > best_size
+                        || (imp_size == best_size && imp_digest.as_str() < best_digest)
                 }
             };
             if replace_heaviest {
-                heaviest_import = Some((imp_size, imp_digest.clone()));
+                heaviest_import = Some((imp_size, imp_digest.as_str()));
             }
             imports.push(crate::proto::ThinLtoImportInput {
                 name: imp_name,
-                digest: imp_digest,
+                digest: imp_digest.clone(),
             });
         }
-        let cluster_affinity_digest = heaviest_import.map(|(_, d)| d).unwrap_or_default();
+        let cluster_affinity_digest = heaviest_import
+            .map(|(_, d)| d.to_string())
+            .unwrap_or_default();
 
         job_specs.push(crate::proto::ThinLtoJobSpec {
             job_index: idx as u32,
             primary_bc_name: job.primary_bc_name,
-            primary_bc_digest,
+            primary_bc_digest: primary_bc_digest.clone(),
             index_bc_name,
-            index_bc_digest,
+            index_bc_digest: index_bc_digest.clone(),
             imports,
             primary_bc_raw_size,
             cluster_affinity_digest,
@@ -2890,6 +3054,12 @@ fn cleanup_dtlto_emit_intermediates(
             })?;
         }
     }
+
+    safe_fs::remove_dir_all_confined(
+        emit_dir,
+        Path::new(crate::worker::thin_link::THIN_LINK_EMIT_SUBDIR),
+    )
+    .map_err(|e| format!("failed removing thin-link emit subdir: {e}"))?;
 
     Ok(())
 }
@@ -3182,6 +3352,20 @@ async fn handle_dtlto_ipc_connection(
             };
             send_dtlto_ipc_response(&mut stream, &resp).await;
             let trimmed = reason.trim();
+            if !trimmed.is_empty() {
+                tracing::warn!(
+                    job_id = %job_id,
+                    reason = %trimmed,
+                    "dtlto CleanupForFallback requested by lld_driver"
+                );
+                let mut tel = abort_state
+                    .telemetry
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let short: String = trimmed.chars().take(200).collect();
+                tel.thin_link_backend = format!("fail_open:{short}");
+                tel.thin_link_stats_tag.clear();
+            }
             return DtltoConnOutcome::Done {
                 resumed_slots: None,
                 stage_handled: stage_already_handled,
@@ -3189,6 +3373,114 @@ async fn handle_dtlto_ipc_connection(
                 wall_ms: 0,
                 local_fallback_jobs: 0,
                 fallback_reason: (!trimmed.is_empty()).then(|| trimmed.to_string()),
+                acquired_rlib_pins: Vec::new(),
+            };
+        }
+        crate::worker::lld_driver::LldDtltoIpcRequest::ResetForLldDtltoFallback { reason } => {
+            let is_shardc_thin_link = {
+                let tel = abort_state
+                    .telemetry
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                tel.thin_link_backend == "shardc-thin-link"
+            };
+            if !distribute_already_handled
+                || !is_shardc_thin_link
+                || abort_state
+                    .thin_link_fallback_used
+                    .swap(true, std::sync::atomic::Ordering::AcqRel)
+            {
+                let err = "ResetForLldDtltoFallback requires prior shardc-thin-link Distribute (at most once)".to_string();
+                send_dtlto_ipc_response(
+                    &mut stream,
+                    &crate::worker::lld_driver::LldDtltoIpcResponse::err(false, err),
+                )
+                .await;
+                return DtltoConnOutcome::Done {
+                    resumed_slots: None,
+                    stage_handled: stage_already_handled,
+                    distribute_handled: distribute_already_handled,
+                    wall_ms: 0,
+                    local_fallback_jobs: 0,
+                    fallback_reason: None,
+                    acquired_rlib_pins: Vec::new(),
+                };
+            }
+            let trimmed = reason.trim();
+            tracing::warn!(
+                job_id = %job_id,
+                reason = %trimmed,
+                "dtlto ResetForLldDtltoFallback: resetting for rust-lld DTLTO"
+            );
+            {
+                let mut tel = abort_state
+                    .telemetry
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let short: String = trimmed.chars().take(120).collect();
+                tel.thin_link_backend = format!("tl_err:{short}");
+                tel.thin_link_stats_tag.clear();
+                tel.used_mold = false;
+            }
+            *abort_state
+                .completed_prelink
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+            abort_state
+                .prelink_cas_pins
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+
+            let emit_res =
+                cleanup_dtlto_emit_intermediates_async(&emit_dir, &tracked_emit_intermediates)
+                    .await;
+            let dwo_res = cleanup_tier1_dwo_files_async(&emit_dir, &abort_state).await;
+            let dtlto_dir_c = dtlto_dir.clone();
+            let prelink_res: Result<(), String> = tokio::task::spawn_blocking(move || {
+                match safe_fs::remove_dir_all_confined(&dtlto_dir_c, Path::new("prelink")) {
+                    Ok(()) => Ok(()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(e) => Err(format!("failed removing dtlto prelink dir: {e}")),
+                }
+            })
+            .await
+            .map_err(|e| format!("DTLTO prelink cleanup task failed: {e}"))
+            .and_then(|r| r);
+
+            let cleanup_err = [emit_res, dwo_res, prelink_res]
+                .into_iter()
+                .filter_map(Result::err)
+                .collect::<Vec<_>>()
+                .join("; ");
+            if !cleanup_err.is_empty() {
+                send_dtlto_ipc_response(
+                    &mut stream,
+                    &crate::worker::lld_driver::LldDtltoIpcResponse::err(false, cleanup_err),
+                )
+                .await;
+                return DtltoConnOutcome::Done {
+                    resumed_slots: None,
+                    stage_handled: stage_already_handled,
+                    distribute_handled: distribute_already_handled,
+                    wall_ms: 0,
+                    local_fallback_jobs: 0,
+                    fallback_reason: None,
+                    acquired_rlib_pins: Vec::new(),
+                };
+            }
+            send_dtlto_ipc_response(
+                &mut stream,
+                &crate::worker::lld_driver::LldDtltoIpcResponse::ok_empty(),
+            )
+            .await;
+            return DtltoConnOutcome::Done {
+                resumed_slots: None,
+                stage_handled: stage_already_handled,
+                distribute_handled: false,
+                wall_ms: 0,
+                local_fallback_jobs: 0,
+                fallback_reason: None,
                 acquired_rlib_pins: Vec::new(),
             };
         }
@@ -3286,6 +3578,9 @@ async fn handle_dtlto_ipc_connection(
                 let mut prelink_miss_reason: Option<
                     crate::worker::thinlto_prelink_cache::PrelinkLookupMissReason,
                 > = None;
+                let mut prelink_miss_diag: Option<
+                    crate::worker::thinlto_prelink_cache::PrelinkMissDiag,
+                > = None;
                 let mut prelink_ineligible_reason: Option<&'static str> = None;
                 let prelink_enabled = ctx.prelink_cache.is_some() && ctx.cas.is_some();
                 if staged.outcome.staged_bitcode_count > 0
@@ -3308,9 +3603,12 @@ async fn handle_dtlto_ipc_connection(
                         split_dwarf_c.as_ref(),
                     ) {
                         Ok(cand) => {
-                            match prelink_cache.lookup_and_pin(&cand, cas) {
+                            match prelink_cache.lookup_and_pin_with_diag(&cand, cas) {
                                 Ok(hit) => hit_opt = Some(hit),
-                                Err(reason) => prelink_miss_reason = Some(reason),
+                                Err((reason, diag)) => {
+                                    prelink_miss_reason = Some(reason);
+                                    prelink_miss_diag = diag;
+                                }
                             }
                             cand_opt = Some(cand);
                         }
@@ -3324,12 +3622,20 @@ async fn handle_dtlto_ipc_connection(
                     cand_opt,
                     hit_opt,
                     prelink_miss_reason,
+                    prelink_miss_diag,
                     prelink_ineligible_reason,
                     prelink_enabled,
                 ))
             });
 
-            let stage_res: Result<(String, Vec<crate::worker::rlib_unpack::RlibUnpackPinGuard>), String> =
+            let stage_res: Result<
+                (
+                    String,
+                    Vec<crate::worker::rlib_unpack::RlibUnpackPinGuard>,
+                    String,
+                ),
+                String,
+            > =
                 match tokio::time::timeout(remaining_timeout, stage_handle).await {
                     Err(_elapsed) => {
                         cancel.store(true, Ordering::Release);
@@ -3361,6 +3667,7 @@ async fn handle_dtlto_ipc_connection(
                                 cand_opt,
                                 hit_opt,
                                 prelink_miss_reason,
+                                prelink_miss_diag,
                                 prelink_ineligible_reason,
                                 prelink_enabled,
                             ))) => {
@@ -3527,14 +3834,26 @@ async fn handle_dtlto_ipc_connection(
                                     let mut mold_handoff_state: Option<DtltoMoldHandoffState> = None;
                                     if !prelink_cache_hit {
                                         if let Some(cand) = cand_opt {
-                                            tracing::debug!(
-                                                job_id = %job_id,
-                                                upstream_key = %cand.upstream_key,
-                                                miss_reason = prelink_miss_reason
-                                                    .map(|r| r.as_str())
-                                                    .unwrap_or("miss_fallback"),
-                                                "dtlto thinlto prelink cache MISS"
-                                            );
+                                            if let Some(ref diag) = prelink_miss_diag {
+                                                tracing::info!(
+                                                    job_id = %job_id,
+                                                    upstream_key = %cand.upstream_key,
+                                                    miss_reason = prelink_miss_reason
+                                                        .map(|r| r.as_str())
+                                                        .unwrap_or("miss_fallback"),
+                                                    miss_detail = %diag.detail,
+                                                    "dtlto thinlto prelink cache interface miss"
+                                                );
+                                            } else {
+                                                tracing::debug!(
+                                                    job_id = %job_id,
+                                                    upstream_key = %cand.upstream_key,
+                                                    miss_reason = prelink_miss_reason
+                                                        .map(|r| r.as_str())
+                                                        .unwrap_or("miss_fallback"),
+                                                    "dtlto thinlto prelink cache MISS"
+                                                );
+                                            }
                                             *abort_state
                                                 .pending_prelink
                                                 .lock()
@@ -3587,6 +3906,7 @@ async fn handle_dtlto_ipc_connection(
                                         prelink_cache_hit,
                                         handoff_to_mold: false,
                                         resumed_threads: 0,
+                                        dist_file_path: String::new(),
                                     };
                                     match serde_json::to_string(&resp) {
                                         Ok(mut serialized)
@@ -3626,17 +3946,26 @@ async fn handle_dtlto_ipc_connection(
                                                     mold_handoff_state;
                                             }
                                             let miss_reason = if prelink_cache_hit {
-                                                "hit"
+                                                "hit".to_string()
                                             } else if !prelink_enabled {
-                                                "disabled"
+                                                "disabled".to_string()
                                             } else if let Some(reason) = prelink_ineligible_reason {
-                                                reason
+                                                reason.to_string()
                                             } else if !had_bitcode || !had_cand {
-                                                "ineligible"
+                                                "ineligible".to_string()
                                             } else if let Some(reason) = prelink_miss_reason {
-                                                reason.as_str()
+                                                match prelink_miss_diag {
+                                                    Some(ref d) if !d.wire_summary.is_empty() => {
+                                                        format!(
+                                                            "{}({})",
+                                                            reason.as_str(),
+                                                            d.wire_summary
+                                                        )
+                                                    }
+                                                    _ => reason.as_str().to_string(),
+                                                }
                                             } else {
-                                                "miss_fallback"
+                                                "miss_fallback".to_string()
                                             };
                                             let used_mold =
                                                 prelink_cache_hit && dtlto_cfg.mold_bin.is_some();
@@ -3646,11 +3975,11 @@ async fn handle_dtlto_ipc_connection(
                                                     .lock()
                                                     .unwrap_or_else(|e| e.into_inner());
                                                 tel.prelink_hit = prelink_cache_hit;
-                                                tel.prelink_miss_reason = miss_reason.to_string();
+                                                tel.prelink_miss_reason = miss_reason;
                                                 tel.used_mold = used_mold;
                                             }
                                             serialized.push('\n');
-                                            Ok((serialized, staged.pins))
+                                            Ok((serialized, staged.pins, staged.stage_breakdown))
                                         }
                                         Ok(serialized) => {
                                             drop(staged.pins);
@@ -3687,6 +4016,13 @@ async fn handle_dtlto_ipc_connection(
                     .lock()
                     .unwrap_or_else(|e| e.into_inner());
                 tel.stage_ms = tel.stage_ms.saturating_add(wall_ms);
+                if let Ok((_, _, ref sb)) = stage_res
+                    && !sb.is_empty()
+                    && (tel.stage_breakdown.is_empty() || wall_ms >= tel.stage_breakdown_max_ms)
+                {
+                    tel.stage_breakdown = sb.clone();
+                    tel.stage_breakdown_max_ms = wall_ms;
+                }
             }
             tracing::debug!(
                 job_id = %job_id,
@@ -3695,7 +4031,7 @@ async fn handle_dtlto_ipc_connection(
                 "dtlto host StageInputs timing"
             );
             match stage_res {
-                Ok((serialized, pins)) => {
+                Ok((serialized, pins, _stage_breakdown)) => {
                     let _ = tokio::time::timeout(DTLTO_IPC_WRITE_TIMEOUT, async {
                         stream.write_all(serialized.as_bytes()).await?;
                         stream.flush().await?;
@@ -3737,6 +4073,249 @@ async fn handle_dtlto_ipc_connection(
                 }
             }
         }
+        crate::worker::lld_driver::LldDtltoIpcRequest::ThinLink { lld_args, cwd } => {
+            let preflight = (|| -> Result<(DtltoHostStageContext, PathBuf, PathBuf), String> {
+                if std::env::var("SHARDC_DISABLE_THIN_LINK").ok().as_deref() == Some("1") {
+                    return Err("SHARDC_DISABLE_THIN_LINK=1".to_string());
+                }
+                if abort_state
+                    .thin_link_fallback_used
+                    .load(std::sync::atomic::Ordering::Acquire)
+                {
+                    return Err("ThinLink disabled after fallback to rust-lld DTLTO".to_string());
+                }
+                if !stage_already_handled || distribute_already_handled {
+                    return Err(if !stage_already_handled {
+                        "ThinLink requires prior StageInputs".to_string()
+                    } else {
+                        "ThinLink request after distribute".to_string()
+                    });
+                }
+                let ctx = host_stage_ctx
+                    .ok_or_else(|| "ThinLink requires host_stage context".to_string())?;
+                let thin_link_bin = ctx
+                    .split_tools
+                    .as_ref()
+                    .and_then(|t| t.thin_link_bin.clone())
+                    .ok_or_else(|| {
+                        if let Some(err) = crate::worker::clang::bootstrapped_thin_link_error() {
+                            format!("shardc-thin-link binary unavailable ({err})")
+                        } else if let Some(p) = crate::worker::clang::bootstrapped_thin_link_bin() {
+                            format!(
+                                "shardc-thin-link binary unavailable (bootstrapped at {} failed probe)",
+                                p.display()
+                            )
+                        } else {
+                            "shardc-thin-link binary unavailable".to_string()
+                        }
+                    })?;
+                let WorkerSandboxMode::LinuxNs { bwrap_bin, .. } = sandbox_mode else {
+                    return Err("ThinLink requires LinuxNs sandbox mode".to_string());
+                };
+                Ok((ctx, thin_link_bin, bwrap_bin))
+            })();
+
+            let (ctx, thin_link_bin, bwrap_bin) = match preflight {
+                Ok(ok) => ok,
+                Err(reason) => {
+                    if !abort_state
+                        .thin_link_fallback_used
+                        .load(std::sync::atomic::Ordering::Acquire)
+                    {
+                        let mut tel = abort_state
+                            .telemetry
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let short: String = reason.chars().take(120).collect();
+                        tel.thin_link_backend = format!("fail_open:{short}");
+                    }
+                    tracing::info!(
+                        job_id = %job_id,
+                        reason = %reason,
+                        "dtlto host ThinLink unavailable; failing open to rust-lld"
+                    );
+                    send_dtlto_ipc_response(
+                        &mut stream,
+                        &crate::worker::lld_driver::LldDtltoIpcResponse::err(false, reason),
+                    )
+                    .await;
+                    return DtltoConnOutcome::Done {
+                        resumed_slots: None,
+                        stage_handled: stage_already_handled,
+                        distribute_handled: distribute_already_handled,
+                        wall_ms: 0,
+                        local_fallback_jobs: 0,
+                        fallback_reason: None,
+                        acquired_rlib_pins: Vec::new(),
+                    };
+                }
+            };
+
+            let staged_bc_digests = abort_state
+                .staged_bc_digests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let summary_cache_dir = if std::env::var("SHARDC_DISABLE_THIN_LINK_CACHE")
+                .ok()
+                .as_deref()
+                == Some("1")
+                || dtlto_cfg.work_dir.as_os_str().is_empty()
+                || dtlto_cfg.llvm_major == 0
+            {
+                None
+            } else {
+                Some(
+                    dtlto_cfg
+                        .work_dir
+                        .join(crate::worker::thin_link::THIN_LINK_SUMMARY_CACHE_SUBDIR)
+                        .join(format!("llvm-{}", dtlto_cfg.llvm_major)),
+                )
+            };
+            let target_triple_c = dtlto_cfg.target_triple.clone();
+            let dtlto_dir_c = dtlto_dir.clone();
+            let emit_dir_c = emit_dir.clone();
+            let outcome = match tokio::task::spawn_blocking(move || {
+                let manifest = match crate::worker::thin_link::build_thin_link_manifest(
+                    &lld_args,
+                    &cwd,
+                    &target_triple_c,
+                    crate::worker::thin_link::THIN_LINK_EMIT_SUBDIR,
+                    &ctx.roots,
+                    &staged_bc_digests,
+                ) {
+                    Ok(m) => m,
+                    Err(reason) => {
+                        return crate::worker::thin_link::ThinLinkOutcome::Ineligible(reason);
+                    }
+                };
+                let threads = std::thread::available_parallelism()
+                    .map(|n| n.get() as u32)
+                    .unwrap_or(4)
+                    .clamp(1, 64);
+                let timeout = remaining_timeout.min(Duration::from_secs(
+                    crate::worker::thin_link::THIN_LINK_TIMEOUT_SECS,
+                ));
+                let outcome = crate::worker::thin_link::run_thin_link_in_bwrap(
+                    &crate::worker::thin_link::ThinLinkBwrapSpec {
+                        bwrap_bin: &bwrap_bin,
+                        thin_link_bin: &thin_link_bin,
+                        roots: &ctx.roots,
+                        dtlto_host_dir: &dtlto_dir_c,
+                        emit_host_dir: &emit_dir_c,
+                        emit_subdir_name: crate::worker::thin_link::THIN_LINK_EMIT_SUBDIR,
+                        manifest: &manifest,
+                        threads,
+                        timeout,
+                        summary_cache_host_dir: summary_cache_dir.as_deref(),
+                        libllvm_dir: ctx
+                            .split_tools
+                            .as_ref()
+                            .and_then(|t| t.libllvm_path.as_deref())
+                            .and_then(Path::parent),
+                    },
+                );
+                if let Some(ref cache_dir) = summary_cache_dir {
+                    let prune_stats = crate::worker::thin_link::prune_thin_link_summary_cache(
+                        cache_dir,
+                        crate::worker::thin_link::DEFAULT_THIN_LINK_SUMMARY_CACHE_MAX_BYTES,
+                        Duration::from_secs(600),
+                    );
+                    if prune_stats.removed_entries > 0 || prune_stats.removed_stale_tmps > 0 {
+                        tracing::debug!(
+                            cache_dir = %cache_dir.display(),
+                            total_bytes_before = prune_stats.total_bytes_before,
+                            total_bytes_after = prune_stats.total_bytes_after,
+                            removed_entries = prune_stats.removed_entries,
+                            removed_stale_tmps = prune_stats.removed_stale_tmps,
+                            "pruned thin_link summary cache"
+                        );
+                    }
+                }
+                outcome
+            })
+            .await
+            {
+                Ok(out) => out,
+                Err(join_err) => crate::worker::thin_link::ThinLinkOutcome::Failed(format!(
+                    "host ThinLink task panicked: {join_err}"
+                )),
+            };
+
+            let resp = match outcome {
+                crate::worker::thin_link::ThinLinkOutcome::Success {
+                    dist_file_canonical,
+                    duration_ms,
+                    stats_line,
+                } => {
+                    {
+                        let mut tel = abort_state
+                            .telemetry
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        tel.thin_link_ms = duration_ms;
+                        tel.thin_link_backend = "shardc-thin-link".to_string();
+                        tel.thin_link_stats_tag = stats_line
+                            .as_deref()
+                            .and_then(crate::worker::thin_link::format_compact_thin_link_stats)
+                            .unwrap_or_default();
+                    }
+                    tracing::info!(
+                        job_id = %job_id,
+                        thin_link_backend = "shardc-thin-link",
+                        duration_ms,
+                        stats = stats_line.as_deref().unwrap_or(""),
+                        "dtlto host ThinLink completed"
+                    );
+                    crate::worker::lld_driver::LldDtltoIpcResponse {
+                        dist_file_path: dist_file_canonical,
+                        ..crate::worker::lld_driver::LldDtltoIpcResponse::ok_empty()
+                    }
+                }
+                crate::worker::thin_link::ThinLinkOutcome::Ineligible(reason) => {
+                    {
+                        let mut tel = abort_state
+                            .telemetry
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let short: String = reason.chars().take(120).collect();
+                        tel.thin_link_backend = format!("ineligible:{short}");
+                    }
+                    tracing::info!(
+                        job_id = %job_id,
+                        reason = %reason,
+                        "dtlto host ThinLink ineligible; failing open to rust-lld"
+                    );
+                    crate::worker::lld_driver::LldDtltoIpcResponse::err(false, reason)
+                }
+                crate::worker::thin_link::ThinLinkOutcome::Failed(reason) => {
+                    {
+                        let mut tel = abort_state
+                            .telemetry
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let short: String = reason.chars().take(120).collect();
+                        tel.thin_link_backend = format!("failed:{short}");
+                    }
+                    tracing::warn!(
+                        job_id = %job_id,
+                        reason = %reason,
+                        "dtlto host ThinLink failed; failing open to rust-lld"
+                    );
+                    crate::worker::lld_driver::LldDtltoIpcResponse::err(false, reason)
+                }
+            };
+            send_dtlto_ipc_response(&mut stream, &resp).await;
+            return DtltoConnOutcome::Done {
+                resumed_slots: None,
+                stage_handled: stage_already_handled,
+                distribute_handled: distribute_already_handled,
+                wall_ms: 0,
+                local_fallback_jobs: 0,
+                fallback_reason: None,
+                acquired_rlib_pins: Vec::new(),
+            };
+        }
         crate::worker::lld_driver::LldDtltoIpcRequest::Distribute { dist_file_path } => {
             dist_file_path
         }
@@ -3761,12 +4340,26 @@ async fn handle_dtlto_ipc_connection(
     }
 
     let distribute_start = std::time::Instant::now();
-    let precomputed_bc_digests = std::mem::take(
-        &mut *abort_state
+    let preserve_for_tl_fallback = {
+        let tel = abort_state
+            .telemetry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        tel.thin_link_backend == "shardc-thin-link"
+    } && !abort_state
+        .thin_link_fallback_used
+        .load(std::sync::atomic::Ordering::Acquire);
+    let precomputed_bc_digests = {
+        let mut guard = abort_state
             .staged_bc_digests
             .lock()
-            .unwrap_or_else(|e| e.into_inner()),
-    );
+            .unwrap_or_else(|e| e.into_inner());
+        if preserve_for_tl_fallback {
+            guard.clone()
+        } else {
+            std::mem::take(&mut *guard)
+        }
+    };
     let parse_start = std::time::Instant::now();
     let parse_res = {
         let emit_dir_c = emit_dir.clone();
@@ -3941,11 +4534,17 @@ async fn handle_dtlto_ipc_connection(
         };
     }
 
-    let mold_handoff_state = abort_state
-        .mold_handoff
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take();
+    let mold_handoff_state = {
+        let mut guard = abort_state
+            .mold_handoff
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if preserve_for_tl_fallback {
+            guard.clone()
+        } else {
+            guard.take()
+        }
+    };
     let all_thinlto_only = if let Some(ref mh) = mold_handoff_state
         && mh.capable
         && !mh.all_bc_names.is_empty()
@@ -4015,6 +4614,7 @@ async fn handle_dtlto_ipc_connection(
     let mut remote_tasks: tokio::task::JoinSet<Result<(usize, Option<crate::cas::PinGuard>), String>> =
         tokio::task::JoinSet::new();
     let mat_cancel = DtltoCancelToken::new();
+    let mat_sem = Arc::new(tokio::sync::Semaphore::new(64));
     let mut rx_closed = false;
     let mut first_err: Option<String> = None;
     let mut last_result_at: Option<std::time::Instant> = None;
@@ -4162,7 +4762,17 @@ async fn handle_dtlto_ipc_connection(
                             let out_rel_c = parsed.job_out_rels[idx].clone();
                             let cas_opt_c = direct_to_cas.then(|| dtlto_cfg.cas.clone()).flatten();
                             let cancel_c = mat_cancel.clone();
+                            let mat_sem_c = Arc::clone(&mat_sem);
                             remote_tasks.spawn(async move {
+                                let _mat_permit = tokio::select! {
+                                    biased;
+                                    _ = cancel_c.cancelled() => {
+                                        return Err("DTLTO materialization cancelled".to_string());
+                                    }
+                                    p = mat_sem_c.acquire_owned() => {
+                                        p.map_err(|_| "DTLTO materialization semaphore closed".to_string())?
+                                    }
+                                };
                                 if let Some(cas_c) = cas_opt_c {
                                     let pin = if !res.obj_zstd_inline.is_empty() {
                                         if cancel_c.is_cancelled() {
@@ -4748,6 +5358,7 @@ async fn handle_dtlto_ipc_connection(
                                     prelink_cache_hit: false,
                                     handoff_to_mold: true,
                                     resumed_threads: granted_slots,
+                                    dist_file_path: String::new(),
                                 };
                                 match serde_json::to_string(&resp) {
                                     Ok(s)
@@ -5083,6 +5694,11 @@ async fn handle_dtlto_ipc_connection(
             (local_fallback_jobs, None)
         }
         Err(err) => {
+            tracing::warn!(
+                job_id = %job_id,
+                error = %err,
+                "dtlto Distribute failed; returning whole-link fallback"
+            );
             let _ = cleanup_dtlto_intermediates_async(
                 &dtlto_dir,
                 &emit_dir,
@@ -6319,7 +6935,518 @@ fn should_filter_worker_env_key(key: &str, is_rustdoc_test: bool) -> bool {
         || upper == "RUSTDOC"
         || upper == "RUSTDOCFLAGS"
         || upper.starts_with("RUSTDOC_")
+        || upper.starts_with("SHARDC_RUSTC_")
         || (is_rustdoc_test && upper == "RUSTC_BOOTSTRAP")
+}
+
+enum StderrPipelineMode {
+    NormalPipeline(tokio::sync::mpsc::Sender<PipelinedMetadataEmit>),
+    ParallelFastRmeta {
+        pipelined_tx: tokio::sync::mpsc::Sender<PipelinedMetadataEmit>,
+        phase_b_done_tx: Option<tokio::sync::oneshot::Sender<()>>,
+        rmeta_claimed: Arc<AtomicBool>,
+    },
+    Plain,
+}
+
+struct PhaseACancelGuard(Option<tokio::sync::oneshot::Sender<()>>);
+
+impl PhaseACancelGuard {
+    fn new(tx: Option<tokio::sync::oneshot::Sender<()>>) -> Self {
+        Self(tx)
+    }
+
+    fn cancel(&mut self) {
+        if let Some(tx) = self.0.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+impl Drop for PhaseACancelGuard {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+enum PipelinedReadResult {
+    Inline {
+        digest: String,
+        data: Vec<u8>,
+    },
+    File {
+        digest: String,
+        size_bytes: u64,
+        temp_path: tempfile::TempPath,
+    },
+}
+
+fn parse_rmeta_artifact_line(line_buf: &[u8], emit_dir: &Path) -> Option<(PathBuf, String)> {
+    let trimmed = line_buf.trim_ascii();
+    if !trimmed.starts_with(b"{") {
+        return None;
+    }
+    let val = serde_json::from_slice::<serde_json::Value>(trimmed).ok()?;
+    if val.get("$message_type").and_then(|v| v.as_str()) != Some("artifact")
+        || val.get("emit").and_then(|v| v.as_str()) != Some("metadata")
+    {
+        return None;
+    }
+    let artifact_str = val.get("artifact").and_then(|v| v.as_str())?;
+    if !artifact_str.ends_with(".rmeta") {
+        return None;
+    }
+    let rel_buf = safe_fs::resolve_rel_under_root(
+        emit_dir,
+        "/__shardc__/emit",
+        Path::new(artifact_str),
+    )?;
+    let rel_path = rel_buf.to_str().map(str::to_string)?;
+    Some((rel_buf, rel_path))
+}
+
+fn read_and_hash_pipelined_rmeta(
+    emit_dir: &Path,
+    rel_buf: &Path,
+    job_dir: &Path,
+) -> anyhow::Result<PipelinedReadResult> {
+    use std::io::Read as _;
+    let mut file = safe_fs::open_confined_regular_file(emit_dir, rel_buf)?;
+    let size_bytes = file.metadata()?.len();
+    if size_bytes > MAX_PIPELINED_RMETA_BYTES as u64 {
+        anyhow::bail!(
+            "pipelined .rmeta {} size {} exceeds max {} bytes",
+            rel_buf.display(),
+            size_bytes,
+            MAX_PIPELINED_RMETA_BYTES
+        );
+    }
+    if size_bytes <= MAX_INLINE_OUTPUT_FILE_BYTES as u64 {
+        let data = safe_fs::read_opened_file_bounded(&mut file, MAX_INLINE_OUTPUT_FILE_BYTES)?;
+        if data.len() as u64 != size_bytes {
+            anyhow::bail!(
+                "pipelined .rmeta {} changed size while reading (metadata {}, read {})",
+                rel_buf.display(),
+                size_bytes,
+                data.len()
+            );
+        }
+        let digest = blake3::hash(&data).to_hex().to_string();
+        Ok(PipelinedReadResult::Inline { digest, data })
+    } else {
+        let mut tmp = tempfile::NamedTempFile::new_in(job_dir)?;
+        let mut hasher = blake3::Hasher::new();
+        let mut total_read: u64 = 0;
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let n = match file.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            };
+            total_read = total_read
+                .checked_add(n as u64)
+                .ok_or_else(|| anyhow::anyhow!("pipelined .rmeta size overflow"))?;
+            if total_read > MAX_PIPELINED_RMETA_BYTES as u64 {
+                anyhow::bail!(
+                    "pipelined .rmeta {} exceeded max {} bytes while streaming",
+                    rel_buf.display(),
+                    MAX_PIPELINED_RMETA_BYTES
+                );
+            }
+            hasher.update(&buf[..n]);
+            tmp.write_all(&buf[..n])?;
+        }
+        tmp.flush()?;
+        let digest = hasher.finalize().to_hex().to_string();
+        let temp_path = tmp.into_temp_path();
+        Ok(PipelinedReadResult::File {
+            digest,
+            size_bytes: total_read,
+            temp_path,
+        })
+    }
+}
+
+fn check_fast_rmeta_digest_mismatch(
+    outputs: &[OutputFile],
+    fast_rel_path: &str,
+    fast_digest: &str,
+) -> (bool, Option<String>) {
+    let stock_rmeta = outputs
+        .iter()
+        .find(|o| o.rel_path == fast_rel_path)
+        .or_else(|| outputs.iter().find(|o| o.rel_path.ends_with(".rmeta")));
+    match stock_rmeta {
+        Some(rmeta) => (rmeta.digest != fast_digest, Some(rmeta.digest.clone())),
+        None => (true, None),
+    }
+}
+
+struct FastRmetaPhaseAParams {
+    job_id: String,
+    job_dir: PathBuf,
+    ctl_dir: PathBuf,
+    phase_a_emit_dir: PathBuf,
+    phase_a_tmp_dir: PathBuf,
+    sandbox_root_str: String,
+    timeout: Duration,
+    bundle: crate::worker::fast_rmeta::FastRmetaBundle,
+    bwrap_bin: PathBuf,
+    max_job_fsize_bytes: u64,
+    helper_exe: Option<PathBuf>,
+    cgroup_cpu: crate::worker::cgroup::CgroupCpuController,
+    seccomp_mode: crate::worker::seccomp::SeccompMode,
+    derived_sysroot: PathBuf,
+    base_env_vars: Vec<(String, String)>,
+    phase_a_spawn_args: Vec<String>,
+    in_sandbox_cwd: String,
+    real_manifest_dir_mount: Option<String>,
+    real_out_dir_mount: Option<String>,
+    real_ws_manifest_root: Option<String>,
+    canonical_ws_rel_dir: Option<String>,
+    current_held_slots: u32,
+    min_memory_bytes: u64,
+    pipelined_tx: tokio::sync::mpsc::Sender<PipelinedMetadataEmit>,
+    cas_uploader: Arc<dyn OutputUploader>,
+    pipelined_uploaded_digests: Arc<std::sync::Mutex<HashSet<String>>>,
+    rmeta_claimed: Arc<AtomicBool>,
+    cancel_rx: tokio::sync::oneshot::Receiver<()>,
+}
+
+async fn run_fast_rmeta_phase_a_parallel(
+    params: FastRmetaPhaseAParams,
+) -> Option<(String, String)> {
+    let mut cancel_rx = params.cancel_rx;
+    let sleep = tokio::time::sleep(params.timeout);
+    tokio::pin!(sleep);
+
+    let (extra_env, phase_a_ld_preload) =
+        crate::worker::fast_rmeta::build_fast_rmeta_phase_a_env(&params.bundle);
+    let mut phase_a_env = params.base_env_vars;
+    phase_a_env.extend(extra_env);
+
+    let private_fifo = match crate::jobserver::PrivateJobserverFifo::create(
+        params.ctl_dir.join("fast_rmeta_jobserver.fifo"),
+        params.current_held_slots,
+    ) {
+        Ok(f) => f,
+        Err(e) => {
+            tracing::warn!(
+                job_id = %params.job_id,
+                error = %e,
+                "fast-rmeta Phase A failed creating private jobserver FIFO; falling back to stock"
+            );
+            return None;
+        }
+    };
+    let in_sandbox_fifo = format!("{CANONICAL_PREFIX}/ctl/fast_rmeta_jobserver.fifo");
+    let extra_ro_bind_dirs = [params.bundle.root_dir.as_path()];
+    let extra_ld_library_paths = [params.bundle.lib_dir.as_path()];
+    let spec = BwrapMountSpec {
+        bwrap_bin: &params.bwrap_bin,
+        job_dir: &params.job_dir,
+        ctl_dir: &params.ctl_dir,
+        rustc_bin: &params.bundle.rustc_bin,
+        rustc_sysroot: &params.derived_sysroot,
+        lld_driver_host_exe: None,
+        lld_bin_host: None,
+        dsymutil_bin_host: None,
+        bc_objs_host_dir: None,
+        bc_lld_sock_host_path: None,
+        lld_boost_sock_host_path: None,
+        dtlto_host_dir: None,
+        dtlto_read_only: false,
+        dtlto_sock_host_path: None,
+        mount_emit_dir: true,
+        doctest_capture_host_exe: None,
+        doctest_capture_host_dir: None,
+        cargo_locate_host_exe: params.helper_exe.as_deref(),
+        env_vars: &phase_a_env,
+        jobserver_fifo_in_sandbox: Some(&in_sandbox_fifo),
+        in_sandbox_cwd: &params.in_sandbox_cwd,
+        in_sandbox_args: &params.phase_a_spawn_args,
+        max_job_fsize_bytes: params.max_job_fsize_bytes,
+        real_manifest_dir_mount: params.real_manifest_dir_mount.as_deref(),
+        real_out_dir_mount: params.real_out_dir_mount.as_deref(),
+        real_ws_manifest_root: params.real_ws_manifest_root.as_deref(),
+        canonical_ws_rel_dir: params.canonical_ws_rel_dir.as_deref(),
+        cpu_slots: params.current_held_slots,
+        min_memory_bytes: params.min_memory_bytes,
+        cgroup_cpu: &params.cgroup_cpu,
+        seccomp_mode: params.seccomp_mode,
+        extra_ro_bind_dirs: &extra_ro_bind_dirs,
+        extra_ld_library_paths: &extra_ld_library_paths,
+        controlled_ld_preload: Some(phase_a_ld_preload.as_str()),
+        emit_dir_override: Some(&params.phase_a_emit_dir),
+        tmp_dir_override: Some(&params.phase_a_tmp_dir),
+    };
+    let (mut cmd, cgroup_guard, seccomp_guard) = match build_bwrap_rustc_command(&spec) {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!(
+                job_id = %params.job_id,
+                error = %e,
+                "fast-rmeta Phase A failed constructing bwrap command; falling back to stock"
+            );
+            return None;
+        }
+    };
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .process_group(0);
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!(
+                job_id = %params.job_id,
+                rustc = %params.bundle.rustc_bin.display(),
+                error = %e,
+                "fast-rmeta Phase A failed spawning rustc; falling back to stock"
+            );
+            return None;
+        }
+    };
+    drop(seccomp_guard);
+
+    let pid = child.id();
+    if let Some(pid) = pid {
+        prefer_for_oom_kill(pid);
+    }
+    let stderr_pipe = child.stderr.take().expect("Phase A stderr piped");
+    let emit_dir_c = params.phase_a_emit_dir.clone();
+    let stderr_task = tokio::spawn(async move {
+        let mut reader = BoundedStderrLineReader::new(
+            stderr_pipe,
+            MAX_RUSTC_STDIO_BYTES,
+            MAX_STDERR_LINE_BYTES,
+        );
+        let mut first_rmeta_line: Option<(PathBuf, String, Vec<u8>)> = None;
+        while let Some(line_buf) = reader.next_line(first_rmeta_line.is_none()).await? {
+            if let Some((rel_buf, rel_path)) = parse_rmeta_artifact_line(&line_buf, &emit_dir_c) {
+                first_rmeta_line = Some((rel_buf, rel_path, line_buf));
+            }
+        }
+        Ok::<(Option<(PathBuf, String, Vec<u8>)>, Vec<u8>), std::io::Error>((
+            first_rmeta_line,
+            reader.into_captured(),
+        ))
+    });
+    let mut pg_guard = ProcessGroupGuard::new_stderr_only(pid, stderr_task.abort_handle());
+
+    let status = tokio::select! {
+        biased;
+        _ = &mut cancel_rx => {
+            kill_child_pg_and_wait(pid, &mut child, &mut pg_guard).await;
+            drop(cgroup_guard);
+            drop(pg_guard);
+            drop(private_fifo);
+            return None;
+        }
+        _ = &mut sleep => {
+            kill_child_pg_and_wait(pid, &mut child, &mut pg_guard).await;
+            drop(cgroup_guard);
+            drop(pg_guard);
+            drop(private_fifo);
+            return None;
+        }
+        res = child.wait() => {
+            pg_guard.disarm_process();
+            match res {
+                Ok(status) => status,
+                Err(e) => {
+                    tracing::warn!(
+                        job_id = %params.job_id,
+                        error = %e,
+                        "fast-rmeta Phase A child wait failed; falling back to stock"
+                    );
+                    drop(cgroup_guard);
+                    drop(pg_guard);
+                    drop(private_fifo);
+                    return None;
+                }
+            }
+        }
+    };
+
+    let stderr_res = tokio::select! {
+        biased;
+        _ = &mut cancel_rx => {
+            drop(cgroup_guard);
+            drop(pg_guard);
+            drop(private_fifo);
+            return None;
+        }
+        _ = &mut sleep => {
+            drop(cgroup_guard);
+            drop(pg_guard);
+            drop(private_fifo);
+            return None;
+        }
+        res = stderr_task => res,
+    };
+    pg_guard.disarm_readers();
+    drop(cgroup_guard);
+    drop(pg_guard);
+    drop(private_fifo);
+
+    let (first_rmeta_line, stderr_captured) = match stderr_res {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => {
+            tracing::warn!(
+                job_id = %params.job_id,
+                status = ?status,
+                error = %e,
+                "fast-rmeta Phase A stderr read failed; falling back to stock"
+            );
+            return None;
+        }
+        Err(e) => {
+            tracing::warn!(
+                job_id = %params.job_id,
+                status = ?status,
+                error = %e,
+                "fast-rmeta Phase A stderr task failed; falling back to stock"
+            );
+            return None;
+        }
+    };
+    let stderr_tail_slice = &stderr_captured[stderr_captured.len().saturating_sub(2048)..];
+    if !status.success() {
+        tracing::warn!(
+            job_id = %params.job_id,
+            status = ?status,
+            stderr_tail = %String::from_utf8_lossy(stderr_tail_slice),
+            "fast-rmeta Phase A exited non-zero; falling back to stock"
+        );
+        return None;
+    }
+    let Some((rel_buf, rel_path, line_buf)) = first_rmeta_line else {
+        tracing::warn!(
+            job_id = %params.job_id,
+            status = ?status,
+            stderr_tail = %String::from_utf8_lossy(stderr_tail_slice),
+            "fast-rmeta Phase A exited 0 without valid .rmeta artifact line; falling back to stock"
+        );
+        return None;
+    };
+
+    // If Phase B already emitted .rmeta, skip reading/uploading.
+    if params.rmeta_claimed.load(Ordering::Acquire) {
+        return None;
+    }
+
+    let emit_dir_c = params.phase_a_emit_dir.clone();
+    let job_dir_c = params.job_dir.clone();
+    let rel_buf_c = rel_buf.clone();
+    let read_item = match tokio::task::spawn_blocking(move || {
+        read_and_hash_pipelined_rmeta(&emit_dir_c, &rel_buf_c, &job_dir_c)
+    })
+    .await
+    {
+        Ok(Ok(item)) => item,
+        Ok(Err(e)) => {
+            tracing::warn!(
+                job_id = %params.job_id,
+                rel_path = %rel_path,
+                error = %e,
+                "fast-rmeta Phase A failed reading .rmeta artifact; falling back to stock"
+            );
+            return None;
+        }
+        Err(e) => {
+            tracing::warn!(
+                job_id = %params.job_id,
+                rel_path = %rel_path,
+                error = %e,
+                "fast-rmeta Phase A .rmeta read task panicked; falling back to stock"
+            );
+            return None;
+        }
+    };
+
+    let (digest, size_bytes, inline_blob) = match read_item {
+        PipelinedReadResult::Inline { digest, data } => {
+            let size_bytes = data.len() as u64;
+            (digest.clone(), size_bytes, Some(encode_inline_blob(digest, data)))
+        }
+        PipelinedReadResult::File {
+            digest,
+            size_bytes,
+            temp_path,
+        } => {
+            let upload_res = tokio::select! {
+                biased;
+                _ = &mut cancel_rx => {
+                    drop(temp_path);
+                    return None;
+                }
+                _ = &mut sleep => {
+                    drop(temp_path);
+                    return None;
+                }
+                res = params.cas_uploader.upload_pipelined_file(
+                    &digest,
+                    temp_path.to_path_buf(),
+                    size_bytes,
+                ) => res,
+            };
+            drop(temp_path);
+            if let Err(e) = upload_res {
+                tracing::warn!(
+                    job_id = %params.job_id,
+                    %digest,
+                    error = %e,
+                    "fast-rmeta Phase A failed uploading .rmeta artifact; falling back to stock"
+                );
+                return None;
+            }
+            params
+                .pipelined_uploaded_digests
+                .lock()
+                .expect("pipelined_uploaded_digests mutex poisoned")
+                .insert(digest.clone());
+            (digest, size_bytes, None)
+        }
+    };
+
+    // Atomically claim the single pipelined .rmeta emit slot; if Phase B beat us, skip emit.
+    if params
+        .rmeta_claimed
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return None;
+    }
+
+    let json_artifact_line = normalize_worker_stderr(&line_buf, &params.sandbox_root_str);
+    if let Err(e) = params
+        .pipelined_tx
+        .send(PipelinedMetadataEmit {
+            metadata: OutputFile {
+                rel_path: rel_path.clone(),
+                digest: digest.clone(),
+                size_bytes,
+                is_executable: false,
+            },
+            json_artifact_line,
+            inline_blob,
+            defer_slot_release: true,
+        })
+        .await
+    {
+        tracing::debug!(
+            job_id = %params.job_id,
+            error = %e,
+            "fast-rmeta Phase A failed sending pipelined metadata event; falling back to stock"
+        );
+        return None;
+    }
+
+    Some((rel_path, digest))
 }
 
 fn should_strip_dtlto_env_key(key: &str) -> bool {
@@ -6510,11 +7637,17 @@ fn build_dtlto_job_telemetry(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
+    let effective_thin_link_ms =
+        if phase.thin_link_backend == "shardc-thin-link" && phase.thin_link_ms > 0 {
+            phase.thin_link_ms
+        } else {
+            thin_link_ms
+        };
     if wall_ms == 0
         && local_fallback_jobs == 0
         && fallback_reason.is_none()
         && phase.stage_ms == 0
-        && thin_link_ms == 0
+        && effective_thin_link_ms == 0
         && phase.parse_dist_ms == 0
         && phase.s3_upload_ms == 0
         && phase.materialize_ms == 0
@@ -6522,6 +7655,7 @@ fn build_dtlto_job_telemetry(
         && !phase.prelink_hit
         && phase.prelink_miss_reason.is_empty()
         && !phase.used_mold
+        && phase.stage_breakdown.is_empty()
     {
         None
     } else {
@@ -6533,18 +7667,34 @@ fn build_dtlto_job_telemetry(
             local_fallback_jobs,
             fallback_reason: fallback_reason.unwrap_or_default().to_string(),
             stage_ms: phase.stage_ms,
-            thin_link_ms,
+            thin_link_ms: effective_thin_link_ms,
             parse_dist_ms: phase.parse_dist_ms,
             s3_upload_ms: phase.s3_upload_ms,
             materialize_ms: phase.materialize_ms,
             final_link_ms,
             prelink_hit: phase.prelink_hit,
-            prelink_miss_reason: phase.prelink_miss_reason,
+            prelink_miss_reason: if !phase.prelink_hit && !phase.thin_link_backend.is_empty() {
+                let backend_tag = if phase.thin_link_backend == "shardc-thin-link"
+                    && !phase.thin_link_stats_tag.is_empty()
+                {
+                    format!("{}|{}", phase.thin_link_backend, phase.thin_link_stats_tag)
+                } else {
+                    phase.thin_link_backend
+                };
+                if phase.prelink_miss_reason.is_empty() {
+                    backend_tag
+                } else {
+                    format!("{}|{}", phase.prelink_miss_reason, backend_tag)
+                }
+            } else {
+                phase.prelink_miss_reason
+            },
             used_mold: phase.used_mold,
             coord_head_ms: 0,
             fleet_compute_ms: 0,
             slowest_task_ms: 0,
             slowest_bc_name: String::new(),
+            stage_breakdown: phase.stage_breakdown,
         })
     }
 }
@@ -6560,6 +7710,7 @@ fn log_dtlto_worker_telemetry(
             exit_code,
             wall_ms = t.wall_ms,
             stage_ms = t.stage_ms,
+            stage_breakdown = %t.stage_breakdown,
             thin_link_ms = t.thin_link_ms,
             parse_dist_ms = t.parse_dist_ms,
             s3_upload_ms = t.s3_upload_ms,
@@ -7101,6 +8252,41 @@ impl Executor for LocalProcessExecutor {
         let mut dtlto_thin_link_ms: u64 = 0;
         let mut dtlto_final_link_ms: u64 = 0;
         let mut attempt = 0u8;
+        let can_pipeline_rmeta = ctx.link_mode == LinkMode::None
+            && ctx.shard_execution.is_none()
+            && !is_bitcode_shard
+            && ctx.rustdoc_test.is_none()
+            && should_pipeline_rmeta(&ctx.normalized_args);
+        if !can_pipeline_rmeta {
+            drop(pipelined_tx_opt.take());
+        }
+        let pipelined_uploaded_digests: Arc<std::sync::Mutex<HashSet<String>>> =
+            Arc::new(std::sync::Mutex::new(HashSet::new()));
+        let mut fast_rmeta_cfg_opt = ctx.fast_rmeta.take();
+        let mut phase_a_emitted: Option<(String, String)> = None;
+        let mut phase_a_handle: Option<tokio::task::JoinHandle<Option<(String, String)>>> = None;
+        let mut phase_a_cancel_guard = PhaseACancelGuard::new(None);
+        let mut phase_a_rmeta_claimed: Option<Arc<AtomicBool>> = None;
+        let derived_sysroot = sysroot_lld_env
+            .as_ref()
+            .map(|e| e.rustc_sysroot.clone())
+            .or_else(|| {
+                let bin_dir = ctx.rustc_bin.parent()?;
+                if bin_dir.file_name() == Some(std::ffi::OsStr::new("bin")) {
+                    bin_dir
+                        .parent()
+                        .filter(|p| *p != Path::new("/"))
+                        .map(Path::to_path_buf)
+                } else {
+                    Some(bin_dir.to_path_buf())
+                }
+            })
+            .unwrap_or_else(|| {
+                ctx.rustc_bin
+                    .parent()
+                    .unwrap_or(Path::new("/usr"))
+                    .to_path_buf()
+            });
 
         let (stdout, stderr, mut bc_driver, pipelined_uploaded_digests) = 'attempt_loop: loop {
             if ctx.rustdoc_test.is_some() {
@@ -7232,6 +8418,43 @@ impl Executor for LocalProcessExecutor {
                 false
             };
 
+            let mut fast_rmeta_armed =
+                if can_pipeline_rmeta && pipelined_tx_opt.is_some() && bwrap_cfg.is_some() {
+                    fast_rmeta_cfg_opt.take()
+                } else {
+                    fast_rmeta_cfg_opt.take();
+                    None
+                };
+            let phase_a_spawn_args = if fast_rmeta_armed.is_some() {
+                let phase_a_final_args = crate::worker::fast_rmeta::build_fast_rmeta_phase_a_args(
+                    &final_args,
+                    &derived_sysroot,
+                );
+                let phase_a_total_arg_bytes: usize =
+                    phase_a_final_args.iter().map(String::len).sum();
+                if phase_a_total_arg_bytes > RSP_ARG_THRESHOLD_BYTES
+                    && phase_a_final_args
+                        .iter()
+                        .all(|arg| !arg.contains('\n') && !arg.contains('\r'))
+                {
+                    let rsp_path = ctx.sandbox.ctl_dir.join("fast_rmeta_args.rsp");
+                    let rsp_body = phase_a_final_args.join("\n");
+                    if let Err(e) = tokio::fs::write(&rsp_path, rsp_body).await {
+                        return ExecutionOutcome::ExecutionError(format!(
+                            "failed to write fast_rmeta_args.rsp {}: {e}",
+                            rsp_path.display()
+                        ));
+                    }
+                    Some(vec![format!(
+                        "@{CANONICAL_PREFIX}/ctl/fast_rmeta_args.rsp"
+                    )])
+                } else {
+                    Some(phase_a_final_args)
+                }
+            } else {
+                None
+            };
+
             let total_arg_bytes: usize = final_args.iter().map(String::len).sum();
             let spawn_args = if total_arg_bytes > RSP_ARG_THRESHOLD_BYTES
                 && final_args
@@ -7264,38 +8487,6 @@ impl Executor for LocalProcessExecutor {
                 seccomp_mode,
             )) = bwrap_cfg
             {
-                let private_fifo = match crate::jobserver::PrivateJobserverFifo::create(
-                    ctx.sandbox.ctl_dir.join("jobserver.fifo"),
-                    current_held_slots,
-                ) {
-                    Ok(f) => f,
-                    Err(e) => {
-                        return ExecutionOutcome::ExecutionError(format!(
-                            "failed creating private jobserver FIFO: {e:#}"
-                        ));
-                    }
-                };
-                let in_sandbox_fifo = format!("{CANONICAL_PREFIX}/ctl/jobserver.fifo");
-                let derived_sysroot = sysroot_lld_env
-                    .as_ref()
-                    .map(|e| e.rustc_sysroot.clone())
-                    .or_else(|| {
-                        let bin_dir = ctx.rustc_bin.parent()?;
-                        if bin_dir.file_name() == Some(std::ffi::OsStr::new("bin")) {
-                            bin_dir
-                                .parent()
-                                .filter(|p| *p != Path::new("/"))
-                                .map(Path::to_path_buf)
-                        } else {
-                            Some(bin_dir.to_path_buf())
-                        }
-                    })
-                    .unwrap_or_else(|| {
-                        ctx.rustc_bin
-                            .parent()
-                            .unwrap_or(Path::new("/usr"))
-                            .to_path_buf()
-                    });
                 let is_darwin_sysroot = sysroot_lld_env
                     .as_ref()
                     .is_some_and(|e| e.flavor == crate::client::sysroot::SysrootFlavor::Darwin);
@@ -7447,6 +8638,99 @@ impl Executor for LocalProcessExecutor {
                 } else {
                     format!("{CANONICAL_PREFIX}/src")
                 };
+
+                if let (Some(fast_cfg), Some(phase_a_args), Some(pipelined_tx)) = (
+                    fast_rmeta_armed.as_ref(),
+                    phase_a_spawn_args.as_deref(),
+                    pipelined_tx_opt.as_ref(),
+                ) {
+                    let phase_a_emit_dir = ctx.sandbox.job_dir.join("emit_fast_rmeta");
+                    let phase_a_tmp_dir = ctx.sandbox.job_dir.join("tmp_fast_rmeta");
+                    match std::fs::create_dir_all(&phase_a_emit_dir)
+                        .and_then(|_| std::fs::create_dir_all(&phase_a_tmp_dir))
+                    {
+                        Ok(()) => {
+                            let rmeta_claimed = Arc::new(AtomicBool::new(false));
+                            let (phase_a_cancel_tx, phase_a_cancel_rx) =
+                                tokio::sync::oneshot::channel();
+                            phase_a_cancel_guard = PhaseACancelGuard::new(Some(phase_a_cancel_tx));
+                            phase_a_rmeta_claimed = Some(Arc::clone(&rmeta_claimed));
+                            phase_a_handle = Some(tokio::spawn(run_fast_rmeta_phase_a_parallel(
+                                FastRmetaPhaseAParams {
+                                    job_id: ctx.job_id.clone(),
+                                    job_dir: ctx.sandbox.job_dir.clone(),
+                                    ctl_dir: ctx.sandbox.ctl_dir.clone(),
+                                    phase_a_emit_dir,
+                                    phase_a_tmp_dir,
+                                    sandbox_root_str: sandbox_root_str.to_string(),
+                                    timeout: ctx.timeout,
+                                    bundle: fast_cfg.bundle.clone(),
+                                    bwrap_bin: bwrap_bin.to_path_buf(),
+                                    max_job_fsize_bytes,
+                                    helper_exe: helper_exe
+                                        .or(self.helper_exe.as_deref())
+                                        .map(Path::to_path_buf),
+                                    cgroup_cpu: cgroup_cpu.clone(),
+                                    seccomp_mode,
+                                    derived_sysroot: derived_sysroot.clone(),
+                                    base_env_vars: env_vars.clone(),
+                                    phase_a_spawn_args: phase_a_args.to_vec(),
+                                    in_sandbox_cwd: in_sandbox_cwd.clone(),
+                                    real_manifest_dir_mount: real_manifest_dir_mount
+                                        .map(str::to_string),
+                                    real_out_dir_mount: real_out_dir_mount.map(str::to_string),
+                                    real_ws_manifest_root: real_ws_manifest_root
+                                        .map(str::to_string),
+                                    canonical_ws_rel_dir: canonical_ws_rel_dir.map(str::to_string),
+                                    current_held_slots,
+                                    min_memory_bytes: ctx.min_memory_bytes,
+                                    pipelined_tx: pipelined_tx.clone(),
+                                    cas_uploader: Arc::clone(&cas_uploader),
+                                    pipelined_uploaded_digests: Arc::clone(
+                                        &pipelined_uploaded_digests,
+                                    ),
+                                    rmeta_claimed,
+                                    cancel_rx: phase_a_cancel_rx,
+                                },
+                            )));
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                job_id = %ctx.job_id,
+                                error = %e,
+                                "failed creating isolated fast-rmeta Phase A dirs; falling back to stock"
+                            );
+                        }
+                    }
+                }
+
+                let private_fifo = match crate::jobserver::PrivateJobserverFifo::create(
+                    ctx.sandbox.ctl_dir.join("jobserver.fifo"),
+                    current_held_slots,
+                ) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        return ExecutionOutcome::ExecutionError(format!(
+                            "failed creating private jobserver FIFO: {e:#}"
+                        ));
+                    }
+                };
+                let in_sandbox_fifo = format!("{CANONICAL_PREFIX}/ctl/jobserver.fifo");
+                let phase_b_ld_preload = if phase_a_handle.is_some() {
+                    fast_rmeta_armed.as_ref().map(|c| {
+                        crate::worker::fast_rmeta::build_fast_rmeta_phase_b_ld_preload(&c.bundle)
+                    })
+                } else {
+                    None
+                };
+                let phase_b_ro_dirs: Vec<&Path> = if phase_a_handle.is_some() {
+                    fast_rmeta_armed
+                        .as_ref()
+                        .map(|c| vec![c.bundle.root_dir.as_path()])
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
                 let spec = BwrapMountSpec {
                     bwrap_bin,
                     job_dir: &ctx.sandbox.job_dir,
@@ -7491,6 +8775,11 @@ impl Executor for LocalProcessExecutor {
                     min_memory_bytes: ctx.min_memory_bytes,
                     cgroup_cpu,
                     seccomp_mode,
+                    extra_ro_bind_dirs: &phase_b_ro_dirs,
+                    extra_ld_library_paths: &[],
+                    controlled_ld_preload: phase_b_ld_preload.as_deref(),
+                    emit_dir_override: None,
+                    tmp_dir_override: None,
                 };
                 match build_bwrap_rustc_command(&spec) {
                     Ok((c, cg_guard, seccomp_guard)) => (
@@ -7734,38 +9023,45 @@ impl Executor for LocalProcessExecutor {
 
         let stdout_task =
             tokio::spawn(async move { read_pipe_bounded(stdout_pipe, MAX_RUSTC_STDIO_BYTES).await });
-        let pipelined_tx = if ctx.link_mode == LinkMode::None
-            && ctx.shard_execution.is_none()
-            && !is_bitcode_shard
-            && ctx.rustdoc_test.is_none()
-            && should_pipeline_rmeta(&ctx.normalized_args)
+        let (mut stderr_mode, pipelined_rmeta_expected) = if let Some(rmeta_claimed) =
+            phase_a_rmeta_claimed.take()
         {
-            pipelined_tx_opt.take()
+            let phase_b_done_tx = fast_rmeta_armed
+                .as_mut()
+                .and_then(|c| c.phase_b_frontend_done_tx.take());
+            if let Some(pipelined_tx) = pipelined_tx_opt.take() {
+                (
+                    StderrPipelineMode::ParallelFastRmeta {
+                        pipelined_tx,
+                        phase_b_done_tx,
+                        rmeta_claimed,
+                    },
+                    true,
+                )
+            } else {
+                (StderrPipelineMode::Plain, false)
+            }
+        } else if can_pipeline_rmeta {
+            if let Some(pipelined_tx) = pipelined_tx_opt.take() {
+                (StderrPipelineMode::NormalPipeline(pipelined_tx), true)
+            } else {
+                (StderrPipelineMode::Plain, false)
+            }
         } else {
             drop(pipelined_tx_opt.take());
-            None
+            (StderrPipelineMode::Plain, false)
         };
-        let pipelined_uploaded_digests: Arc<std::sync::Mutex<HashSet<String>>> =
-            Arc::new(std::sync::Mutex::new(HashSet::new()));
-        let stderr_task = if let Some(pipelined_tx) = pipelined_tx {
+        let pipelined_rmeta_emitted = Arc::new(AtomicBool::new(false));
+        let stderr_task = if matches!(stderr_mode, StderrPipelineMode::Plain) {
+            tokio::spawn(async move { read_pipe_bounded(stderr_pipe, MAX_RUSTC_STDIO_BYTES).await })
+        } else {
             let emit_dir = ctx.sandbox.emit_dir.clone();
             let job_dir = ctx.sandbox.job_dir.clone();
             let sandbox_root = sandbox_root_str.to_string();
             let uploader_c = Arc::clone(&cas_uploader);
             let uploaded_digests_c = Arc::clone(&pipelined_uploaded_digests);
+            let rmeta_emitted_c = Arc::clone(&pipelined_rmeta_emitted);
             tokio::spawn(async move {
-                enum PipelinedReadResult {
-                    Inline {
-                        digest: String,
-                        data: Vec<u8>,
-                    },
-                    File {
-                        digest: String,
-                        size_bytes: u64,
-                        temp_path: tempfile::TempPath,
-                    },
-                }
-
                 let mut reader = BoundedStderrLineReader::new(
                     stderr_pipe,
                     MAX_RUSTC_STDIO_BYTES,
@@ -7774,185 +9070,140 @@ impl Executor for LocalProcessExecutor {
                 let mut seen_rel_paths: HashSet<PathBuf> = HashSet::new();
                 let mut pipelined_events: usize = 0;
                 while let Some(line_buf) = reader
-                    .next_line(pipelined_events < MAX_PIPELINED_METADATA_EVENTS)
+                    .next_line(match &stderr_mode {
+                        StderrPipelineMode::NormalPipeline(_) => {
+                            pipelined_events < MAX_PIPELINED_METADATA_EVENTS
+                        }
+                        StderrPipelineMode::ParallelFastRmeta { .. } => {
+                            !rmeta_emitted_c.load(Ordering::Acquire)
+                        }
+                        StderrPipelineMode::Plain => false,
+                    })
                     .await?
                 {
-                    let trimmed = line_buf.trim_ascii();
-                    if !trimmed.starts_with(b"{") {
-                        continue;
-                    }
-                    let Ok(val) = serde_json::from_slice::<serde_json::Value>(trimmed) else {
-                        continue;
-                    };
-                    if val.get("$message_type").and_then(|v| v.as_str()) != Some("artifact")
-                        || val.get("emit").and_then(|v| v.as_str()) != Some("metadata")
-                    {
-                        continue;
-                    }
-                    let Some(artifact_str) = val.get("artifact").and_then(|v| v.as_str()) else {
-                        continue;
-                    };
-                    if !artifact_str.ends_with(".rmeta") {
-                        continue;
-                    }
-                    let Some(rel_buf) = safe_fs::resolve_rel_under_root(
-                        &emit_dir,
-                        "/__shardc__/emit",
-                        Path::new(artifact_str),
-                    ) else {
-                        continue;
-                    };
-                    let Some(rel_path) = rel_buf.to_str().map(str::to_string) else {
+                    let Some((rel_buf, rel_path)) =
+                        parse_rmeta_artifact_line(&line_buf, &emit_dir)
+                    else {
                         continue;
                     };
                     if !seen_rel_paths.insert(rel_buf.clone()) {
                         continue;
                     }
                     pipelined_events += 1;
-                    let emit_dir_c = emit_dir.clone();
-                    let rel_buf_c = rel_buf.clone();
-                    let job_dir_c = job_dir.clone();
-                    let read_res = tokio::task::spawn_blocking(
-                        move || -> anyhow::Result<PipelinedReadResult> {
-                            use std::io::Read as _;
-                            let mut file =
-                                safe_fs::open_confined_regular_file(&emit_dir_c, &rel_buf_c)?;
-                            let size_bytes = file.metadata()?.len();
-                            if size_bytes > MAX_PIPELINED_RMETA_BYTES as u64 {
-                                anyhow::bail!(
-                                    "pipelined .rmeta {} size {} exceeds max {} bytes",
-                                    rel_buf_c.display(),
-                                    size_bytes,
-                                    MAX_PIPELINED_RMETA_BYTES
-                                );
-                            }
-                            if size_bytes <= MAX_INLINE_OUTPUT_FILE_BYTES as u64 {
-                                let data = safe_fs::read_opened_file_bounded(
-                                    &mut file,
-                                    MAX_INLINE_OUTPUT_FILE_BYTES,
-                                )?;
-                                if data.len() as u64 != size_bytes {
-                                    anyhow::bail!(
-                                        "pipelined .rmeta {} changed size while reading (metadata {}, read {})",
-                                        rel_buf_c.display(),
-                                        size_bytes,
-                                        data.len()
-                                    );
-                                }
-                                let digest = blake3::hash(&data).to_hex().to_string();
-                                Ok(PipelinedReadResult::Inline { digest, data })
-                            } else {
-                                let mut tmp = tempfile::NamedTempFile::new_in(&job_dir_c)?;
-                                let mut hasher = blake3::Hasher::new();
-                                let mut total_read: u64 = 0;
-                                let mut buf = vec![0u8; 64 * 1024];
-                                loop {
-                                    let n = match file.read(&mut buf) {
-                                        Ok(0) => break,
-                                        Ok(n) => n,
-                                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
-                                            continue;
-                                        }
-                                        Err(e) => return Err(e.into()),
-                                    };
-                                    total_read = total_read
-                                        .checked_add(n as u64)
-                                        .ok_or_else(|| {
-                                            anyhow::anyhow!("pipelined .rmeta size overflow")
-                                        })?;
-                                    if total_read > MAX_PIPELINED_RMETA_BYTES as u64 {
-                                        anyhow::bail!(
-                                            "pipelined .rmeta {} exceeded max {} bytes while streaming",
-                                            rel_buf_c.display(),
-                                            MAX_PIPELINED_RMETA_BYTES
-                                        );
-                                    }
-                                    hasher.update(&buf[..n]);
-                                    tmp.write_all(&buf[..n])?;
-                                }
-                                tmp.flush()?;
-                                let digest = hasher.finalize().to_hex().to_string();
-                                let temp_path = tmp.into_temp_path();
-                                Ok(PipelinedReadResult::File {
-                                    digest,
-                                    size_bytes: total_read,
-                                    temp_path,
-                                })
-                            }
-                        },
-                    )
-                    .await;
-                    let read_item = match read_res {
-                        Ok(Ok(item)) => item,
-                        Ok(Err(e)) => {
-                            tracing::warn!(
-                                rel_path = %rel_path,
-                                max_bytes = MAX_PIPELINED_RMETA_BYTES,
-                                error = %e,
-                                "skipping pipelined .rmeta artifact"
-                            );
-                            continue;
-                        }
-                        Err(e) => {
-                            tracing::debug!(
-                                rel_path = %rel_path,
-                                error = %e,
-                                "pipelined .rmeta read task failed"
-                            );
-                            continue;
-                        }
-                    };
-                    let (digest, size_bytes, inline_blob) = match read_item {
-                        PipelinedReadResult::Inline { digest, data } => {
-                            let size_bytes = data.len() as u64;
-                            (digest.clone(), size_bytes, Some(encode_inline_blob(digest, data)))
-                        }
-                        PipelinedReadResult::File {
-                            digest,
-                            size_bytes,
-                            temp_path,
+                    rmeta_emitted_c.store(true, Ordering::Release);
+                    let emit_tx_opt = match &mut stderr_mode {
+                        StderrPipelineMode::ParallelFastRmeta {
+                            pipelined_tx,
+                            phase_b_done_tx,
+                            rmeta_claimed,
                         } => {
-                            let upload_res = uploader_c
-                                .upload_pipelined_file(&digest, temp_path.to_path_buf(), size_bytes)
-                                .await;
-                            drop(temp_path);
-                            if let Err(e) = upload_res {
+                            if rmeta_claimed
+                                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                                .is_ok()
+                            {
+                                let _ = phase_b_done_tx.take();
+                                Some(pipelined_tx)
+                            } else {
+                                if let Some(t) = phase_b_done_tx.take() {
+                                    let _ = t.send(());
+                                }
+                                None
+                            }
+                        }
+                        StderrPipelineMode::NormalPipeline(pipelined_tx) => Some(pipelined_tx),
+                        StderrPipelineMode::Plain => None,
+                    };
+                    if let Some(pipelined_tx) = emit_tx_opt {
+                        let emit_dir_c = emit_dir.clone();
+                        let rel_buf_c = rel_buf.clone();
+                        let job_dir_c = job_dir.clone();
+                        let read_res = tokio::task::spawn_blocking(move || {
+                            read_and_hash_pipelined_rmeta(&emit_dir_c, &rel_buf_c, &job_dir_c)
+                        })
+                        .await;
+                        let read_item = match read_res {
+                            Ok(Ok(item)) => item,
+                            Ok(Err(e)) => {
                                 tracing::warn!(
-                                    %digest,
+                                    rel_path = %rel_path,
                                     max_bytes = MAX_PIPELINED_RMETA_BYTES,
                                     error = %e,
-                                    "failed uploading pipelined .rmeta artifact"
+                                    "skipping pipelined .rmeta artifact"
                                 );
                                 continue;
                             }
-                            uploaded_digests_c
-                                .lock()
-                                .expect("pipelined_uploaded_digests mutex poisoned")
-                                .insert(digest.clone());
-                            (digest, size_bytes, None)
-                        }
-                    };
-                    let json_artifact_line = normalize_worker_stderr(&line_buf, &sandbox_root);
-                    if let Err(e) = pipelined_tx
-                        .send(PipelinedMetadataEmit {
-                            metadata: OutputFile {
-                                rel_path,
+                            Err(e) => {
+                                tracing::debug!(
+                                    rel_path = %rel_path,
+                                    error = %e,
+                                    "pipelined .rmeta read task failed"
+                                );
+                                continue;
+                            }
+                        };
+                        let (digest, size_bytes, inline_blob) = match read_item {
+                            PipelinedReadResult::Inline { digest, data } => {
+                                let size_bytes = data.len() as u64;
+                                (
+                                    digest.clone(),
+                                    size_bytes,
+                                    Some(encode_inline_blob(digest, data)),
+                                )
+                            }
+                            PipelinedReadResult::File {
                                 digest,
                                 size_bytes,
-                                is_executable: false,
-                            },
-                            json_artifact_line,
-                            inline_blob,
-                        })
-                        .await
-                    {
-                        tracing::debug!(error = %e, "failed sending pipelined metadata event");
+                                temp_path,
+                            } => {
+                                let upload_res = uploader_c
+                                    .upload_pipelined_file(
+                                        &digest,
+                                        temp_path.to_path_buf(),
+                                        size_bytes,
+                                    )
+                                    .await;
+                                drop(temp_path);
+                                if let Err(e) = upload_res {
+                                    tracing::warn!(
+                                        %digest,
+                                        max_bytes = MAX_PIPELINED_RMETA_BYTES,
+                                        error = %e,
+                                        "failed uploading pipelined .rmeta artifact"
+                                    );
+                                    continue;
+                                }
+                                uploaded_digests_c
+                                    .lock()
+                                    .expect("pipelined_uploaded_digests mutex poisoned")
+                                    .insert(digest.clone());
+                                (digest, size_bytes, None)
+                            }
+                        };
+                        let json_artifact_line =
+                            normalize_worker_stderr(&line_buf, &sandbox_root);
+                        if let Err(e) = pipelined_tx
+                            .send(PipelinedMetadataEmit {
+                                metadata: OutputFile {
+                                    rel_path,
+                                    digest,
+                                    size_bytes,
+                                    is_executable: false,
+                                },
+                                json_artifact_line,
+                                inline_blob,
+                                defer_slot_release: false,
+                            })
+                            .await
+                        {
+                            tracing::debug!(
+                                error = %e,
+                                "failed sending pipelined metadata event"
+                            );
+                        }
                     }
                 }
                 Ok::<Vec<u8>, std::io::Error>(reader.into_captured())
             })
-        } else {
-            tokio::spawn(async move { read_pipe_bounded(stderr_pipe, MAX_RUSTC_STDIO_BYTES).await })
         };
         let mut pg_guard = ProcessGroupGuard::new(
             pid,
@@ -8462,7 +9713,13 @@ impl Executor for LocalProcessExecutor {
             } else {
                 3
             };
-            let mut reclaim_tracker = SlotReclaimTracker::new(required_stable_ticks);
+            let arm_min_in_use = slot_reclaim_arm_min_in_use(
+                current_held_slots,
+                ctx.parallel_frontend_threads,
+                pipelined_rmeta_expected,
+            );
+            let mut reclaim_tracker =
+                SlotReclaimTracker::new_with_arm_threshold(required_stable_ticks, arm_min_in_use);
             let child_spawned_at = std::time::Instant::now();
             let mut stage_done_at: Option<std::time::Instant> = None;
             let mut dist_start_at: Option<std::time::Instant> = None;
@@ -8544,6 +9801,11 @@ impl Executor for LocalProcessExecutor {
                                             "dtlto Distribute completed timing"
                                         );
                                     }
+                                } else if dtlto_distribute_handled && !distribute_handled {
+                                    dtlto_distribute_handled = false;
+                                    dist_done_at = None;
+                                    stage_done_at = Some(std::time::Instant::now());
+                                    dtlto_thin_link_ms = 0;
                                 }
                                 if !acquired_rlib_pins.is_empty() {
                                     dtlto_rlib_pins.extend(acquired_rlib_pins);
@@ -8656,6 +9918,9 @@ impl Executor for LocalProcessExecutor {
                         }
                     }
                     _ = reclaim_interval.tick(), if reclaim_enabled && !lld_boost_handled && dtlto_conn_fut.is_none() => {
+                        if pipelined_rmeta_expected && !pipelined_rmeta_emitted.load(Ordering::Acquire) {
+                            continue;
+                        }
                         if let Some(ref fifo) = private_fifo {
                             let cap = fifo.current_capacity();
                             if cap > 1
@@ -8693,6 +9958,13 @@ impl Executor for LocalProcessExecutor {
                                             if cgroup_guard.is_some() {
                                                 last_cgroup_slots = new_slots;
                                             }
+                                            tracing::debug!(
+                                                job_id = %ctx.job_id,
+                                                drained,
+                                                new_slots,
+                                                elapsed_ms = child_spawned_at.elapsed().as_millis() as u64,
+                                                "reclaimed idle jobserver slots"
+                                            );
                                             if let Some(ref tx) = ctx.slot_control_tx {
                                                 let _ = tx.send(SlotControlMsg::Release(drained));
                                             }
@@ -8784,6 +10056,12 @@ impl Executor for LocalProcessExecutor {
             res = stderr_task => res,
         };
         pg_guard.disarm_readers();
+        phase_a_cancel_guard.cancel();
+        if let Some(handle) = phase_a_handle.take()
+            && let Ok(emitted) = handle.await
+        {
+            phase_a_emitted = emitted;
+        }
         let stderr_raw = match stderr_res {
             Ok(Ok(bytes)) => bytes,
             Ok(Err(e)) => {
@@ -8841,6 +10119,7 @@ impl Executor for LocalProcessExecutor {
                 inline_outputs: Vec::new(),
                 dtlto_fallback,
                 dtlto_telemetry,
+                fast_rmeta_mismatch: false,
             };
         }
 
@@ -9012,6 +10291,9 @@ impl Executor for LocalProcessExecutor {
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .clear();
+                        dtlto_abort_state
+                            .thin_link_fallback_used
+                            .store(false, std::sync::atomic::Ordering::Release);
                         dtlto_rlib_pins.clear();
                         dtlto_cfg_armed = None;
                         dtlto_dir_opt = None;
@@ -9188,6 +10470,7 @@ impl Executor for LocalProcessExecutor {
                 inline_outputs: Vec::new(),
                 dtlto_fallback,
                 dtlto_telemetry,
+                fast_rmeta_mismatch: false,
             };
         }
 
@@ -10247,6 +11530,22 @@ impl Executor for LocalProcessExecutor {
                 let _ = tokio::task::spawn_blocking(post_link_work).await;
             }
         }
+        let fast_rmeta_mismatch = if let Some((ref fast_rel_path, ref fast_digest)) = phase_a_emitted {
+            let (mismatch, stock_digest) =
+                check_fast_rmeta_digest_mismatch(&outputs, fast_rel_path, fast_digest);
+            if mismatch {
+                tracing::warn!(
+                    job_id = %ctx.job_id,
+                    rel_path = %fast_rel_path,
+                    fast_digest = %fast_digest,
+                    stock_digest = ?stock_digest,
+                    "fast-rmeta BLAKE3 digest mismatch against stock rustc"
+                );
+            }
+            mismatch
+        } else {
+            false
+        };
         ExecutionOutcome::Completed {
             result: ActionResult {
                 exit_code: 0,
@@ -10262,6 +11561,7 @@ impl Executor for LocalProcessExecutor {
             inline_outputs,
             dtlto_fallback,
             dtlto_telemetry,
+            fast_rmeta_mismatch,
         }
     }
 }
@@ -10378,6 +11678,7 @@ mod tests {
                     dtlto_config: None,
                     real_ws_manifest_root: None,
                     post_link_bg_tx: None,
+                    fast_rmeta: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -10484,6 +11785,7 @@ mod tests {
                     dtlto_config: None,
                     real_ws_manifest_root: None,
                     post_link_bg_tx: None,
+                    fast_rmeta: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -10562,6 +11864,7 @@ mod tests {
                     dtlto_config: None,
                     real_ws_manifest_root: None,
                     post_link_bg_tx: None,
+                    fast_rmeta: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -10640,6 +11943,7 @@ mod tests {
                     dtlto_config: None,
                     real_ws_manifest_root: None,
                     post_link_bg_tx: None,
+                    fast_rmeta: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -10796,6 +12100,7 @@ mod tests {
                     dtlto_config: None,
                     real_ws_manifest_root: None,
                     post_link_bg_tx: None,
+                    fast_rmeta: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -10884,6 +12189,7 @@ mod tests {
                     dtlto_config: None,
                     real_ws_manifest_root: None,
                     post_link_bg_tx: None,
+                    fast_rmeta: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -10951,6 +12257,7 @@ mod tests {
                     dtlto_config: None,
                     real_ws_manifest_root: None,
                     post_link_bg_tx: None,
+                    fast_rmeta: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -11102,6 +12409,7 @@ mod tests {
                     dtlto_config: None,
                     real_ws_manifest_root: None,
                     post_link_bg_tx: None,
+                    fast_rmeta: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -11218,6 +12526,7 @@ mod tests {
                     dtlto_config: None,
                     real_ws_manifest_root: None,
                     post_link_bg_tx: None,
+                    fast_rmeta: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -11377,6 +12686,7 @@ mod tests {
                     slot_control_tx: None,
                     rustdoc_test: None,
                     post_link_bg_tx: None,
+                    fast_rmeta: None,
                 },
                 cancel_rx,
                 uploader.clone(),
@@ -11500,6 +12810,7 @@ mod tests {
                     dtlto_config: None,
                     real_ws_manifest_root: None,
                     post_link_bg_tx: None,
+                    fast_rmeta: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -11557,6 +12868,7 @@ mod tests {
                     dtlto_config: None,
                     real_ws_manifest_root: None,
                     post_link_bg_tx: None,
+                    fast_rmeta: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -11615,6 +12927,7 @@ mod tests {
                     dtlto_config: None,
                     real_ws_manifest_root: None,
                     post_link_bg_tx: None,
+                    fast_rmeta: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -11683,6 +12996,7 @@ mod tests {
                     dtlto_config: None,
                     real_ws_manifest_root: None,
                     post_link_bg_tx: None,
+                    fast_rmeta: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -11850,6 +13164,7 @@ mod tests {
                     dtlto_config: None,
                     real_ws_manifest_root: None,
                     post_link_bg_tx: None,
+                    fast_rmeta: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -11946,6 +13261,7 @@ mod tests {
                     dtlto_config: None,
                     real_ws_manifest_root: None,
                     post_link_bg_tx: None,
+                    fast_rmeta: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -12108,6 +13424,7 @@ mod tests {
                     dtlto_config: None,
                     real_ws_manifest_root: None,
                     post_link_bg_tx: None,
+                    fast_rmeta: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -12205,6 +13522,7 @@ mod tests {
                     dtlto_config: None,
                     real_ws_manifest_root: None,
                     post_link_bg_tx: None,
+                    fast_rmeta: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -12258,6 +13576,7 @@ mod tests {
                     dtlto_config: None,
                     real_ws_manifest_root: None,
                     post_link_bg_tx: None,
+                    fast_rmeta: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -12449,6 +13768,7 @@ exec "$SHARDC_LLD_BIN" "$@"
                     dtlto_config: None,
                     real_ws_manifest_root: None,
                     post_link_bg_tx: None,
+                    fast_rmeta: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -12580,6 +13900,7 @@ exec "$SHARDC_LLD_BIN" "$@"
                     dtlto_config: None,
                     real_ws_manifest_root: None,
                     post_link_bg_tx: None,
+                    fast_rmeta: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -12666,6 +13987,7 @@ exec "$SHARDC_LLD_BIN" "$@"
                     dtlto_config: None,
                     real_ws_manifest_root: None,
                     post_link_bg_tx: None,
+                    fast_rmeta: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -12708,6 +14030,7 @@ exec "$SHARDC_LLD_BIN" "$@"
                     dtlto_config: None,
                     real_ws_manifest_root: None,
                     post_link_bg_tx: None,
+                    fast_rmeta: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -12906,6 +14229,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     dtlto_config: None,
                     real_ws_manifest_root: None,
                     post_link_bg_tx: None,
+                    fast_rmeta: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -12977,6 +14301,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     dtlto_config: None,
                     real_ws_manifest_root: None,
                     post_link_bg_tx: None,
+                    fast_rmeta: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -13099,6 +14424,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     dtlto_config: None,
                     real_ws_manifest_root: None,
                     post_link_bg_tx: None,
+                    fast_rmeta: None,
                             slot_control_tx: None,
                             rustdoc_test: None,
                         },
@@ -13267,6 +14593,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     dtlto_config: None,
                     real_ws_manifest_root: None,
                     post_link_bg_tx: None,
+                    fast_rmeta: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -13391,6 +14718,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     dtlto_config: None,
                     real_ws_manifest_root: None,
                     post_link_bg_tx: None,
+                    fast_rmeta: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -13462,6 +14790,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     dtlto_config: None,
                     real_ws_manifest_root: None,
                     post_link_bg_tx: None,
+                    fast_rmeta: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -13582,6 +14911,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     dtlto_config: None,
                     real_ws_manifest_root: None,
                     post_link_bg_tx: None,
+                    fast_rmeta: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -13640,6 +14970,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     dtlto_config: None,
                     real_ws_manifest_root: None,
                     post_link_bg_tx: None,
+                    fast_rmeta: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -13889,6 +15220,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     dtlto_config: None,
                     real_ws_manifest_root: None,
                     post_link_bg_tx: None,
+                    fast_rmeta: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -14082,6 +15414,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     dtlto_config: None,
                     real_ws_manifest_root: None,
                     post_link_bg_tx: None,
+                    fast_rmeta: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -14149,6 +15482,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     dtlto_config: None,
                     real_ws_manifest_root: None,
                     post_link_bg_tx: None,
+                    fast_rmeta: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -14193,6 +15527,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     dtlto_config: None,
                     real_ws_manifest_root: None,
                     post_link_bg_tx: None,
+                    fast_rmeta: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -14250,6 +15585,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     dtlto_config: None,
                     real_ws_manifest_root: None,
                     post_link_bg_tx: None,
+                    fast_rmeta: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -14485,6 +15821,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     dtlto_config: None,
                     real_ws_manifest_root: None,
                     post_link_bg_tx: None,
+                    fast_rmeta: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -14540,6 +15877,7 @@ rust-lld: error: unable to find library -l\"quoted\n\
                     dtlto_config: None,
                     real_ws_manifest_root: None,
                     post_link_bg_tx: None,
+                    fast_rmeta: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -14589,6 +15927,39 @@ rust-lld: error: unable to find library -l\"quoted\n\
         // At capacity=1, never reclaims further (even with adversarial idle > cap).
         assert_eq!(tracker.observe(1, 1), 0);
         assert_eq!(tracker.observe(1, 5), 0);
+    }
+
+    #[test]
+    fn slot_reclaim_tracker_does_not_arm_during_parallel_frontend_and_reclaims_after_codegen() {
+        assert_eq!(slot_reclaim_arm_min_in_use(48, 16, true), 17);
+        assert_eq!(slot_reclaim_arm_min_in_use(48, 16, false), 17);
+        assert_eq!(slot_reclaim_arm_min_in_use(16, 16, true), 2);
+        assert_eq!(slot_reclaim_arm_min_in_use(16, 16, false), 17);
+        assert_eq!(slot_reclaim_arm_min_in_use(48, 1, false), 2);
+        assert_eq!(slot_reclaim_arm_min_in_use(48, 0, true), 2);
+
+        let mut tracker = SlotReclaimTracker::new_with_arm_threshold(8, 17);
+        // -Z threads=16 frontend (in_use = 16, idle = 32) for 20 ticks -> must never arm or reclaim.
+        for _ in 0..20 {
+            assert_eq!(tracker.observe(48, 32), 0);
+        }
+        // Serial monomorphization / .rmeta pause (in_use = 2, idle = 46) for 10 ticks -> still unarmed.
+        for _ in 0..10 {
+            assert_eq!(tracker.observe(48, 46), 0);
+        }
+        // LLVM codegen grabs 40 tokens (in_use = 40 >= 17, idle = 8) -> arms cleanly, tick 1.
+        assert_eq!(tracker.observe(48, 8), 0);
+        // All 48 busy -> resets stable window.
+        assert_eq!(tracker.observe(48, 0), 0);
+        // 8 consecutive ticks of tail taper (idle = 30..=40) -> reclaims 30 cleanly.
+        assert_eq!(tracker.observe(48, 30), 0);
+        assert_eq!(tracker.observe(48, 32), 0);
+        assert_eq!(tracker.observe(48, 34), 0);
+        assert_eq!(tracker.observe(48, 36), 0);
+        assert_eq!(tracker.observe(48, 38), 0);
+        assert_eq!(tracker.observe(48, 35), 0);
+        assert_eq!(tracker.observe(48, 40), 0);
+        assert_eq!(tracker.observe(48, 33), 30);
     }
 
     #[test]
@@ -14746,6 +16117,7 @@ sleep 1.5
                     dtlto_config: None,
                     real_ws_manifest_root: None,
                     post_link_bg_tx: None,
+                    fast_rmeta: None,
                         slot_control_tx: Some(slot_tx),
                         rustdoc_test: None,
                     },
@@ -14754,6 +16126,148 @@ sleep 1.5
                 )
                 .await
         });
+
+        let msg = tokio::time::timeout(Duration::from_secs(5), slot_rx.recv())
+            .await
+            .expect("timed out waiting for mid-job SlotControlMsg::Release")
+            .expect("slot_control channel closed before releasing");
+        match msg {
+            SlotControlMsg::Release(n) => assert_eq!(n, 2),
+            other => panic!("expected SlotControlMsg::Release(2), got {other:?}"),
+        }
+        assert!(
+            !exec_task.is_finished(),
+            "SlotControlMsg::Release(2) must arrive mid-job BEFORE rustc exits"
+        );
+
+        let outcome = exec_task.await.unwrap();
+        match outcome {
+            ExecutionOutcome::Completed { result, .. } => {
+                assert_eq!(
+                    result.exit_code,
+                    0,
+                    "fake rustc failed: {}",
+                    String::from_utf8_lossy(&result.stderr)
+                );
+            }
+            other => panic!("expected Completed, got {other:?}"),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn live_reclamation_waits_for_pipelined_rmeta_before_reclaiming_in_bwrap() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let bwrap_bin = crate::worker::bwrap::probe_bwrap_sandbox(None)
+            .expect("probe_bwrap_sandbox(None) must succeed on Linux");
+        let cgroup_cpu = crate::worker::cgroup::CgroupCpuController::probe("auto", None)
+            .expect("CgroupCpuController::probe(auto, None)");
+
+        let dir = TempDir::new().unwrap();
+        let mgr = SandboxManager::new(
+            dir.path().join("cas"),
+            dir.path().join("work"),
+            10 * 1024 * 1024,
+            true,
+        )
+        .unwrap();
+        let src_digest = mgr
+            .cas
+            .put_bytes(None, false, b"pub fn x() {}\n", Duration::from_secs(30))
+            .unwrap();
+        let sb = mgr
+            .materialize(
+                "live_reclaim_rmeta_bwrap",
+                &[InputFile {
+                    canonical_path: "src/lib.rs".to_string(),
+                    kind: InputKind::Regular as i32,
+                    is_executable: false,
+                    digest: src_digest,
+                    symlink_target: String::new(),
+                }],
+            )
+            .unwrap();
+
+        let fake_rustc = dir.path().join("fake_rustc.sh");
+        std::fs::write(
+            &fake_rustc,
+            r#"#!/bin/sh
+set -eu
+FIFO=/__shardc__/ctl/jobserver.fifo
+dd if="$FIFO" bs=1 count=1 of=/dev/null 2>/dev/null
+sleep 1.2
+printf 'fake-rmeta\n' > /__shardc__/emit/libdemo.rmeta
+printf '{"$message_type":"artifact","artifact":"/__shardc__/emit/libdemo.rmeta","emit":"metadata"}\n' >&2
+dd if="$FIFO" bs=1 count=2 of=/dev/null 2>/dev/null
+sleep 0.4
+printf '++' > "$FIFO"
+sleep 1.5
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_rustc, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let executor = LocalProcessExecutor::with_sandbox_mode(WorkerSandboxMode::LinuxNs {
+            bwrap_bin,
+            max_job_fsize_bytes: 0,
+            helper_exe: None,
+            cgroup_cpu,
+            seccomp_mode: crate::worker::seccomp::SeccompMode::Enforce,
+        });
+        let (slot_tx, mut slot_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (pm_tx, mut pm_rx) = tokio::sync::mpsc::channel(4);
+        let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+        let uploader = Arc::new(MockUploader::default());
+        let exec_task = tokio::spawn(async move {
+            executor
+                .execute(
+                    ExecutionContext {
+                        job_id: "live_reclaim_rmeta_bwrap".to_string(),
+                        rustc_bin: fake_rustc,
+                        sandbox: sb,
+                        normalized_args: vec![
+                            "--crate-name".to_string(),
+                            "demo".to_string(),
+                            "--crate-type".to_string(),
+                            "rlib".to_string(),
+                            "--emit=metadata,link".to_string(),
+                            "--json=artifacts".to_string(),
+                        ],
+                        normalized_env: Vec::new(),
+                        timeout: Duration::from_secs(15),
+                        jobserver_fifo: None,
+                        pipelined_tx: Some(pm_tx),
+                        shard_execution: None,
+                        link_mode: LinkMode::None,
+                        worker_glibc: None,
+                        sysroot_lld: None,
+                        bitcode_shard: None,
+                        parallel_frontend_threads: 0,
+                        cpu_slots: 4,
+                        min_memory_bytes: 0,
+                        dtlto_config: None,
+                        real_ws_manifest_root: None,
+                        post_link_bg_tx: None,
+                    fast_rmeta: None,
+                        slot_control_tx: Some(slot_tx),
+                        rustdoc_test: None,
+                    },
+                    cancel_rx,
+                    uploader,
+                )
+                .await
+        });
+
+        let pm = tokio::time::timeout(Duration::from_secs(5), pm_rx.recv())
+            .await
+            .expect("timed out waiting for pipelined .rmeta event")
+            .expect("pipelined channel closed before emitting .rmeta");
+        assert!(pm.metadata.rel_path.ends_with(".rmeta"));
+        assert!(
+            slot_rx.try_recv().is_err(),
+            "must not emit SlotControlMsg::Release before pipelined .rmeta"
+        );
 
         let msg = tokio::time::timeout(Duration::from_secs(5), slot_rx.recv())
             .await
@@ -15121,6 +16635,7 @@ fn main() {
                     dtlto_config: None,
                     real_ws_manifest_root: None,
                     post_link_bg_tx: None,
+                    fast_rmeta: None,
                         slot_control_tx: Some(slot_tx),
                         rustdoc_test: None,
                     },
@@ -15266,6 +16781,7 @@ fn main() {
                     dtlto_config: None,
                     real_ws_manifest_root: None,
                     post_link_bg_tx: None,
+                    fast_rmeta: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -15403,6 +16919,7 @@ print("FORK_CONTAINED")
                     dtlto_config: None,
                     real_ws_manifest_root: None,
                     post_link_bg_tx: None,
+                    fast_rmeta: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -15661,6 +17178,7 @@ print("FORK_CONTAINED")
                     dtlto_config: None,
                     real_ws_manifest_root: None,
                     post_link_bg_tx: None,
+                    fast_rmeta: None,
                         slot_control_tx: None,
                         rustdoc_test: None,
                     },
@@ -16295,6 +17813,7 @@ lld-link: error: could not open '.lib': No such file or directory\n\
                     dtlto_config: None,
                     real_ws_manifest_root: None,
                     post_link_bg_tx: None,
+                    fast_rmeta: None,
                             slot_control_tx: None,
                             rustdoc_test: None,
                         },
@@ -16759,6 +18278,7 @@ lld-link: error: could not open '.lib': No such file or directory\n\
                     dtlto_config: None,
                     real_ws_manifest_root: None,
                     post_link_bg_tx: None,
+                    fast_rmeta: None,
                             slot_control_tx: None,
                             rustdoc_test: None,
                         },
@@ -16846,6 +18366,7 @@ lld-link: error: could not open '.lib': No such file or directory\n\
                     dtlto_config: None,
                     real_ws_manifest_root: None,
                     post_link_bg_tx: None,
+                    fast_rmeta: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -17023,6 +18544,7 @@ echo "running 1 test from $PWD/lib.rs"
                     dtlto_config: None,
                     real_ws_manifest_root: None,
                     post_link_bg_tx: None,
+                    fast_rmeta: None,
                     slot_control_tx: None,
                     rustdoc_test: Some(RustdocTestExecConfig {
                         merge_mode: RustdocMergeMode::RustdocMergeDefault,
@@ -17123,6 +18645,7 @@ echo "running 1 test from $PWD/lib.rs"
                     dtlto_config: None,
                     real_ws_manifest_root: None,
                     post_link_bg_tx: None,
+                    fast_rmeta: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -17220,6 +18743,7 @@ done
                     dtlto_config: None,
                     real_ws_manifest_root: None,
                     post_link_bg_tx: None,
+                    fast_rmeta: None,
                     slot_control_tx: None,
                     rustdoc_test: Some(RustdocTestExecConfig {
                         merge_mode: RustdocMergeMode::RustdocMergeForceMerged,
@@ -17294,6 +18818,7 @@ done
                     dtlto_config: None,
                     real_ws_manifest_root: None,
                     post_link_bg_tx: None,
+                    fast_rmeta: None,
                     slot_control_tx: None,
                     rustdoc_test: Some(RustdocTestExecConfig {
                         merge_mode: RustdocMergeMode::RustdocMergeForceMerged,
@@ -17350,6 +18875,7 @@ done
                     dtlto_config: None,
                     real_ws_manifest_root: None,
                     post_link_bg_tx: None,
+                    fast_rmeta: None,
                     slot_control_tx: None,
                     rustdoc_test: Some(RustdocTestExecConfig {
                         merge_mode: RustdocMergeMode::RustdocMergeDefault,
@@ -17411,6 +18937,7 @@ done
                     dtlto_config: None,
                     real_ws_manifest_root: None,
                     post_link_bg_tx: None,
+                    fast_rmeta: None,
                     slot_control_tx: None,
                     rustdoc_test: Some(RustdocTestExecConfig {
                         merge_mode: RustdocMergeMode::RustdocMergeDefault,
@@ -17560,6 +19087,7 @@ done
                     dtlto_config: None,
                     real_ws_manifest_root: None,
                     post_link_bg_tx: None,
+                    fast_rmeta: None,
                             slot_control_tx: None,
                             rustdoc_test: Some(RustdocTestExecConfig {
                                 merge_mode: RustdocMergeMode::RustdocMergeDefault,
@@ -17793,6 +19321,7 @@ done
                     dtlto_config: None,
                     real_ws_manifest_root: None,
                     post_link_bg_tx: None,
+                    fast_rmeta: None,
                     slot_control_tx: None,
                     rustdoc_test: None,
                 },
@@ -21860,6 +23389,340 @@ with open(out_dir + "/output.dwo", "wb") as f:
         );
     }
 
+    #[test]
+    fn resolve_or_hash_dtlto_input_with_canonical_matches_two_pass_and_handles_dedup_imports() {
+        struct MiniBitWriter {
+            bytes: Vec<u8>,
+            cur_byte: u8,
+            cur_bits: u32,
+        }
+        impl MiniBitWriter {
+            fn new() -> Self {
+                Self {
+                    bytes: b"BC\xc0\xde".to_vec(),
+                    cur_byte: 0,
+                    cur_bits: 0,
+                }
+            }
+            fn write_bits(&mut self, val: u64, n: u32) {
+                for i in 0..n {
+                    let bit = ((val >> i) & 1) as u8;
+                    self.cur_byte |= bit << self.cur_bits;
+                    self.cur_bits += 1;
+                    if self.cur_bits == 8 {
+                        self.bytes.push(self.cur_byte);
+                        self.cur_byte = 0;
+                        self.cur_bits = 0;
+                    }
+                }
+            }
+            fn write_vbr(&mut self, mut val: u64, width: u32) {
+                let cont = 1u64 << (width - 1);
+                let mask = cont - 1;
+                loop {
+                    let chunk = val & mask;
+                    val >>= width - 1;
+                    if val == 0 {
+                        self.write_bits(chunk, width);
+                        break;
+                    }
+                    self.write_bits(chunk | cont, width);
+                }
+            }
+            fn align32(&mut self) {
+                let bit_pos = self.bytes.len() * 8 + self.cur_bits as usize;
+                let rem = bit_pos % 32;
+                if rem != 0 {
+                    self.write_bits(0, (32 - rem) as u32);
+                }
+            }
+            fn enter_subblock(&mut self, cur_w: u32, id: u64, child_w: u32) -> usize {
+                self.write_bits(1, cur_w);
+                self.write_vbr(id, 8);
+                self.write_vbr(u64::from(child_w), 4);
+                self.align32();
+                let pos = self.bytes.len();
+                self.write_bits(0, 32);
+                pos
+            }
+            fn end_block(&mut self, cur_w: u32, word_pos: usize) {
+                self.write_bits(0, cur_w);
+                self.align32();
+                let words = ((self.bytes.len() - (word_pos + 4)) / 4) as u32;
+                self.bytes[word_pos..word_pos + 4].copy_from_slice(&words.to_le_bytes());
+            }
+            fn write_unabbrev(&mut self, cur_w: u32, code: u64, ops: &[u64]) {
+                self.write_bits(3, cur_w);
+                self.write_vbr(code, 6);
+                self.write_vbr(ops.len() as u64, 6);
+                for &op in ops {
+                    self.write_vbr(op, 6);
+                }
+            }
+        }
+        let make_index = |guid_a: u64, guid_b: u64| -> Vec<u8> {
+            let mut w = MiniBitWriter::new();
+            let mb = w.enter_subblock(2, 8, 4);
+            w.write_unabbrev(4, 1, &[2]);
+            let mst = w.enter_subblock(4, 19, 4);
+            w.write_unabbrev(4, 1, &[0, b'a' as u64, b'.' as u64, b'b' as u64, b'c' as u64]);
+            w.write_unabbrev(4, 2, &[1, 2, 3, 4, 5]);
+            w.end_block(4, mst);
+            let gs = w.enter_subblock(4, 20, 5);
+            w.write_unabbrev(5, 10, &[13]);
+            w.write_unabbrev(5, 20, &[0]);
+            w.write_unabbrev(5, 24, &[12]);
+            w.write_unabbrev(5, 16, &[1, guid_a >> 32, guid_a & 0xffff_ffff]);
+            w.write_unabbrev(5, 16, &[2, guid_b >> 32, guid_b & 0xffff_ffff]);
+            w.write_unabbrev(5, 4, &[1, 0, 0x42, 15, 0x10, 0, 1, 0, 0, 2, 2]);
+            w.end_block(5, gs);
+            w.end_block(4, mb);
+            w.align32();
+            w.bytes
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let emit_dir = dir.path().join("emit");
+        let dtlto_dir = dir.path().join("dtlto");
+        std::fs::create_dir_all(&emit_dir).unwrap();
+        std::fs::create_dir_all(&dtlto_dir).unwrap();
+
+        let idx0_bytes = make_index(0x1111_2222_3333_4444, 0xaaaa_bbbb_cccc_dddd);
+        let idx1_bytes = make_index(0x5555_6666_7777_8888, 0x9999_0000_1111_2222);
+        std::fs::write(emit_dir.join("j0.thinlto.bc"), &idx0_bytes).unwrap();
+        std::fs::write(emit_dir.join("j1.thinlto.bc"), &idx1_bytes).unwrap();
+
+        // 1. Single-read helper matches two-pass hash_confined_dtlto_input_bounded +
+        //    compute_confined_canonical_thinlto_index_digest.
+        let empty_digests = HashMap::new();
+        let (raw_two_pass, size_two_pass) =
+            hash_confined_dtlto_input_bounded(&emit_dir, Path::new("j0.thinlto.bc")).unwrap();
+        let canon_two_pass =
+            compute_confined_canonical_thinlto_index_digest(&emit_dir, Path::new("j0.thinlto.bc"));
+        assert!(!canon_two_pass.is_empty());
+        let (raw_single, size_single, canon_single) = resolve_or_hash_dtlto_input_with_canonical(
+            &emit_dir,
+            Path::new("j0.thinlto.bc"),
+            &dtlto_dir,
+            &empty_digests,
+            true,
+        )
+        .unwrap();
+        assert_eq!(raw_single, raw_two_pass);
+        assert_eq!(size_single, size_two_pass);
+        assert_eq!(canon_single, Some(canon_two_pass));
+
+        let (raw_non_idx, size_non_idx, canon_non_idx) = resolve_or_hash_dtlto_input_with_canonical(
+            &emit_dir,
+            Path::new("j0.thinlto.bc"),
+            &dtlto_dir,
+            &empty_digests,
+            false,
+        )
+        .unwrap();
+        assert_eq!(raw_non_idx, raw_two_pass);
+        assert_eq!(size_non_idx, size_two_pass);
+        assert_eq!(canon_non_idx, None);
+
+        // 2. Shared imports across multiple jobs deduplicate unique_inputs / input_sizes
+        //    and preserve exact cluster_affinity_digest tie-breaking.
+        let p0_bytes = b"BC\xc0\xdeprimary-0";
+        let p1_bytes = b"BC\xc0\xdeprimary-1";
+        let small_imp = b"small";
+        let eq_imp_a = b"tie-imp-payload-aaa";
+        let eq_imp_b = b"tie-imp-payload-bbb";
+        assert_eq!(eq_imp_a.len(), eq_imp_b.len());
+
+        let p0_digest = blake3::hash(p0_bytes).to_hex().to_string();
+        let p1_digest = blake3::hash(p1_bytes).to_hex().to_string();
+        let small_digest = blake3::hash(small_imp).to_hex().to_string();
+        let eq_a_digest = blake3::hash(eq_imp_a).to_hex().to_string();
+        let eq_b_digest = blake3::hash(eq_imp_b).to_hex().to_string();
+        let expected_tie = std::cmp::min(eq_a_digest.clone(), eq_b_digest.clone());
+
+        let p0_name = format!("{p0_digest}.bc");
+        let p1_name = format!("{p1_digest}.bc");
+        let small_name = format!("{small_digest}.bc");
+        let eq_a_name = format!("{eq_a_digest}.bc");
+        let eq_b_name = format!("{eq_b_digest}.bc");
+        std::fs::write(dtlto_dir.join(&p0_name), p0_bytes).unwrap();
+        std::fs::write(dtlto_dir.join(&p1_name), p1_bytes).unwrap();
+        std::fs::write(dtlto_dir.join(&small_name), small_imp).unwrap();
+        std::fs::write(dtlto_dir.join(&eq_a_name), eq_imp_a).unwrap();
+        std::fs::write(dtlto_dir.join(&eq_b_name), eq_imp_b).unwrap();
+
+        let shared_json = serde_json::json!({
+            "common": {
+                "args": [
+                    crate::worker::lld_driver::DTLTO_REMOTE_COMPILER_MARKER,
+                    "-c",
+                    "--target=x86_64-unknown-linux-gnu",
+                    "-O2"
+                ],
+                "inputs": []
+            },
+            "jobs": [
+                {
+                    "args": [
+                        format!("/__shardc__/dtlto/{p0_name}"),
+                        "-fthinlto-index=/__shardc__/emit/j0.thinlto.bc",
+                        "-o",
+                        "/__shardc__/emit/j0.o"
+                    ],
+                    "inputs": [
+                        format!("/__shardc__/dtlto/{p0_name}"),
+                        "/__shardc__/emit/j0.thinlto.bc",
+                        format!("/__shardc__/dtlto/{small_name}"),
+                        format!("/__shardc__/dtlto/{eq_b_name}"),
+                        format!("/__shardc__/dtlto/{eq_a_name}")
+                    ],
+                    "outputs": ["/__shardc__/emit/j0.o"]
+                },
+                {
+                    "args": [
+                        format!("/__shardc__/dtlto/{p1_name}"),
+                        "-fthinlto-index=/__shardc__/emit/j1.thinlto.bc",
+                        "-o",
+                        "/__shardc__/emit/j1.o"
+                    ],
+                    "inputs": [
+                        format!("/__shardc__/dtlto/{p1_name}"),
+                        "/__shardc__/emit/j1.thinlto.bc",
+                        format!("/__shardc__/dtlto/{eq_a_name}"),
+                        format!("/__shardc__/dtlto/{small_name}"),
+                        format!("/__shardc__/dtlto/{eq_b_name}")
+                    ],
+                    "outputs": ["/__shardc__/emit/j1.o"]
+                }
+            ]
+        });
+        std::fs::write(
+            emit_dir.join("shared.dist-file.json"),
+            serde_json::to_vec(&shared_json).unwrap(),
+        )
+        .unwrap();
+
+        let tracked = std::sync::Mutex::new(HashSet::new());
+        let parsed = parse_and_validate_dist_file(
+            "/__shardc__/emit/shared.dist-file.json",
+            &emit_dir,
+            &dtlto_dir,
+            "x86_64-unknown-linux-gnu",
+            22,
+            "job-dedup",
+            &tracked,
+            None,
+            &empty_digests,
+        )
+        .expect("shared-imports dist-file must parse");
+
+        // 7 unique inputs: p0, j0.thinlto.bc, small, eq_b, eq_a, p1, j1.thinlto.bc.
+        assert_eq!(parsed.digest_to_host_file.len(), 7);
+        assert_eq!(parsed.submit.input_sizes.len(), 7);
+        assert!(
+            parsed
+                .submit
+                .input_sizes
+                .windows(2)
+                .all(|w| w[0].digest < w[1].digest)
+        );
+        assert_eq!(parsed.submit.jobs[0].cluster_affinity_digest, expected_tie);
+        assert_eq!(parsed.submit.jobs[1].cluster_affinity_digest, expected_tie);
+
+        // 3. Partial-validation error and malformed JSON under emit_dir still flush all
+        //    discovered intermediates via TrackedEmitGuard.
+        let partial_err_json = serde_json::json!({
+            "common": {
+                "args": [
+                    crate::worker::lld_driver::DTLTO_REMOTE_COMPILER_MARKER,
+                    "-c",
+                    "--target=x86_64-unknown-linux-gnu",
+                    "-O2"
+                ],
+                "inputs": []
+            },
+            "jobs": [
+                {
+                    "args": [
+                        format!("/__shardc__/dtlto/{p0_name}"),
+                        "-fthinlto-index=/__shardc__/emit/j0.thinlto.bc",
+                        "-o",
+                        "/__shardc__/emit/partial0.o"
+                    ],
+                    "inputs": [
+                        format!("/__shardc__/dtlto/{p0_name}"),
+                        "/__shardc__/emit/j0.thinlto.bc"
+                    ],
+                    "outputs": ["/__shardc__/emit/partial0.o"]
+                },
+                {
+                    "args": [
+                        "/__shardc__/emit/outside_primary.bc",
+                        "-fthinlto-index=/__shardc__/emit/j1.thinlto.bc",
+                        "-o",
+                        "/__shardc__/emit/partial1.o"
+                    ],
+                    "inputs": [
+                        "/__shardc__/emit/outside_primary.bc",
+                        "/__shardc__/emit/j1.thinlto.bc"
+                    ],
+                    "outputs": ["/__shardc__/emit/partial1.o"]
+                }
+            ]
+        });
+        std::fs::write(
+            emit_dir.join("partial_err.dist-file.json"),
+            serde_json::to_vec(&partial_err_json).unwrap(),
+        )
+        .unwrap();
+        let tracked_partial = std::sync::Mutex::new(HashSet::new());
+        let err = parse_and_validate_dist_file(
+            "/__shardc__/emit/partial_err.dist-file.json",
+            &emit_dir,
+            &dtlto_dir,
+            "x86_64-unknown-linux-gnu",
+            22,
+            "job-partial-err",
+            &tracked_partial,
+            None,
+            &empty_digests,
+        )
+        .err()
+        .expect("partial invalid dist-file must fail");
+        assert!(err.contains("primary"), "unexpected error: {err}");
+        {
+            let guard = tracked_partial.lock().unwrap();
+            assert!(guard.contains(Path::new("partial_err.dist-file.json")));
+            assert!(guard.contains(Path::new("partial0.o")));
+            assert!(guard.contains(Path::new("j0.thinlto.bc")));
+            assert!(guard.contains(Path::new("j0.thinlto.bc.imports")));
+            assert!(guard.contains(Path::new("partial1.o")));
+        }
+
+        std::fs::write(emit_dir.join("malformed.dist-file.json"), b"{not-json").unwrap();
+        let tracked_malformed = std::sync::Mutex::new(HashSet::new());
+        assert!(
+            parse_and_validate_dist_file(
+                "/__shardc__/emit/malformed.dist-file.json",
+                &emit_dir,
+                &dtlto_dir,
+                "x86_64-unknown-linux-gnu",
+                22,
+                "job-malformed",
+                &tracked_malformed,
+                None,
+                &empty_digests,
+            )
+            .is_err()
+        );
+        assert!(
+            tracked_malformed
+                .lock()
+                .unwrap()
+                .contains(Path::new("malformed.dist-file.json"))
+        );
+    }
+
     #[tokio::test]
     async fn distribute_mold_handoff_materializes_direct_to_cas_and_handles_late_local_fallback() {
         use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
@@ -22925,6 +24788,7 @@ with open(os.path.join(emit_dir, "app"), "wb") as f:
                     dtlto_config: Some(dtlto_cfg.clone()),
                     real_ws_manifest_root: None,
                     post_link_bg_tx: Some(bg_tx),
+                    fast_rmeta: None,
                 },
                 cancel_rx,
                 uploader,
@@ -23074,5 +24938,1493 @@ with open(os.path.join(emit_dir, "app"), "wb") as f:
             resp2.prelink_cache_hit,
             "follow-up StageInputs must hit prelink_cache after post_link_work runs"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    struct NoopThinLinkBridge;
+
+    #[cfg(target_os = "linux")]
+    #[async_trait::async_trait]
+    impl DtltoHostBridge for NoopThinLinkBridge {
+        async fn submit_and_upload_missing(
+            &self,
+            _submit: crate::proto::ThinLtoBatchSubmit,
+            _digest_to_host_file: HashMap<String, ConfinedHostFile>,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+
+        async fn run_batch_and_collect_results(
+            &self,
+            _batch_id: &str,
+            _parent_job_id: &str,
+            _job_count: usize,
+        ) -> Result<DtltoBatchExecutionOutcome, String> {
+            Ok(DtltoBatchExecutionOutcome {
+                results: Vec::new(),
+            })
+        }
+
+        async fn download_output_object(
+            &self,
+            _digest: &str,
+            _expected_raw_size: u64,
+        ) -> Result<Vec<u8>, String> {
+            Err("unexpected download".to_string())
+        }
+
+        async fn cancel_batch(&self, _batch_id: &str, _parent_job_id: &str, _reason: &str) {}
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn send_thin_link_test_ipc(
+        mut client_stream: tokio::net::UnixStream,
+        req: crate::worker::lld_driver::LldDtltoIpcRequest,
+    ) -> crate::worker::lld_driver::LldDtltoIpcResponse {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader as TokioBufReader};
+        let json = serde_json::to_string(&req).unwrap();
+        client_stream
+            .write_all(format!("{json}\n").as_bytes())
+            .await
+            .unwrap();
+        client_stream.flush().await.unwrap();
+        let mut reader = TokioBufReader::new(client_stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.unwrap();
+        serde_json::from_str::<crate::worker::lld_driver::LldDtltoIpcResponse>(line.trim()).unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn make_thin_link_test_contexts(
+        root: &Path,
+        thin_link_bin: Option<PathBuf>,
+    ) -> (DtltoLinkLeaderConfig, DtltoHostStageContext) {
+        let job_dir = root.join("job");
+        for sub in ["src", "deps", "emit", "tmp", "dtlto", "sysroot"] {
+            std::fs::create_dir_all(job_dir.join(sub)).unwrap();
+        }
+        let work_dir = root.join("work");
+        std::fs::create_dir_all(&work_dir).unwrap();
+        let rlib_cache_dir = root.join("rlib_cache");
+        let rlib_cache =
+            crate::worker::rlib_unpack::RlibUnpackCache::open(&rlib_cache_dir, 64 * 1024 * 1024)
+                .unwrap();
+        let digests = Arc::new(HashMap::new());
+        let split_tools = thin_link_bin.map(|tl_bin| crate::worker::clang::LlvmSplitTools {
+            llvm_major: 22,
+            llvm_split_bin: root.join("llvm-split-22"),
+            opt_bin: root.join("opt-22"),
+            libllvm_path: None,
+            fused_split_bin: None,
+            thin_link_bin: Some(tl_bin),
+        });
+        let cfg = DtltoLinkLeaderConfig {
+            llvm_major: 22,
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+            tenant_id: String::new(),
+            bridge: Arc::new(NoopThinLinkBridge),
+            local_clang_bin: None,
+            work_dir,
+            transparent_dtlto: false,
+            scoped_rlib_dtlto: false,
+            rlib_unpack_cache: Some(Arc::clone(&rlib_cache)),
+            prelink_cache: None,
+            cas: None,
+            mold_bin: None,
+            input_rlib_digests: Arc::clone(&digests),
+            split_dwarf: None,
+            rlib_split_fetcher: None,
+            rlib_split_publisher: None,
+        };
+        let host_ctx = DtltoHostStageContext {
+            roots: crate::worker::rlib_unpack::HostStagePathRoots {
+                job_dir: job_dir.clone(),
+                rustc_sysroot: job_dir.join("sysroot"),
+                canonical_ws_rel_dir: None,
+                real_manifest_dir_mount: None,
+                real_out_dir_mount: None,
+            },
+            tenant_id: String::new(),
+            input_rlib_digests: digests,
+            cache: rlib_cache,
+            split_tools,
+            lld_bin: PathBuf::new(),
+            prelink_cache: None,
+            cas: None,
+            rlib_split_fetcher: None,
+            rlib_split_publisher: None,
+            force_extract_embedded_llvmbc: false,
+        };
+        (cfg, host_ctx)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn handle_dtlto_ipc_thin_link_fails_open_when_unavailable_or_ineligible() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake_bwrap = dir.path().join("fake_bwrap.sh");
+        std::fs::write(&fake_bwrap, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&fake_bwrap, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let sandbox_mode = WorkerSandboxMode::LinuxNs {
+            bwrap_bin: fake_bwrap,
+            max_job_fsize_bytes: 0,
+            helper_exe: None,
+            cgroup_cpu: crate::worker::cgroup::CgroupCpuController::Disabled,
+            seccomp_mode: crate::worker::seccomp::SeccompMode::Off,
+        };
+
+        // 1. thin_link_bin == None -> ok: false, fallback_whole_link: false.
+        let root_a = dir.path().join("case_none");
+        let (cfg_a, host_ctx_a) = make_thin_link_test_contexts(&root_a, None);
+        let job_a = root_a.join("job");
+        let abort_a = Arc::new(DtltoAbortState::default());
+        let (cli_a, srv_a) = tokio::net::UnixStream::pair().unwrap();
+        let (out_a, resp_a) = tokio::join!(
+            handle_dtlto_ipc_connection(
+                srv_a,
+                "job-tl-none".to_string(),
+                job_a.join("emit"),
+                job_a.join("dtlto"),
+                cfg_a,
+                sandbox_mode.clone(),
+                0,
+                Duration::from_secs(10),
+                None,
+                None,
+                Arc::new(std::sync::Mutex::new(HashSet::new())),
+                Arc::clone(&abort_a),
+                Some(host_ctx_a),
+                true,
+                false,
+            ),
+            send_thin_link_test_ipc(
+                cli_a,
+                crate::worker::lld_driver::LldDtltoIpcRequest::ThinLink {
+                    lld_args: vec![format!("{}/a.bc", crate::dtlto_validate::DTLTO_CANONICAL_DIR)],
+                    cwd: format!("{CANONICAL_PREFIX}/src"),
+                },
+            ),
+        );
+        assert!(!resp_a.ok);
+        assert!(!resp_a.fallback_whole_link);
+        assert!(resp_a.dist_file_path.is_empty());
+        assert!(matches!(
+            out_a,
+            DtltoConnOutcome::Done {
+                stage_handled: true,
+                distribute_handled: false,
+                fallback_reason: None,
+                ..
+            }
+        ));
+
+        // 2. Linker script `-T script.ld` -> build_thin_link_manifest rejects -> fail-open.
+        let root_b = dir.path().join("case_script");
+        let tl_bin = dir.path().join("shardc-thin-link-22");
+        std::fs::write(&tl_bin, b"stub").unwrap();
+        let (cfg_b, host_ctx_b) = make_thin_link_test_contexts(&root_b, Some(tl_bin));
+        let job_b = root_b.join("job");
+        let abort_b = Arc::new(DtltoAbortState::default());
+        let (cli_b, srv_b) = tokio::net::UnixStream::pair().unwrap();
+        let (out_b, resp_b) = tokio::join!(
+            handle_dtlto_ipc_connection(
+                srv_b,
+                "job-tl-script".to_string(),
+                job_b.join("emit"),
+                job_b.join("dtlto"),
+                cfg_b,
+                sandbox_mode,
+                0,
+                Duration::from_secs(10),
+                None,
+                None,
+                Arc::new(std::sync::Mutex::new(HashSet::new())),
+                Arc::clone(&abort_b),
+                Some(host_ctx_b),
+                true,
+                false,
+            ),
+            send_thin_link_test_ipc(
+                cli_b,
+                crate::worker::lld_driver::LldDtltoIpcRequest::ThinLink {
+                    lld_args: vec![
+                        "-T".to_string(),
+                        "script.ld".to_string(),
+                        format!("{}/a.bc", crate::dtlto_validate::DTLTO_CANONICAL_DIR),
+                    ],
+                    cwd: format!("{CANONICAL_PREFIX}/src"),
+                },
+            ),
+        );
+        assert!(!resp_b.ok);
+        assert!(!resp_b.fallback_whole_link);
+        assert!(resp_b.dist_file_path.is_empty());
+        assert!(
+            resp_b.error.contains("unsupported linker flag") && resp_b.error.contains("-T"),
+            "unexpected error: {}",
+            resp_b.error
+        );
+        assert!(matches!(
+            out_b,
+            DtltoConnOutcome::Done {
+                stage_handled: true,
+                distribute_handled: false,
+                fallback_reason: None,
+                ..
+            }
+        ));
+        assert!(build_dtlto_job_telemetry(0, 0, None, 0, 0, &abort_b).is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn handle_dtlto_ipc_thin_link_succeeds_with_mock_bwrap_and_cleans_tl_on_cleanup() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let capture_file = dir.path().join("mock_bwrap_tl_capture.txt");
+        let mock_bwrap = dir.path().join("mock_bwrap_tl.sh");
+        let mock_script = format!(
+            r#"#!/bin/sh
+set -eu
+emit_bind_host=""
+cache_bind_host=""
+summary_cache_arg=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--bind" ]; then
+    case "$3" in
+      /__shardc__/emit/tl) emit_bind_host="$2" ;;
+      /__shardc__/tl-cache) cache_bind_host="$2" ;;
+    esac
+    shift 3
+    continue
+  fi
+  if [ "$1" = "--summary-cache-dir" ]; then
+    summary_cache_arg="$2"
+    shift 2
+    continue
+  fi
+  shift
+done
+test -n "$emit_bind_host"
+test -n "$cache_bind_host"
+test "$summary_cache_arg" = "/__shardc__/tl-cache"
+printf '%s\n%s\n' "$cache_bind_host" "$summary_cache_arg" > '{}'
+sleep 0.01
+echo '{{"common":{{"args":[],"inputs":[]}},"jobs":[]}}' > "$emit_bind_host/dist-file.json"
+echo 'bc-idx' > "$emit_bind_host/0.thinlto.bc"
+echo 'shardc-thin-link: stats modules=1 scan_ms=0.10' >&2
+exit 0
+"#,
+            capture_file.display()
+        );
+        std::fs::write(&mock_bwrap, mock_script).unwrap();
+        std::fs::set_permissions(&mock_bwrap, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let tl_bin = dir.path().join("shardc-thin-link-22");
+        std::fs::write(&tl_bin, b"stub").unwrap();
+
+        let root = dir.path().join("case_ok");
+        let (cfg, host_ctx) = make_thin_link_test_contexts(&root, Some(tl_bin));
+        let job_dir = root.join("job");
+        let emit_dir = job_dir.join("emit");
+        let dtlto_dir = job_dir.join("dtlto");
+        let tracked = Arc::new(std::sync::Mutex::new(HashSet::new()));
+        let abort_state = Arc::new(DtltoAbortState::default());
+        abort_state
+            .staged_bc_digests
+            .lock()
+            .unwrap()
+            .insert("deadbeef.bc".to_string(), ("e".repeat(64), 64));
+
+        let sandbox_mode = WorkerSandboxMode::LinuxNs {
+            bwrap_bin: mock_bwrap,
+            max_job_fsize_bytes: 0,
+            helper_exe: None,
+            cgroup_cpu: crate::worker::cgroup::CgroupCpuController::Disabled,
+            seccomp_mode: crate::worker::seccomp::SeccompMode::Off,
+        };
+
+        let (cli, srv) = tokio::net::UnixStream::pair().unwrap();
+        let (out, resp) = tokio::join!(
+            handle_dtlto_ipc_connection(
+                srv,
+                "job-tl-ok".to_string(),
+                emit_dir.clone(),
+                dtlto_dir.clone(),
+                cfg.clone(),
+                sandbox_mode.clone(),
+                0,
+                Duration::from_secs(10),
+                None,
+                None,
+                Arc::clone(&tracked),
+                Arc::clone(&abort_state),
+                Some(host_ctx),
+                true,
+                false,
+            ),
+            send_thin_link_test_ipc(
+                cli,
+                crate::worker::lld_driver::LldDtltoIpcRequest::ThinLink {
+                    lld_args: vec![
+                        "-pie".to_string(),
+                        format!(
+                            "{}/deadbeef.bc",
+                            crate::dtlto_validate::DTLTO_CANONICAL_DIR
+                        ),
+                        "-o".to_string(),
+                        format!("{CANONICAL_PREFIX}/emit/app"),
+                    ],
+                    cwd: format!("{CANONICAL_PREFIX}/src"),
+                },
+            ),
+        );
+        assert!(resp.ok, "ThinLink failed: {}", resp.error);
+        assert!(!resp.fallback_whole_link);
+        let expected_cache_dir = cfg
+            .work_dir
+            .join(crate::worker::thin_link::THIN_LINK_SUMMARY_CACHE_SUBDIR)
+            .join(format!("llvm-{}", cfg.llvm_major));
+        assert!(
+            expected_cache_dir.is_dir(),
+            "expected summary cache dir to exist: {}",
+            expected_cache_dir.display()
+        );
+        let captured = std::fs::read_to_string(&capture_file).unwrap();
+        let captured_lines: Vec<&str> = captured.lines().collect();
+        assert_eq!(
+            captured_lines,
+            vec![
+                expected_cache_dir.to_string_lossy().as_ref(),
+                crate::worker::thin_link::THIN_LINK_SUMMARY_CACHE_SANDBOX_DIR,
+            ]
+        );
+        assert_eq!(
+            resp.dist_file_path,
+            format!(
+                "{CANONICAL_PREFIX}/emit/{}/{}",
+                crate::worker::thin_link::THIN_LINK_EMIT_SUBDIR,
+                crate::worker::thin_link::THIN_LINK_DIST_FILE_NAME
+            )
+        );
+        assert!(matches!(
+            out,
+            DtltoConnOutcome::Done {
+                stage_handled: true,
+                distribute_handled: false,
+                fallback_reason: None,
+                ..
+            }
+        ));
+        assert!(emit_dir.join("tl/dist-file.json").is_file());
+
+        let tel_phase = abort_state.telemetry.lock().unwrap().clone();
+        assert_eq!(tel_phase.thin_link_backend, "shardc-thin-link");
+        assert!(tel_phase.thin_link_ms > 0);
+        let built_tel = build_dtlto_job_telemetry(0, 0, None, 999, 0, &abort_state).unwrap();
+        assert_eq!(built_tel.thin_link_ms, tel_phase.thin_link_ms);
+
+        // CleanupForFallback must remove <emit_dir>/tl cleanly.
+        let (cli_clean, srv_clean) = tokio::net::UnixStream::pair().unwrap();
+        let (_, resp_clean) = tokio::join!(
+            handle_dtlto_ipc_connection(
+                srv_clean,
+                "job-tl-ok".to_string(),
+                emit_dir.clone(),
+                dtlto_dir,
+                cfg,
+                sandbox_mode,
+                0,
+                Duration::from_secs(10),
+                None,
+                None,
+                tracked,
+                abort_state,
+                None,
+                true,
+                false,
+            ),
+            send_thin_link_test_ipc(
+                cli_clean,
+                crate::worker::lld_driver::LldDtltoIpcRequest::CleanupForFallback {
+                    reason: "test cleanup".to_string(),
+                },
+            ),
+        );
+        assert!(resp_clean.ok, "CleanupForFallback failed: {}", resp_clean.error);
+        assert!(
+            !emit_dir.join("tl").exists(),
+            "CleanupForFallback must remove <emit_dir>/tl"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn handle_dtlto_ipc_thin_link_prunes_stale_tmp_and_skips_cache_when_disabled() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mock_bwrap_no_cache = dir.path().join("mock_bwrap_no_cache.sh");
+        std::fs::write(
+            &mock_bwrap_no_cache,
+            r#"#!/bin/sh
+set -eu
+emit_bind_host=""
+has_cache=0
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--bind" ]; then
+    case "$3" in
+      /__shardc__/emit/tl) emit_bind_host="$2" ;;
+      /__shardc__/tl-cache) has_cache=1 ;;
+    esac
+    shift 3
+    continue
+  fi
+  if [ "$1" = "--summary-cache-dir" ]; then
+    has_cache=1
+    shift 2
+    continue
+  fi
+  shift
+done
+test -n "$emit_bind_host"
+test "$has_cache" -eq 0
+echo '{"common":{"args":[],"inputs":[]},"jobs":[]}' > "$emit_bind_host/dist-file.json"
+exit 0
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            &mock_bwrap_no_cache,
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+
+        let tl_bin = dir.path().join("shardc-thin-link-22");
+        std::fs::write(&tl_bin, b"stub").unwrap();
+
+        // 1. llvm_major == 0 skips mounting/passing summary cache dir.
+        let root_a = dir.path().join("case_llvm0");
+        let (mut cfg_a, host_ctx_a) = make_thin_link_test_contexts(&root_a, Some(tl_bin.clone()));
+        cfg_a.llvm_major = 0;
+        let job_a = root_a.join("job");
+        let abort_a = Arc::new(DtltoAbortState::default());
+        abort_a
+            .staged_bc_digests
+            .lock()
+            .unwrap()
+            .insert("deadbeef.bc".to_string(), ("e".repeat(64), 64));
+        let sandbox_no_cache = WorkerSandboxMode::LinuxNs {
+            bwrap_bin: mock_bwrap_no_cache,
+            max_job_fsize_bytes: 0,
+            helper_exe: None,
+            cgroup_cpu: crate::worker::cgroup::CgroupCpuController::Disabled,
+            seccomp_mode: crate::worker::seccomp::SeccompMode::Off,
+        };
+        let (cli_a, srv_a) = tokio::net::UnixStream::pair().unwrap();
+        let (_, resp_a) = tokio::join!(
+            handle_dtlto_ipc_connection(
+                srv_a,
+                "job-tl-llvm0".to_string(),
+                job_a.join("emit"),
+                job_a.join("dtlto"),
+                cfg_a,
+                sandbox_no_cache,
+                0,
+                Duration::from_secs(10),
+                None,
+                None,
+                Arc::new(std::sync::Mutex::new(HashSet::new())),
+                abort_a,
+                Some(host_ctx_a),
+                true,
+                false,
+            ),
+            send_thin_link_test_ipc(
+                cli_a,
+                crate::worker::lld_driver::LldDtltoIpcRequest::ThinLink {
+                    lld_args: vec![
+                        "-pie".to_string(),
+                        format!(
+                            "{}/deadbeef.bc",
+                            crate::dtlto_validate::DTLTO_CANONICAL_DIR
+                        ),
+                        "-o".to_string(),
+                        format!("{CANONICAL_PREFIX}/emit/app"),
+                    ],
+                    cwd: format!("{CANONICAL_PREFIX}/src"),
+                },
+            ),
+        );
+        assert!(resp_a.ok, "ThinLink failed: {}", resp_a.error);
+
+        // 2. Post-run pruning reaps stale .*.tlcache.tmp.* (>600s) and keeps fresh ones.
+        let mock_bwrap_ok = dir.path().join("mock_bwrap_ok.sh");
+        std::fs::write(
+            &mock_bwrap_ok,
+            r#"#!/bin/sh
+set -eu
+emit_bind_host=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--bind" ]; then
+    if [ "$3" = "/__shardc__/emit/tl" ]; then
+      emit_bind_host="$2"
+    fi
+    shift 3
+    continue
+  fi
+  shift
+done
+echo '{"common":{"args":[],"inputs":[]},"jobs":[]}' > "$emit_bind_host/dist-file.json"
+exit 0
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&mock_bwrap_ok, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let root_b = dir.path().join("case_prune");
+        let (cfg_b, host_ctx_b) = make_thin_link_test_contexts(&root_b, Some(tl_bin));
+        let cache_dir_b = cfg_b
+            .work_dir
+            .join(crate::worker::thin_link::THIN_LINK_SUMMARY_CACHE_SUBDIR)
+            .join(format!("llvm-{}", cfg_b.llvm_major));
+        std::fs::create_dir_all(&cache_dir_b).unwrap();
+        let stale_tmp = cache_dir_b.join(".stale.tlcache.tmp.1.1");
+        let fresh_tmp = cache_dir_b.join(".fresh.tlcache.tmp.1.2");
+        std::fs::write(&stale_tmp, b"stale").unwrap();
+        std::fs::write(&fresh_tmp, b"fresh").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&stale_tmp)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(700))
+            .unwrap();
+
+        let job_b = root_b.join("job");
+        let abort_b = Arc::new(DtltoAbortState::default());
+        abort_b
+            .staged_bc_digests
+            .lock()
+            .unwrap()
+            .insert("deadbeef.bc".to_string(), ("e".repeat(64), 64));
+        let sandbox_ok = WorkerSandboxMode::LinuxNs {
+            bwrap_bin: mock_bwrap_ok,
+            max_job_fsize_bytes: 0,
+            helper_exe: None,
+            cgroup_cpu: crate::worker::cgroup::CgroupCpuController::Disabled,
+            seccomp_mode: crate::worker::seccomp::SeccompMode::Off,
+        };
+        let (cli_b, srv_b) = tokio::net::UnixStream::pair().unwrap();
+        let (_, resp_b) = tokio::join!(
+            handle_dtlto_ipc_connection(
+                srv_b,
+                "job-tl-prune".to_string(),
+                job_b.join("emit"),
+                job_b.join("dtlto"),
+                cfg_b,
+                sandbox_ok,
+                0,
+                Duration::from_secs(10),
+                None,
+                None,
+                Arc::new(std::sync::Mutex::new(HashSet::new())),
+                abort_b,
+                Some(host_ctx_b),
+                true,
+                false,
+            ),
+            send_thin_link_test_ipc(
+                cli_b,
+                crate::worker::lld_driver::LldDtltoIpcRequest::ThinLink {
+                    lld_args: vec![
+                        "-pie".to_string(),
+                        format!(
+                            "{}/deadbeef.bc",
+                            crate::dtlto_validate::DTLTO_CANONICAL_DIR
+                        ),
+                        "-o".to_string(),
+                        format!("{CANONICAL_PREFIX}/emit/app"),
+                    ],
+                    cwd: format!("{CANONICAL_PREFIX}/src"),
+                },
+            ),
+        );
+        assert!(resp_b.ok, "ThinLink failed: {}", resp_b.error);
+        assert!(!stale_tmp.exists(), "stale tmp should be pruned post-run");
+        assert!(fresh_tmp.is_file(), "fresh tmp should be preserved");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn reset_for_lld_dtlto_fallback_allows_single_retry_and_rejects_second() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("case_reset");
+        let (cfg, host_ctx) = make_thin_link_test_contexts(&root, None);
+        let job_dir = root.join("job");
+        let emit_dir = job_dir.join("emit");
+        let dtlto_dir = job_dir.join("dtlto");
+        let sandbox_mode = WorkerSandboxMode::LinuxNs {
+            bwrap_bin: dir.path().join("bwrap"),
+            max_job_fsize_bytes: 0,
+            helper_exe: None,
+            cgroup_cpu: crate::worker::cgroup::CgroupCpuController::Disabled,
+            seccomp_mode: crate::worker::seccomp::SeccompMode::Off,
+        };
+        let tracked = Arc::new(std::sync::Mutex::new(HashSet::new()));
+        let abort_state = Arc::new(DtltoAbortState::default());
+
+        // Populate dtlto/*.bc, dtlto/prelink/*, emit/tl/*, emit/dwo/*, staged_bc_digests,
+        // completed_prelink, used_mold.
+        let bc_file = dtlto_dir.join("deadbeef.bc");
+        std::fs::write(&bc_file, b"BC\xc0\xde").unwrap();
+        let prelink_dir = dtlto_dir.join("prelink");
+        std::fs::create_dir_all(&prelink_dir).unwrap();
+        std::fs::write(prelink_dir.join("00000_obj.o"), b"obj").unwrap();
+        let tl_dir = emit_dir.join("tl");
+        std::fs::create_dir_all(&tl_dir).unwrap();
+        std::fs::write(tl_dir.join("dist-file.json"), b"{}").unwrap();
+        let dwo_rel = PathBuf::from("dwo/app-1/0.dwo");
+        let dwo_abs = emit_dir.join(&dwo_rel);
+        std::fs::create_dir_all(dwo_abs.parent().unwrap()).unwrap();
+        std::fs::write(&dwo_abs, b"dwo").unwrap();
+        abort_state.tier1_dwo_rels.lock().unwrap().push(dwo_rel);
+        abort_state
+            .staged_bc_digests
+            .lock()
+            .unwrap()
+            .insert("deadbeef.bc".to_string(), ("e".repeat(64), 4));
+        *abort_state.completed_prelink.lock().unwrap() = Some((
+            crate::worker::thinlto_prelink_cache::PrelinkCandidate {
+                upstream_key: "a".repeat(64),
+                local_undef_syms: Vec::new(),
+                local_defined_syms: Vec::new(),
+                local_comdat_groups: Vec::new(),
+                upstream_files: Vec::new(),
+                flag_sym_hashes: Vec::new(),
+                unconditional_bc_names: vec!["deadbeef.bc".to_string()],
+                all_bc_names: vec!["deadbeef.bc".to_string()],
+                local_obj_digests: Vec::new(),
+                ephemeral_empty_dirs: Vec::new(),
+                split_dwarf_scope_dir: None,
+                upstream_items: Vec::new(),
+                strong_undef_root_hashes: Vec::new(),
+                is_shared: false,
+                export_dynamic: false,
+                has_symbol_rewriting_flags: false,
+            },
+            Vec::new(),
+        ));
+        {
+            let mut tel = abort_state.telemetry.lock().unwrap();
+            tel.thin_link_backend = "shardc-thin-link".to_string();
+            tel.thin_link_stats_tag = "r144,s88,a246,e40,h1630,m0".to_string();
+            tel.used_mold = true;
+        }
+
+        // 1. Premature ResetForLldDtltoFallback before Distribute is rejected without poisoning
+        //    thin_link_fallback_used.
+        let (cli0, srv0) = tokio::net::UnixStream::pair().unwrap();
+        let (out0, resp0) = tokio::join!(
+            handle_dtlto_ipc_connection(
+                srv0,
+                "job-reset".to_string(),
+                emit_dir.clone(),
+                dtlto_dir.clone(),
+                cfg.clone(),
+                sandbox_mode.clone(),
+                0,
+                Duration::from_secs(10),
+                None,
+                None,
+                Arc::clone(&tracked),
+                Arc::clone(&abort_state),
+                Some(host_ctx.clone()),
+                true,
+                false,
+            ),
+            send_thin_link_test_ipc(
+                cli0,
+                crate::worker::lld_driver::LldDtltoIpcRequest::ResetForLldDtltoFallback {
+                    reason: "premature".to_string(),
+                },
+            ),
+        );
+        assert!(!resp0.ok);
+        assert!(matches!(
+            out0,
+            DtltoConnOutcome::Done {
+                distribute_handled: false,
+                ..
+            }
+        ));
+        assert!(
+            !abort_state
+                .thin_link_fallback_used
+                .load(std::sync::atomic::Ordering::Acquire)
+        );
+        assert!(tl_dir.exists());
+        assert!(prelink_dir.exists());
+
+        // 2. First ResetForLldDtltoFallback after shardc-thin-link Distribute succeeds, clears
+        //    emit/tl + dtlto/prelink + Tier-1 .dwo, preserves dtlto/*.bc + staged_bc_digests,
+        //    resets distribute_handled=false, and records tl_err:... in thin_link_backend.
+        let (cli1, srv1) = tokio::net::UnixStream::pair().unwrap();
+        let (out1, resp1) = tokio::join!(
+            handle_dtlto_ipc_connection(
+                srv1,
+                "job-reset".to_string(),
+                emit_dir.clone(),
+                dtlto_dir.clone(),
+                cfg.clone(),
+                sandbox_mode.clone(),
+                0,
+                Duration::from_secs(10),
+                None,
+                None,
+                Arc::clone(&tracked),
+                Arc::clone(&abort_state),
+                Some(host_ctx.clone()),
+                true,
+                true,
+            ),
+            send_thin_link_test_ipc(
+                cli1,
+                crate::worker::lld_driver::LldDtltoIpcRequest::ResetForLldDtltoFallback {
+                    reason: "undefined hidden symbol: foo_bar_baz".to_string(),
+                },
+            ),
+        );
+        assert!(resp1.ok, "first reset failed: {}", resp1.error);
+        assert!(matches!(
+            out1,
+            DtltoConnOutcome::Done {
+                stage_handled: true,
+                distribute_handled: false,
+                fallback_reason: None,
+                ..
+            }
+        ));
+        assert!(!tl_dir.exists(), "emit/tl must be removed");
+        assert!(!prelink_dir.exists(), "dtlto/prelink must be removed");
+        assert!(!dwo_abs.exists(), "Tier-1 .dwo must be removed");
+        assert!(bc_file.is_file(), "dtlto/*.bc must be preserved");
+        assert!(
+            abort_state
+                .staged_bc_digests
+                .lock()
+                .unwrap()
+                .contains_key("deadbeef.bc"),
+            "staged_bc_digests must be preserved"
+        );
+        assert!(abort_state.completed_prelink.lock().unwrap().is_none());
+        {
+            let tel = abort_state.telemetry.lock().unwrap();
+            assert_eq!(
+                tel.thin_link_backend,
+                "tl_err:undefined hidden symbol: foo_bar_baz"
+            );
+            assert!(tel.thin_link_stats_tag.is_empty());
+            assert!(!tel.used_mold);
+        }
+
+        // 3. Subsequent ThinLink request after ResetForLldDtltoFallback is rejected and preserves
+        //    thin_link_backend = "tl_err:...".
+        let (cli_tl, srv_tl) = tokio::net::UnixStream::pair().unwrap();
+        let (out_tl, resp_tl) = tokio::join!(
+            handle_dtlto_ipc_connection(
+                srv_tl,
+                "job-reset".to_string(),
+                emit_dir.clone(),
+                dtlto_dir.clone(),
+                cfg.clone(),
+                sandbox_mode.clone(),
+                0,
+                Duration::from_secs(10),
+                None,
+                None,
+                Arc::clone(&tracked),
+                Arc::clone(&abort_state),
+                Some(host_ctx.clone()),
+                true,
+                false,
+            ),
+            send_thin_link_test_ipc(
+                cli_tl,
+                crate::worker::lld_driver::LldDtltoIpcRequest::ThinLink {
+                    lld_args: vec![format!(
+                        "{}/deadbeef.bc",
+                        crate::dtlto_validate::DTLTO_CANONICAL_DIR
+                    )],
+                    cwd: format!("{CANONICAL_PREFIX}/src"),
+                },
+            ),
+        );
+        assert!(!resp_tl.ok);
+        assert!(matches!(
+            out_tl,
+            DtltoConnOutcome::Done {
+                distribute_handled: false,
+                ..
+            }
+        ));
+        assert_eq!(
+            abort_state.telemetry.lock().unwrap().thin_link_backend,
+            "tl_err:undefined hidden symbol: foo_bar_baz"
+        );
+
+        // 4. Second ResetForLldDtltoFallback is rejected and preserves distribute_handled=true.
+        let (cli2, srv2) = tokio::net::UnixStream::pair().unwrap();
+        let (out2, resp2) = tokio::join!(
+            handle_dtlto_ipc_connection(
+                srv2,
+                "job-reset".to_string(),
+                emit_dir,
+                dtlto_dir,
+                cfg,
+                sandbox_mode,
+                0,
+                Duration::from_secs(10),
+                None,
+                None,
+                tracked,
+                Arc::clone(&abort_state),
+                Some(host_ctx),
+                true,
+                true,
+            ),
+            send_thin_link_test_ipc(
+                cli2,
+                crate::worker::lld_driver::LldDtltoIpcRequest::ResetForLldDtltoFallback {
+                    reason: "second".to_string(),
+                },
+            ),
+        );
+        assert!(!resp2.ok);
+        assert!(matches!(
+            out2,
+            DtltoConnOutcome::Done {
+                distribute_handled: true,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn build_dtlto_job_telemetry_appends_compact_thin_link_stats_tag() {
+        let abort_with_reason = DtltoAbortState::default();
+        {
+            let mut tel = abort_with_reason.telemetry.lock().unwrap();
+            tel.thin_link_ms = 519;
+            tel.thin_link_backend = "shardc-thin-link".to_string();
+            tel.thin_link_stats_tag = "r144,s88,a246,e40,h1630,m0".to_string();
+            tel.prelink_miss_reason = "miss_interface_changed".to_string();
+        }
+        let t1 = build_dtlto_job_telemetry(0, 0, None, 0, 0, &abort_with_reason).unwrap();
+        assert_eq!(
+            t1.prelink_miss_reason,
+            "miss_interface_changed|shardc-thin-link|r144,s88,a246,e40,h1630,m0"
+        );
+
+        let abort_empty_reason = DtltoAbortState::default();
+        {
+            let mut tel = abort_empty_reason.telemetry.lock().unwrap();
+            tel.thin_link_ms = 519;
+            tel.thin_link_backend = "shardc-thin-link".to_string();
+            tel.thin_link_stats_tag = "r144,s88,a246,e40,h1630,m0".to_string();
+        }
+        let t2 = build_dtlto_job_telemetry(0, 0, None, 0, 0, &abort_empty_reason).unwrap();
+        assert_eq!(
+            t2.prelink_miss_reason,
+            "shardc-thin-link|r144,s88,a246,e40,h1630,m0"
+        );
+
+        let abort_empty_tag = DtltoAbortState::default();
+        {
+            let mut tel = abort_empty_tag.telemetry.lock().unwrap();
+            tel.thin_link_ms = 519;
+            tel.thin_link_backend = "shardc-thin-link".to_string();
+            tel.prelink_miss_reason = "miss_interface_changed".to_string();
+        }
+        let t3 = build_dtlto_job_telemetry(0, 0, None, 0, 0, &abort_empty_tag).unwrap();
+        assert_eq!(
+            t3.prelink_miss_reason,
+            "miss_interface_changed|shardc-thin-link"
+        );
+
+        let abort_other_backend = DtltoAbortState::default();
+        {
+            let mut tel = abort_other_backend.telemetry.lock().unwrap();
+            tel.thin_link_ms = 519;
+            tel.thin_link_backend = "tl_err:boom".to_string();
+            tel.thin_link_stats_tag = "r144,s88,a246,e40,h1630,m0".to_string();
+            tel.prelink_miss_reason = "miss_interface_changed".to_string();
+        }
+        let t4 = build_dtlto_job_telemetry(0, 0, None, 519, 0, &abort_other_backend).unwrap();
+        assert_eq!(t4.prelink_miss_reason, "miss_interface_changed|tl_err:boom");
+
+        let abort_stage_bd = DtltoAbortState::default();
+        {
+            let mut tel = abort_stage_bd.telemetry.lock().unwrap();
+            tel.stage_breakdown = "hits=3,s3=1,spl=2,fb=0,wait=1/42ms".to_string();
+        }
+        let t5 = build_dtlto_job_telemetry(0, 0, None, 0, 0, &abort_stage_bd).unwrap();
+        assert_eq!(t5.stage_breakdown, "hits=3,s3=1,spl=2,fb=0,wait=1/42ms");
+    }
+
+    #[test]
+    fn fast_rmeta_digest_verification_match_and_mismatch_logic() {
+        let outputs = vec![
+            OutputFile {
+                rel_path: "libdemo.d".to_string(),
+                digest: "11".repeat(32),
+                size_bytes: 10,
+                is_executable: false,
+            },
+            OutputFile {
+                rel_path: "libdemo-abc123.rmeta".to_string(),
+                digest: "aa".repeat(32),
+                size_bytes: 100,
+                is_executable: false,
+            },
+            OutputFile {
+                rel_path: "libdemo-abc123.rlib".to_string(),
+                digest: "bb".repeat(32),
+                size_bytes: 200,
+                is_executable: false,
+            },
+        ];
+
+        assert_eq!(
+            check_fast_rmeta_digest_mismatch(&outputs, "libdemo-abc123.rmeta", &"aa".repeat(32)),
+            (false, Some("aa".repeat(32)))
+        );
+        assert_eq!(
+            check_fast_rmeta_digest_mismatch(&outputs, "libdemo-abc123.rmeta", &"cc".repeat(32)),
+            (true, Some("aa".repeat(32)))
+        );
+        assert_eq!(
+            check_fast_rmeta_digest_mismatch(&outputs, "other.rmeta", &"aa".repeat(32)),
+            (false, Some("aa".repeat(32)))
+        );
+        assert_eq!(
+            check_fast_rmeta_digest_mismatch(&outputs, "other.rmeta", &"dd".repeat(32)),
+            (true, Some("aa".repeat(32)))
+        );
+        assert_eq!(
+            check_fast_rmeta_digest_mismatch(&outputs[..1], "libdemo.rmeta", &"aa".repeat(32)),
+            (true, None)
+        );
+    }
+
+    fn setup_fast_rmeta_mock_fixture(
+        root: &Path,
+        phase_a_script: &str,
+        phase_b_script: &str,
+    ) -> (
+        SandboxManager,
+        PathBuf,
+        crate::worker::fast_rmeta::FastRmetaBundle,
+        MaterializedSandbox,
+    ) {
+        let cas_dir = root.join("cas");
+        let work_dir = root.join("work");
+        let mgr = SandboxManager::new(cas_dir, work_dir, 10 * 1024 * 1024, true).unwrap();
+
+        let official_root = root.join("official_tc");
+        std::fs::create_dir_all(official_root.join("bin")).unwrap();
+        std::fs::create_dir_all(official_root.join("lib")).unwrap();
+        let official_root = std::fs::canonicalize(&official_root).unwrap();
+        let official_rustc = official_root.join("bin/rustc");
+        std::fs::write(&official_rustc, phase_b_script).unwrap();
+        std::fs::set_permissions(&official_rustc, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let bundle_root = root.join("fast_bundle");
+        std::fs::create_dir_all(bundle_root.join("bin")).unwrap();
+        std::fs::create_dir_all(bundle_root.join("lib")).unwrap();
+        let bundle_root = std::fs::canonicalize(&bundle_root).unwrap();
+        let bundle_rustc = bundle_root.join("bin/rustc");
+        std::fs::write(&bundle_rustc, phase_a_script).unwrap();
+        std::fs::set_permissions(&bundle_rustc, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let bundle = crate::worker::fast_rmeta::FastRmetaBundle {
+            rustc_bin: bundle_rustc,
+            lib_dir: bundle_root.join("lib"),
+            root_dir: bundle_root,
+            det_getrandom_so: PathBuf::new(),
+            jemalloc_so: None,
+            manifest: crate::worker::fast_rmeta::FastRmetaManifest {
+                rustc_commit_hash: "12433c307b5a497388ffe2f4e49dbf1ab8c71fa0".to_string(),
+                host_triple: "x86_64-unknown-linux-gnu".to_string(),
+                metadata_version: "rustc-fast-meta-v1".to_string(),
+                cfg_version: "rustc-fast-cfg-v1".to_string(),
+                virtual_rust_source_base_dir: "/rustc/test".to_string(),
+            },
+        };
+
+        let src_digest = mgr
+            .cas
+            .put_bytes(None, false, b"pub fn f() {}\n", Duration::from_secs(30))
+            .unwrap();
+        let sandbox = mgr
+            .materialize(
+                "fast_rmeta_test",
+                &[InputFile {
+                    canonical_path: "src/lib.rs".to_string(),
+                    kind: InputKind::Regular as i32,
+                    is_executable: false,
+                    digest: src_digest,
+                    symlink_target: String::new(),
+                }],
+            )
+            .unwrap();
+
+        (mgr, official_rustc, bundle, sandbox)
+    }
+
+    fn fast_rmeta_test_args() -> Vec<String> {
+        vec![
+            "--crate-name".to_string(),
+            "demo".to_string(),
+            "--crate-type".to_string(),
+            "rlib".to_string(),
+            "--emit=dep-info,metadata,link".to_string(),
+            "--error-format=json".to_string(),
+            "--json=artifacts".to_string(),
+            "--out-dir".to_string(),
+            format!("{CANONICAL_PREFIX}/emit"),
+            format!("{CANONICAL_PREFIX}/src/lib.rs"),
+        ]
+    }
+
+    #[tokio::test]
+    async fn fast_rmeta_dual_exec_match_emits_once_and_signals_phase_b_done() {
+        let Ok(bwrap_bin) = crate::worker::bwrap::probe_bwrap_sandbox(None) else {
+            return;
+        };
+        let dir = TempDir::new().unwrap();
+        let phase_a_script = r#"#!/bin/sh
+set -eu
+saw_z=0
+saw_sysroot=0
+saw_emit=0
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "-Z" ] && [ "$arg" = "fast-rmeta-only" ]; then saw_z=1; fi
+  if [ "$prev" = "--sysroot" ]; then saw_sysroot=1; fi
+  if [ "$arg" = "--emit=dep-info,metadata,link" ]; then saw_emit=1; fi
+  prev="$arg"
+done
+[ "$saw_z" -eq 1 ]
+[ "$saw_sysroot" -eq 1 ]
+[ "$saw_emit" -eq 1 ]
+[ "${SHARDC_RUSTC_METADATA_VERSION:-}" = "rustc-fast-meta-v1" ]
+[ "${SHARDC_RUSTC_CFG_VERSION:-}" = "rustc-fast-cfg-v1" ]
+[ "${SHARDC_RUSTC_VIRTUAL_RUST_SOURCE_BASE_DIR:-}" = "/rustc/test" ]
+case "${LD_LIBRARY_PATH:-}" in
+  *fast_bundle/lib:*official_tc/lib*) ;;
+  *) echo "unexpected LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-}" >&2; exit 2 ;;
+esac
+printf 'same-rmeta-payload' > /__shardc__/emit/libdemo.rmeta
+printf 'stale' > /__shardc__/emit/stale_phase_a.tmp
+printf 'stale' > /__shardc__/tmp/stale_phase_a_tmp
+printf '{"$message_type":"artifact","artifact":"/__shardc__/emit/libdemo.rmeta","emit":"metadata"}\n' >&2
+"#;
+        let phase_b_script = r#"#!/bin/sh
+set -eu
+sleep 0.15
+if [ -e /__shardc__/emit/stale_phase_a.tmp ] || [ -e /__shardc__/tmp/stale_phase_a_tmp ] || [ -e /__shardc__/emit/libdemo.rmeta ]; then
+  echo "stale Phase A artifacts survived into Phase B" >&2
+  exit 3
+fi
+if [ -n "${SHARDC_RUSTC_METADATA_VERSION:-}" ]; then
+  echo "SHARDC_RUSTC_METADATA_VERSION leaked into Phase B" >&2
+  exit 4
+fi
+printf 'same-rmeta-payload' > /__shardc__/emit/libdemo.rmeta
+printf 'stock-rlib-payload' > /__shardc__/emit/libdemo.rlib
+printf 'libdemo.d: src/lib.rs\n' > /__shardc__/emit/libdemo.d
+printf '{"$message_type":"artifact","artifact":"/__shardc__/emit/libdemo.rmeta","emit":"metadata"}\n' >&2
+"#;
+        let (_mgr, official_rustc, bundle, sandbox) =
+            setup_fast_rmeta_mock_fixture(dir.path(), phase_a_script, phase_b_script);
+
+        let executor = LocalProcessExecutor::with_sandbox_mode(WorkerSandboxMode::LinuxNs {
+            bwrap_bin,
+            max_job_fsize_bytes: crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
+            helper_exe: None,
+            cgroup_cpu: crate::worker::cgroup::CgroupCpuController::Disabled,
+            seccomp_mode: crate::worker::seccomp::SeccompMode::Off,
+        });
+        let uploader = Arc::new(MockUploader::default());
+        let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+        let (pm_tx, mut pm_rx) = tokio::sync::mpsc::channel(4);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+
+        let outcome = executor
+            .execute(
+                ExecutionContext {
+                    job_id: "fast_rmeta_match".to_string(),
+                    rustc_bin: official_rustc,
+                    sandbox,
+                    normalized_args: fast_rmeta_test_args(),
+                    normalized_env: vec![EnvVar {
+                        key: "SHARDC_RUSTC_METADATA_VERSION".to_string(),
+                        value: "spoofed".to_string(),
+                    }],
+                    timeout: Duration::from_secs(30),
+                    jobserver_fifo: None,
+                    pipelined_tx: Some(pm_tx),
+                    shard_execution: None,
+                    link_mode: LinkMode::None,
+                    worker_glibc: None,
+                    sysroot_lld: None,
+                    bitcode_shard: None,
+                    parallel_frontend_threads: 0,
+                    cpu_slots: 1,
+                    min_memory_bytes: 0,
+                    slot_control_tx: None,
+                    rustdoc_test: None,
+                    dtlto_config: None,
+                    real_ws_manifest_root: None,
+                    post_link_bg_tx: None,
+                    fast_rmeta: Some(crate::worker::fast_rmeta::FastRmetaJobConfig {
+                        bundle,
+                        phase_b_frontend_done_tx: Some(done_tx),
+                    }),
+                },
+                cancel_rx,
+                uploader,
+            )
+            .await;
+
+        let (result, fast_rmeta_mismatch) = match outcome {
+            ExecutionOutcome::Completed {
+                result,
+                fast_rmeta_mismatch,
+                ..
+            } => (result, fast_rmeta_mismatch),
+            other => panic!("expected Completed, got {other:?}"),
+        };
+        assert_eq!(
+            result.exit_code,
+            0,
+            "stderr={}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert!(!fast_rmeta_mismatch);
+        assert!(done_rx.await.is_ok(), "phase_b_frontend_done_tx must fire");
+
+        let pm = pm_rx
+            .recv()
+            .await
+            .expect("expected single PipelinedMetadataEmit from Phase A");
+        assert!(pm.defer_slot_release);
+        assert_eq!(pm.metadata.rel_path, "libdemo.rmeta");
+        assert_eq!(
+            pm.metadata.digest,
+            blake3::hash(b"same-rmeta-payload").to_hex().to_string()
+        );
+        assert!(
+            pm_rx.recv().await.is_none(),
+            "Phase B must not emit duplicate PipelinedMetadataEmit"
+        );
+        assert!(
+            result
+                .outputs
+                .iter()
+                .any(|o| o.rel_path == "libdemo.rlib"
+                    && o.digest == blake3::hash(b"stock-rlib-payload").to_hex().to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn fast_rmeta_dual_exec_mismatch_flags_mismatch_and_returns_stock_outputs() {
+        let Ok(bwrap_bin) = crate::worker::bwrap::probe_bwrap_sandbox(None) else {
+            return;
+        };
+        let dir = TempDir::new().unwrap();
+        let phase_a_script = r#"#!/bin/sh
+set -eu
+printf 'fast-rmeta-bytes' > /__shardc__/emit/libdemo.rmeta
+printf '{"$message_type":"artifact","artifact":"/__shardc__/emit/libdemo.rmeta","emit":"metadata"}\n' >&2
+"#;
+        let phase_b_script = r#"#!/bin/sh
+set -eu
+sleep 0.15
+printf 'stock-rmeta-bytes' > /__shardc__/emit/libdemo.rmeta
+printf 'stock-rlib-bytes' > /__shardc__/emit/libdemo.rlib
+printf '{"$message_type":"artifact","artifact":"/__shardc__/emit/libdemo.rmeta","emit":"metadata"}\n' >&2
+"#;
+        let (_mgr, official_rustc, bundle, sandbox) =
+            setup_fast_rmeta_mock_fixture(dir.path(), phase_a_script, phase_b_script);
+
+        let executor = LocalProcessExecutor::with_sandbox_mode(WorkerSandboxMode::LinuxNs {
+            bwrap_bin,
+            max_job_fsize_bytes: crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
+            helper_exe: None,
+            cgroup_cpu: crate::worker::cgroup::CgroupCpuController::Disabled,
+            seccomp_mode: crate::worker::seccomp::SeccompMode::Off,
+        });
+        let uploader = Arc::new(MockUploader::default());
+        let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+        let (pm_tx, mut pm_rx) = tokio::sync::mpsc::channel(4);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+
+        let outcome = executor
+            .execute(
+                ExecutionContext {
+                    job_id: "fast_rmeta_mismatch".to_string(),
+                    rustc_bin: official_rustc,
+                    sandbox,
+                    normalized_args: fast_rmeta_test_args(),
+                    normalized_env: Vec::new(),
+                    timeout: Duration::from_secs(30),
+                    jobserver_fifo: None,
+                    pipelined_tx: Some(pm_tx),
+                    shard_execution: None,
+                    link_mode: LinkMode::None,
+                    worker_glibc: None,
+                    sysroot_lld: None,
+                    bitcode_shard: None,
+                    parallel_frontend_threads: 0,
+                    cpu_slots: 1,
+                    min_memory_bytes: 0,
+                    slot_control_tx: None,
+                    rustdoc_test: None,
+                    dtlto_config: None,
+                    real_ws_manifest_root: None,
+                    post_link_bg_tx: None,
+                    fast_rmeta: Some(crate::worker::fast_rmeta::FastRmetaJobConfig {
+                        bundle,
+                        phase_b_frontend_done_tx: Some(done_tx),
+                    }),
+                },
+                cancel_rx,
+                uploader,
+            )
+            .await;
+
+        let (result, inline_outputs, fast_rmeta_mismatch) = match outcome {
+            ExecutionOutcome::Completed {
+                result,
+                inline_outputs,
+                fast_rmeta_mismatch,
+                ..
+            } => (result, inline_outputs, fast_rmeta_mismatch),
+            other => panic!("expected Completed, got {other:?}"),
+        };
+        assert_eq!(result.exit_code, 0);
+        assert!(fast_rmeta_mismatch);
+        assert!(done_rx.await.is_ok());
+
+        let pm = pm_rx.recv().await.expect("expected Phase A emit");
+        assert!(pm.defer_slot_release);
+        assert_eq!(
+            pm.metadata.digest,
+            blake3::hash(b"fast-rmeta-bytes").to_hex().to_string()
+        );
+        assert!(pm_rx.recv().await.is_none());
+
+        let stock_rmeta_digest = blake3::hash(b"stock-rmeta-bytes").to_hex().to_string();
+        assert!(
+            result
+                .outputs
+                .iter()
+                .any(|o| o.rel_path == "libdemo.rmeta" && o.digest == stock_rmeta_digest)
+        );
+        let inline_rmeta = inline_outputs
+            .iter()
+            .find(|b| b.digest == stock_rmeta_digest)
+            .expect("stock rmeta must be returned in inline_outputs on mismatch");
+        let (_, decoded) =
+            decode_inline_blob(inline_rmeta.clone(), MAX_INLINE_OUTPUT_TOTAL_BYTES).unwrap();
+        assert_eq!(decoded, b"stock-rmeta-bytes");
+    }
+
+    #[tokio::test]
+    async fn fast_rmeta_dual_exec_phase_a_failure_falls_back_to_normal_stock_pipelining() {
+        let Ok(bwrap_bin) = crate::worker::bwrap::probe_bwrap_sandbox(None) else {
+            return;
+        };
+        let dir = TempDir::new().unwrap();
+        let phase_a_script = r#"#!/bin/sh
+set -eu
+printf 'partial-rmeta' > /__shardc__/emit/partial.rmeta
+echo "fast-rmeta ICE" >&2
+exit 101
+"#;
+        let phase_b_script = r#"#!/bin/sh
+set -eu
+if [ -e /__shardc__/emit/partial.rmeta ]; then
+  echo "partial Phase A file was not cleaned" >&2
+  exit 3
+fi
+printf 'stock-rmeta-bytes' > /__shardc__/emit/libdemo.rmeta
+printf 'stock-rlib-bytes' > /__shardc__/emit/libdemo.rlib
+printf '{"$message_type":"artifact","artifact":"/__shardc__/emit/libdemo.rmeta","emit":"metadata"}\n' >&2
+"#;
+        let (_mgr, official_rustc, bundle, sandbox) =
+            setup_fast_rmeta_mock_fixture(dir.path(), phase_a_script, phase_b_script);
+
+        let executor = LocalProcessExecutor::with_sandbox_mode(WorkerSandboxMode::LinuxNs {
+            bwrap_bin,
+            max_job_fsize_bytes: crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
+            helper_exe: None,
+            cgroup_cpu: crate::worker::cgroup::CgroupCpuController::Disabled,
+            seccomp_mode: crate::worker::seccomp::SeccompMode::Off,
+        });
+        let uploader = Arc::new(MockUploader::default());
+        let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+        let (pm_tx, mut pm_rx) = tokio::sync::mpsc::channel(4);
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+
+        let outcome = executor
+            .execute(
+                ExecutionContext {
+                    job_id: "fast_rmeta_fallback".to_string(),
+                    rustc_bin: official_rustc,
+                    sandbox,
+                    normalized_args: fast_rmeta_test_args(),
+                    normalized_env: Vec::new(),
+                    timeout: Duration::from_secs(30),
+                    jobserver_fifo: None,
+                    pipelined_tx: Some(pm_tx),
+                    shard_execution: None,
+                    link_mode: LinkMode::None,
+                    worker_glibc: None,
+                    sysroot_lld: None,
+                    bitcode_shard: None,
+                    parallel_frontend_threads: 0,
+                    cpu_slots: 1,
+                    min_memory_bytes: 0,
+                    slot_control_tx: None,
+                    rustdoc_test: None,
+                    dtlto_config: None,
+                    real_ws_manifest_root: None,
+                    post_link_bg_tx: None,
+                    fast_rmeta: Some(crate::worker::fast_rmeta::FastRmetaJobConfig {
+                        bundle,
+                        phase_b_frontend_done_tx: Some(done_tx),
+                    }),
+                },
+                cancel_rx,
+                uploader,
+            )
+            .await;
+
+        let (result, fast_rmeta_mismatch) = match outcome {
+            ExecutionOutcome::Completed {
+                result,
+                fast_rmeta_mismatch,
+                ..
+            } => (result, fast_rmeta_mismatch),
+            other => panic!("expected Completed, got {other:?}"),
+        };
+        assert_eq!(result.exit_code, 0);
+        assert!(!fast_rmeta_mismatch);
+        assert!(
+            done_rx.await.is_err(),
+            "phase_b_frontend_done_tx must be dropped unused on Phase A fallback"
+        );
+
+        let pm = pm_rx
+            .recv()
+            .await
+            .expect("expected normal stock PipelinedMetadataEmit");
+        assert!(!pm.defer_slot_release);
+        assert_eq!(
+            pm.metadata.digest,
+            blake3::hash(b"stock-rmeta-bytes").to_hex().to_string()
+        );
+        assert!(pm_rx.recv().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn fast_rmeta_dual_exec_phase_b_error_returns_stock_error_without_mismatch() {
+        let Ok(bwrap_bin) = crate::worker::bwrap::probe_bwrap_sandbox(None) else {
+            return;
+        };
+        let dir = TempDir::new().unwrap();
+        let phase_a_script = r#"#!/bin/sh
+set -eu
+printf 'fast-rmeta-bytes' > /__shardc__/emit/libdemo.rmeta
+printf '{"$message_type":"artifact","artifact":"/__shardc__/emit/libdemo.rmeta","emit":"metadata"}\n' >&2
+"#;
+        let phase_b_script = r#"#!/bin/sh
+set -eu
+sleep 0.15
+echo "error[E0382]: borrow of moved value" >&2
+exit 1
+"#;
+        let (_mgr, official_rustc, bundle, sandbox) =
+            setup_fast_rmeta_mock_fixture(dir.path(), phase_a_script, phase_b_script);
+
+        let executor = LocalProcessExecutor::with_sandbox_mode(WorkerSandboxMode::LinuxNs {
+            bwrap_bin,
+            max_job_fsize_bytes: crate::config::DEFAULT_MAX_JOB_FSIZE_BYTES,
+            helper_exe: None,
+            cgroup_cpu: crate::worker::cgroup::CgroupCpuController::Disabled,
+            seccomp_mode: crate::worker::seccomp::SeccompMode::Off,
+        });
+        let uploader = Arc::new(MockUploader::default());
+        let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+        let (pm_tx, mut pm_rx) = tokio::sync::mpsc::channel(4);
+        let (done_tx, _done_rx) = tokio::sync::oneshot::channel();
+
+        let outcome = executor
+            .execute(
+                ExecutionContext {
+                    job_id: "fast_rmeta_phase_b_err".to_string(),
+                    rustc_bin: official_rustc,
+                    sandbox,
+                    normalized_args: fast_rmeta_test_args(),
+                    normalized_env: Vec::new(),
+                    timeout: Duration::from_secs(30),
+                    jobserver_fifo: None,
+                    pipelined_tx: Some(pm_tx),
+                    shard_execution: None,
+                    link_mode: LinkMode::None,
+                    worker_glibc: None,
+                    sysroot_lld: None,
+                    bitcode_shard: None,
+                    parallel_frontend_threads: 0,
+                    cpu_slots: 1,
+                    min_memory_bytes: 0,
+                    slot_control_tx: None,
+                    rustdoc_test: None,
+                    dtlto_config: None,
+                    real_ws_manifest_root: None,
+                    post_link_bg_tx: None,
+                    fast_rmeta: Some(crate::worker::fast_rmeta::FastRmetaJobConfig {
+                        bundle,
+                        phase_b_frontend_done_tx: Some(done_tx),
+                    }),
+                },
+                cancel_rx,
+                uploader,
+            )
+            .await;
+
+        let (result, fast_rmeta_mismatch) = match outcome {
+            ExecutionOutcome::Completed {
+                result,
+                fast_rmeta_mismatch,
+                ..
+            } => (result, fast_rmeta_mismatch),
+            other => panic!("expected Completed, got {other:?}"),
+        };
+        assert_eq!(result.exit_code, 1);
+        assert!(!fast_rmeta_mismatch);
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("error[E0382]"),
+            "stderr={}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let pm = pm_rx.recv().await.expect("expected Phase A emit");
+        assert!(pm.defer_slot_release);
     }
 }

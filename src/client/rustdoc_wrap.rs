@@ -2046,6 +2046,7 @@ pub(crate) async fn run_rustdoc_test_wrapper(
             CollectOptions {
                 use_tree_bundles: use_bundles_this_attempt,
                 out_dir_hygiene: config.client.out_dir_hygiene,
+                skip_unused_out_dir: false,
             },
         )
         .await
@@ -2216,6 +2217,7 @@ pub(crate) async fn run_rustdoc_test_wrapper(
                 canonical_manifest_dir: canon_mdir.as_deref(),
                 scan_doc_comments: true,
                 strip_rustc_bootstrap: true,
+                ..Default::default()
             },
         );
         for k in &env_result.blocked_secret_keys {
@@ -2299,6 +2301,7 @@ pub(crate) async fn run_rustdoc_test_wrapper(
             real_ws_manifest_root,
             thinlto_mode: 0,
             delta_base_digest: String::new(),
+            disable_fast_rmeta: false,
         };
 
         let mut reactive_retry_count: u8 = 0;
@@ -2460,6 +2463,7 @@ pub(crate) async fn run_rustdoc_test_wrapper(
                                         canonical_manifest_dir: canon_mdir.as_deref(),
                                         scan_doc_comments: true,
                                         strip_rustc_bootstrap: true,
+                                        ..Default::default()
                                     },
                                 );
                                 if updated.env_vars != req.normalized_env {
@@ -2579,6 +2583,7 @@ pub(crate) async fn run_rustdoc_test_wrapper(
                                     canonical_manifest_dir: canon_mdir.as_deref(),
                                     scan_doc_comments: true,
                                     strip_rustc_bootstrap: true,
+                                    ..Default::default()
                                 },
                             );
                             let remap_args = if rustdoc_supports_remap {
@@ -2665,6 +2670,7 @@ pub(crate) async fn run_rustdoc_test_wrapper(
                                     canonical_manifest_dir: None,
                                     scan_doc_comments: true,
                                     strip_rustc_bootstrap: true,
+                                    ..Default::default()
                                 },
                             );
                             let remap_args = if rustdoc_supports_remap {

@@ -28,24 +28,27 @@ use crate::direct_fetch::{
 };
 use crate::guest_proto::{GuestCapabilities, GuestRustDriver};
 use crate::jobserver::{EpochJobserver, JobserverLease};
+use crate::proto::cas_multipart_service_client::CasMultipartServiceClient;
 use crate::proto::cas_service_client::CasServiceClient;
 use crate::proto::dtlto_service_client::DtltoServiceClient;
 use crate::proto::worker_service_client::WorkerServiceClient;
 use crate::proto::{
-    BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BitcodeCguDone, BitcodeCguEmit,
-    BitcodeCguResult, BitcodeCguTask, BitcodeShardSpec, BlobChunk, CANONICAL_PREFIX,
-    CHUNK_SIZE_BYTES, CJobCompleted, CObjectResult, ConfirmDtltoOutputUploadRequest,
-    ConfirmPresignedUploadsRequest, ConfirmRlibSplitUploadRequest, DeliverShardObjects,
-    DownloadBlobRequest, DtltoLeaderParkRequest, DtltoLeaderResumeRequest, DtltoS3DownloadPlan,
-    DtltoS3UploadPlan, DtltoTransientChunk, ExecuteCRequest, ExecuteRequest,
-    GetPresignedDownloadUrlsRequest, GlibcVersion, HTTP2_CONN_WINDOW_BYTES,
-    HTTP2_STREAM_WINDOW_BYTES, InlineBlob, InputFile, InputKind, JobCompleted, JobExecutionError,
-    JobLinkFallback, JobPipelinedMetadata, JobSlotsReleased, JobSlotsRequest, LinkMode,
-    LookupRlibSplitCacheRequest, MAX_CONCURRENT_CAS_TRANSFERS, MAX_GRPC_MESSAGE_BYTES,
-    MAX_INLINE_C_PREPROCESSED_RAW_BYTES, MAX_INLINE_C_PREPROCESSED_WIRE_BYTES,
-    MAX_INLINE_INPUT_BLOBS, MAX_INLINE_INPUT_FILE_BYTES, MAX_INLINE_INPUT_TOTAL_BYTES,
-    MAX_INLINE_OUTPUT_BLOBS, MAX_INLINE_OUTPUT_FILE_BYTES, MAX_INLINE_OUTPUT_TOTAL_BYTES,
-    OutputFile, PresignedUploadItem, RequestDtltoOutputUploadUrlRequest,
+    AbortPresignedMultipartUploadRequest, BatchDownloadBlobEvent, BatchDownloadBlobsRequest,
+    BitcodeCguDone, BitcodeCguEmit, BitcodeCguResult, BitcodeCguTask, BitcodeShardSpec, BlobChunk,
+    CANONICAL_PREFIX, CHUNK_SIZE_BYTES, CJobCompleted, CObjectResult,
+    CompletePresignedMultipartUploadRequest, CompletedMultipartPart,
+    ConfirmDtltoOutputUploadRequest, ConfirmPresignedUploadsRequest,
+    ConfirmRlibSplitUploadRequest, DeliverShardObjects, DownloadBlobRequest,
+    DtltoLeaderParkRequest, DtltoLeaderResumeRequest, DtltoS3DownloadPlan, DtltoS3UploadPlan,
+    DtltoTransientChunk, ExecuteCRequest, ExecuteRequest, GetPresignedDownloadUrlsRequest,
+    GlibcVersion, HTTP2_CONN_WINDOW_BYTES, HTTP2_STREAM_WINDOW_BYTES, InlineBlob, InputFile,
+    InputKind, JobCompleted, JobExecutionError, JobLinkFallback, JobPipelinedMetadata,
+    JobSlotsReleased, JobSlotsRequest, LinkMode, LookupRlibSplitCacheRequest,
+    MAX_CONCURRENT_CAS_TRANSFERS, MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_C_PREPROCESSED_RAW_BYTES,
+    MAX_INLINE_C_PREPROCESSED_WIRE_BYTES, MAX_INLINE_INPUT_BLOBS, MAX_INLINE_INPUT_FILE_BYTES,
+    MAX_INLINE_INPUT_TOTAL_BYTES, MAX_INLINE_OUTPUT_BLOBS, MAX_INLINE_OUTPUT_FILE_BYTES,
+    MAX_INLINE_OUTPUT_TOTAL_BYTES, OutputFile, PresignedUploadItem,
+    RequestDtltoOutputUploadUrlRequest, RequestPresignedMultipartUploadRequest,
     RequestPresignedUploadUrlsRequest, RequestRlibSplitUploadPlanRequest,
     RlibSplitSliceDisposition, RlibSplitSliceDownload, ShardCompileError, ShardCompleted,
     ShardRole, ShardSpec, ThinLtoBackendDone, ThinLtoBackendTask, ThinLtoBatchCancel,
@@ -229,6 +232,12 @@ const DTLTO_S3_DOWNLOAD_CONCURRENCY: usize = 16;
 const DTLTO_S3_STANDALONE_STREAM_THRESHOLD_BYTES: u64 = 16 * 1024 * 1024;
 const DTLTO_S3_ZSTD_WINDOW_LOG_MAX: u32 = 27;
 const DTLTO_S3_PUT_MAX_ATTEMPTS: usize = 3;
+const PRESIGNED_PUT_CHUNK_BYTES: usize = 512 * 1024;
+const PRESIGNED_PUT_READAHEAD_CHUNKS: usize = 4;
+const LARGE_PRESIGNED_UPLOAD_LOG_THRESHOLD_BYTES: u64 = 64 * 1024 * 1024;
+const PRESIGNED_MULTIPART_THRESHOLD_ZST_BYTES: u64 = 128 * 1024 * 1024;
+const PRESIGNED_MULTIPART_PART_SIZE_BYTES: u64 = 64 * 1024 * 1024;
+const PRESIGNED_MULTIPART_CONCURRENCY: usize = 8;
 
 type DownloadWatchRx = tokio::sync::watch::Receiver<Option<Result<(), String>>>;
 type InFlightDownloadMap = Arc<Mutex<HashMap<CasBlobKey, DownloadWatchRx>>>;
@@ -278,6 +287,7 @@ impl CompletedDtltoPackCache {
 
 pub(crate) struct WorkerCasPool {
     clients: Vec<CasServiceClient<CoordinatorChannel>>,
+    multipart_clients: Vec<CasMultipartServiceClient<CoordinatorChannel>>,
     next_idx: AtomicUsize,
     download_sem: Arc<Semaphore>,
     in_flight_downloads: InFlightDownloadMap,
@@ -288,6 +298,7 @@ pub(crate) struct WorkerCasPool {
     live_upload_supported: AtomicBool,
     presigned_download_supported: AtomicBool,
     presigned_upload_supported: AtomicBool,
+    presigned_multipart_supported: AtomicBool,
     dtlto_output_presign_supported: AtomicBool,
     binary_delta_presign_supported: AtomicBool,
     http_client: reqwest::Client,
@@ -315,6 +326,7 @@ impl WorkerCasPool {
             .expect("failed to build worker S3 HTTP client");
         Self {
             clients,
+            multipart_clients: Vec::new(),
             next_idx: AtomicUsize::new(0),
             download_sem: Arc::new(Semaphore::new(MAX_WORKER_CONCURRENT_CAS_DOWNLOADS)),
             in_flight_downloads: Arc::new(Mutex::new(HashMap::new())),
@@ -325,11 +337,20 @@ impl WorkerCasPool {
             live_upload_supported: AtomicBool::new(true),
             presigned_download_supported: AtomicBool::new(true),
             presigned_upload_supported: AtomicBool::new(true),
+            presigned_multipart_supported: AtomicBool::new(true),
             dtlto_output_presign_supported: AtomicBool::new(true),
             binary_delta_presign_supported: AtomicBool::new(true),
             http_client,
             shutdown_tx,
         }
+    }
+
+    pub(crate) fn with_multipart_clients(
+        mut self,
+        clients: Vec<CasMultipartServiceClient<CoordinatorChannel>>,
+    ) -> Self {
+        self.multipart_clients = clients;
+        self
     }
 
     fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
@@ -343,6 +364,14 @@ impl WorkerCasPool {
     fn next_client(&self) -> CasServiceClient<CoordinatorChannel> {
         let idx = self.next_idx.fetch_add(1, Ordering::Relaxed) % self.clients.len();
         self.clients[idx].clone()
+    }
+
+    fn next_multipart_client(&self) -> Option<CasMultipartServiceClient<CoordinatorChannel>> {
+        if self.multipart_clients.is_empty() {
+            return None;
+        }
+        let idx = self.next_idx.fetch_add(1, Ordering::Relaxed) % self.multipart_clients.len();
+        Some(self.multipart_clients[idx].clone())
     }
 }
 
@@ -1155,6 +1184,239 @@ struct ProactiveRlibUploadContext {
     split_publisher: Option<Arc<dyn crate::worker::rlib_unpack::RlibSplitPublisher>>,
 }
 
+enum MultipartAttemptOutcome {
+    AlreadyConfirmed,
+    FallbackToSinglePut,
+}
+
+enum PresignedPutOutcome {
+    NeedsConfirm,
+    AlreadyConfirmed,
+    FallbackToGrpc,
+}
+
+async fn try_upload_zstd_file_multipart(
+    cas_pool: &WorkerCasPool,
+    http_client: &reqwest::Client,
+    digest: &str,
+    raw_size_bytes: u64,
+    zst_path: &Path,
+    zst_size: u64,
+    part_size_bytes: u64,
+) -> MultipartAttemptOutcome {
+    if part_size_bytes == 0 || zst_size == 0 {
+        return MultipartAttemptOutcome::FallbackToSinglePut;
+    }
+    let expected_part_count = zst_size.div_ceil(part_size_bytes);
+    if !(1..=10_000).contains(&expected_part_count) {
+        return MultipartAttemptOutcome::FallbackToSinglePut;
+    }
+    if !cas_pool
+        .presigned_multipart_supported
+        .load(Ordering::Relaxed)
+    {
+        return MultipartAttemptOutcome::FallbackToSinglePut;
+    }
+    let Some(mut client) = cas_pool.next_multipart_client() else {
+        return MultipartAttemptOutcome::FallbackToSinglePut;
+    };
+
+    let resp = match client
+        .request_presigned_multipart_upload(RequestPresignedMultipartUploadRequest {
+            digest: digest.to_string(),
+            raw_size_bytes,
+            compressed_size_bytes: zst_size,
+            part_size_bytes,
+        })
+        .await
+    {
+        Ok(r) => r.into_inner(),
+        Err(status) if status.code() == tonic::Code::Unimplemented => {
+            cas_pool
+                .presigned_multipart_supported
+                .store(false, Ordering::Relaxed);
+            return MultipartAttemptOutcome::FallbackToSinglePut;
+        }
+        Err(status) => {
+            tracing::debug!(
+                %digest,
+                %status,
+                "RequestPresignedMultipartUpload failed; falling back to single PUT"
+            );
+            return MultipartAttemptOutcome::FallbackToSinglePut;
+        }
+    };
+
+    if resp.already_present {
+        return MultipartAttemptOutcome::AlreadyConfirmed;
+    }
+
+    let expected_count_usize = expected_part_count as usize;
+    let expected_count_u32 = expected_part_count as u32;
+    let upload_id = resp.upload_id;
+    let abort_multipart = |abort_upload_id: String| async move {
+        if !abort_upload_id.is_empty()
+            && let Some(mut abort_client) = cas_pool.next_multipart_client()
+        {
+            let _ = abort_client
+                .abort_presigned_multipart_upload(AbortPresignedMultipartUploadRequest {
+                    digest: digest.to_string(),
+                    upload_id: abort_upload_id,
+                })
+                .await;
+        }
+    };
+
+    if upload_id.is_empty() || resp.part_urls.len() != expected_count_usize {
+        tracing::debug!(
+            %digest,
+            got_parts = resp.part_urls.len(),
+            expected_parts = expected_count_usize,
+            "invalid RequestPresignedMultipartUpload response; aborting and falling back"
+        );
+        abort_multipart(upload_id).await;
+        return MultipartAttemptOutcome::FallbackToSinglePut;
+    }
+
+    let mut seen_parts = HashSet::with_capacity(expected_count_usize);
+    let mut validated_parts: Vec<(u32, reqwest::Url)> = Vec::with_capacity(expected_count_usize);
+    for p in resp.part_urls {
+        if !(1..=expected_count_u32).contains(&p.part_number) || !seen_parts.insert(p.part_number) {
+            tracing::debug!(
+                %digest,
+                part_number = p.part_number,
+                "invalid or duplicate multipart part_number; aborting and falling back"
+            );
+            abort_multipart(upload_id).await;
+            return MultipartAttemptOutcome::FallbackToSinglePut;
+        }
+        match validate_presigned_url(&p.url) {
+            Ok(url) => validated_parts.push((p.part_number, url)),
+            Err(err) => {
+                tracing::debug!(
+                    %digest,
+                    part_number = p.part_number,
+                    error = %err,
+                    "invalid presigned multipart part URL; aborting and falling back"
+                );
+                abort_multipart(upload_id).await;
+                return MultipartAttemptOutcome::FallbackToSinglePut;
+            }
+        }
+    }
+
+    let sem = Arc::new(Semaphore::new(PRESIGNED_MULTIPART_CONCURRENCY));
+    let mut part_join_set: JoinSet<anyhow::Result<CompletedMultipartPart>> = JoinSet::new();
+    for (part_number, url) in validated_parts {
+        let offset = u64::from(part_number - 1) * part_size_bytes;
+        let part_len = (zst_size - offset).min(part_size_bytes);
+        let permit = match Arc::clone(&sem).acquire_owned().await {
+            Ok(p) => p,
+            Err(_) => {
+                part_join_set.abort_all();
+                while part_join_set.join_next().await.is_some() {}
+                abort_multipart(upload_id).await;
+                return MultipartAttemptOutcome::FallbackToSinglePut;
+            }
+        };
+        let http = http_client.clone();
+        let path = zst_path.to_path_buf();
+        part_join_set.spawn(async move {
+            let _permit = permit;
+            let body = open_presigned_file_range_body(&path, offset, part_len)?;
+            let resp = http
+                .put(url)
+                .header(reqwest::header::CONTENT_LENGTH, part_len)
+                .body(body)
+                .send()
+                .await
+                .map_err(|e| anyhow::anyhow!("part {part_number} HTTP PUT failed: {}", e.without_url()))?;
+            if !resp.status().is_success() {
+                anyhow::bail!("part {part_number} HTTP PUT returned {}", resp.status());
+            }
+            let etag = resp
+                .headers()
+                .get(reqwest::header::ETAG)
+                .ok_or_else(|| anyhow::anyhow!("part {part_number} response missing ETag header"))?
+                .to_str()
+                .map_err(|_| anyhow::anyhow!("part {part_number} ETag header is not valid ASCII"))?
+                .trim();
+            anyhow::ensure!(
+                !etag.is_empty() && etag.is_ascii(),
+                "part {part_number} returned empty or non-ASCII ETag"
+            );
+            Ok(CompletedMultipartPart {
+                part_number,
+                etag: etag.to_string(),
+            })
+        });
+    }
+
+    let mut completed_parts: Vec<CompletedMultipartPart> = Vec::with_capacity(expected_count_usize);
+    while let Some(joined) = part_join_set.join_next().await {
+        match joined {
+            Ok(Ok(part)) => completed_parts.push(part),
+            Ok(Err(err)) => {
+                tracing::debug!(
+                    %digest,
+                    error = %err,
+                    "presigned S3 multipart part upload failed; aborting and falling back to single PUT"
+                );
+                part_join_set.abort_all();
+                while part_join_set.join_next().await.is_some() {}
+                abort_multipart(upload_id).await;
+                return MultipartAttemptOutcome::FallbackToSinglePut;
+            }
+            Err(err) => {
+                tracing::debug!(
+                    %digest,
+                    error = %err,
+                    "presigned S3 multipart part task panicked; aborting and falling back to single PUT"
+                );
+                part_join_set.abort_all();
+                while part_join_set.join_next().await.is_some() {}
+                abort_multipart(upload_id).await;
+                return MultipartAttemptOutcome::FallbackToSinglePut;
+            }
+        }
+    }
+
+    completed_parts.sort_by_key(|p| p.part_number);
+    let mut complete_client = cas_pool.next_multipart_client().unwrap_or(client);
+    match complete_client
+        .complete_presigned_multipart_upload(CompletePresignedMultipartUploadRequest {
+            digest: digest.to_string(),
+            upload_id: upload_id.clone(),
+            raw_size_bytes,
+            compressed_size_bytes: zst_size,
+            parts: completed_parts,
+        })
+        .await
+    {
+        Ok(resp) => {
+            if resp.into_inner().confirmed {
+                MultipartAttemptOutcome::AlreadyConfirmed
+            } else {
+                tracing::debug!(
+                    %digest,
+                    "CompletePresignedMultipartUpload returned confirmed=false; aborting and falling back"
+                );
+                abort_multipart(upload_id).await;
+                MultipartAttemptOutcome::FallbackToSinglePut
+            }
+        }
+        Err(status) => {
+            tracing::debug!(
+                %digest,
+                %status,
+                "CompletePresignedMultipartUpload failed; aborting and falling back"
+            );
+            abort_multipart(upload_id).await;
+            MultipartAttemptOutcome::FallbackToSinglePut
+        }
+    }
+}
+
 struct GrpcOutputUploader {
     cas_pool: Arc<WorkerCasPool>,
     cas: Arc<CasStore>,
@@ -1285,20 +1547,29 @@ impl GrpcOutputUploader {
         }
 
         let mut uploaded_entries: Vec<OutputUploadEntry> = Vec::with_capacity(to_upload.len());
+        let mut already_confirmed_entries: Vec<OutputUploadEntry> = Vec::new();
         let mut uploaded_zstd_sizes: HashMap<String, u64> = HashMap::new();
         if !to_upload.is_empty() {
-            let mut join_set: JoinSet<anyhow::Result<(OutputUploadEntry, bool, Option<u64>)>> =
+            let mut join_set: JoinSet<anyhow::Result<(OutputUploadEntry, PresignedPutOutcome, Option<u64>)>> =
                 JoinSet::new();
             for (entry, url) in to_upload {
                 while join_set.len() >= MAX_CONCURRENT_CAS_TRANSFERS {
                     match join_set.join_next().await.expect("join_set non-empty") {
-                        Ok(Ok((entry, true, maybe_zst))) => {
+                        Ok(Ok((entry, PresignedPutOutcome::NeedsConfirm, maybe_zst))) => {
                             if let Some(sz) = maybe_zst {
                                 uploaded_zstd_sizes.insert(entry.digest.clone(), sz);
                             }
                             uploaded_entries.push(entry);
                         }
-                        Ok(Ok((entry, false, _))) => remaining_for_grpc.push(entry),
+                        Ok(Ok((entry, PresignedPutOutcome::AlreadyConfirmed, maybe_zst))) => {
+                            if let Some(sz) = maybe_zst {
+                                uploaded_zstd_sizes.insert(entry.digest.clone(), sz);
+                            }
+                            already_confirmed_entries.push(entry);
+                        }
+                        Ok(Ok((entry, PresignedPutOutcome::FallbackToGrpc, _))) => {
+                            remaining_for_grpc.push(entry);
+                        }
                         Ok(Err(err)) => return Err(err),
                         Err(err) => {
                             return Err(anyhow::Error::from(err)
@@ -1307,6 +1578,7 @@ impl GrpcOutputUploader {
                     }
                 }
 
+                let cas_pool = Arc::clone(&self.cas_pool);
                 let http_client = self.cas_pool.http_client.clone();
                 let cas_tmp_dir = self.cas.temp_dir();
                 join_set.spawn(async move {
@@ -1343,7 +1615,7 @@ impl GrpcOutputUploader {
                                             rel_path,
                                             payload: OutputUploadPayload::Bytes(data),
                                         },
-                                        false,
+                                        PresignedPutOutcome::FallbackToGrpc,
                                         None,
                                     ));
                                 }
@@ -1377,6 +1649,11 @@ impl GrpcOutputUploader {
                                     false
                                 }
                             };
+                            let outcome = if put_ok {
+                                PresignedPutOutcome::NeedsConfirm
+                            } else {
+                                PresignedPutOutcome::FallbackToGrpc
+                            };
                             Ok((
                                 OutputUploadEntry {
                                     digest,
@@ -1385,12 +1662,13 @@ impl GrpcOutputUploader {
                                     rel_path,
                                     payload: OutputUploadPayload::Bytes(data),
                                 },
-                                put_ok,
+                                outcome,
                                 put_ok.then_some(zst_len),
                             ))
                         }
                         OutputUploadPayload::File { path, size_bytes } => {
                             let src_path = path.clone();
+                            let compress_started = Instant::now();
                             let compress_res = tokio::task::spawn_blocking(move || {
                                 compress_file_to_zstd_temp(&src_path, size_bytes, &cas_tmp_dir)
                             })
@@ -1411,7 +1689,7 @@ impl GrpcOutputUploader {
                                             rel_path,
                                             payload: OutputUploadPayload::File { path, size_bytes },
                                         },
-                                        false,
+                                        PresignedPutOutcome::FallbackToGrpc,
                                         None,
                                     ));
                                 }
@@ -1421,44 +1699,83 @@ impl GrpcOutputUploader {
                                     )));
                                 }
                             };
-                            let put_ok = match tokio::fs::File::open(&temp_path).await {
-                                Ok(file) => match http_client
-                                    .put(url)
-                                    .header(reqwest::header::CONTENT_LENGTH, zst_size)
-                                    .body(reqwest::Body::from(file))
-                                    .send()
-                                    .await
-                                {
-                                    Ok(resp) => {
-                                        if resp.status().is_success() {
-                                            true
-                                        } else {
+                            let compress_ms = compress_started.elapsed().as_millis() as u64;
+                            let put_started = Instant::now();
+                            let mut used_multipart = false;
+                            let mut outcome = None;
+                            if zst_size >= PRESIGNED_MULTIPART_THRESHOLD_ZST_BYTES
+                                && matches!(
+                                    try_upload_zstd_file_multipart(
+                                        &cas_pool,
+                                        &http_client,
+                                        &digest,
+                                        size_bytes,
+                                        temp_path.as_ref(),
+                                        zst_size,
+                                        PRESIGNED_MULTIPART_PART_SIZE_BYTES,
+                                    )
+                                    .await,
+                                    MultipartAttemptOutcome::AlreadyConfirmed
+                                )
+                            {
+                                used_multipart = true;
+                                outcome = Some(PresignedPutOutcome::AlreadyConfirmed);
+                            }
+                            let outcome = match outcome {
+                                Some(o) => o,
+                                None => match open_presigned_file_body(temp_path.as_ref()) {
+                                    Ok(body) => match http_client
+                                        .put(url)
+                                        .header(reqwest::header::CONTENT_LENGTH, zst_size)
+                                        .body(body)
+                                        .send()
+                                        .await
+                                    {
+                                        Ok(resp) => {
+                                            if resp.status().is_success() {
+                                                PresignedPutOutcome::NeedsConfirm
+                                            } else {
+                                                tracing::debug!(
+                                                    %digest,
+                                                    status = %resp.status(),
+                                                    "pre-signed S3 PUT returned non-success status; falling back to gRPC"
+                                                );
+                                                PresignedPutOutcome::FallbackToGrpc
+                                            }
+                                        }
+                                        Err(err) => {
                                             tracing::debug!(
                                                 %digest,
-                                                status = %resp.status(),
-                                                "pre-signed S3 PUT returned non-success status; falling back to gRPC"
+                                                error = %err.without_url(),
+                                                "S3 pre-signed PUT failed; falling back to gRPC"
                                             );
-                                            false
+                                            PresignedPutOutcome::FallbackToGrpc
                                         }
-                                    }
+                                    },
                                     Err(err) => {
                                         tracing::debug!(
                                             %digest,
-                                            error = %err.without_url(),
-                                            "S3 pre-signed PUT failed; falling back to gRPC"
+                                            error = %err,
+                                            "failed opening compressed temp file for S3 PUT"
                                         );
-                                        false
+                                        PresignedPutOutcome::FallbackToGrpc
                                     }
                                 },
-                                Err(err) => {
-                                    tracing::debug!(
-                                        %digest,
-                                        error = %err,
-                                        "failed opening compressed temp file for S3 PUT"
-                                    );
-                                    false
-                                }
                             };
+                            let put_ok = !matches!(outcome, PresignedPutOutcome::FallbackToGrpc);
+                            let put_ms = put_started.elapsed().as_millis() as u64;
+                            if size_bytes >= LARGE_PRESIGNED_UPLOAD_LOG_THRESHOLD_BYTES {
+                                tracing::info!(
+                                    %digest,
+                                    raw_size_bytes = size_bytes,
+                                    zst_size,
+                                    compress_ms,
+                                    put_ms,
+                                    put_ok,
+                                    multipart = used_multipart,
+                                    "worker large presigned S3 PUT timing"
+                                );
+                            }
                             drop(temp_path);
                             Ok((
                                 OutputUploadEntry {
@@ -1468,7 +1785,7 @@ impl GrpcOutputUploader {
                                     rel_path,
                                     payload: OutputUploadPayload::File { path, size_bytes },
                                 },
-                                put_ok,
+                                outcome,
                                 put_ok.then_some(zst_size),
                             ))
                         }
@@ -1478,13 +1795,21 @@ impl GrpcOutputUploader {
 
             while let Some(joined) = join_set.join_next().await {
                 match joined {
-                    Ok(Ok((entry, true, maybe_zst))) => {
+                    Ok(Ok((entry, PresignedPutOutcome::NeedsConfirm, maybe_zst))) => {
                         if let Some(sz) = maybe_zst {
                             uploaded_zstd_sizes.insert(entry.digest.clone(), sz);
                         }
                         uploaded_entries.push(entry);
                     }
-                    Ok(Ok((entry, false, _))) => remaining_for_grpc.push(entry),
+                    Ok(Ok((entry, PresignedPutOutcome::AlreadyConfirmed, maybe_zst))) => {
+                        if let Some(sz) = maybe_zst {
+                            uploaded_zstd_sizes.insert(entry.digest.clone(), sz);
+                        }
+                        already_confirmed_entries.push(entry);
+                    }
+                    Ok(Ok((entry, PresignedPutOutcome::FallbackToGrpc, _))) => {
+                        remaining_for_grpc.push(entry);
+                    }
                     Ok(Err(err)) => return Err(err),
                     Err(err) => {
                         return Err(anyhow::Error::from(err)
@@ -1505,6 +1830,10 @@ impl GrpcOutputUploader {
                     },
                 })
                 .collect();
+            let has_large_confirm = confirm_items
+                .iter()
+                .any(|item| item.raw_size_bytes >= LARGE_PRESIGNED_UPLOAD_LOG_THRESHOLD_BYTES);
+            let confirm_started = has_large_confirm.then(Instant::now);
             let mut confirmed: HashSet<String> = HashSet::with_capacity(uploaded_entries.len());
             for chunk in confirm_items.chunks(MAX_PRESIGNED_RPC_ITEMS) {
                 let mut client = self.cas_pool.next_client();
@@ -1533,6 +1862,14 @@ impl GrpcOutputUploader {
                     }
                 }
             }
+            if let Some(started) = confirm_started {
+                let confirm_ms = started.elapsed().as_millis() as u64;
+                tracing::info!(
+                    count = confirm_items.len(),
+                    confirm_ms,
+                    "worker large presigned S3 confirm timing"
+                );
+            }
             for entry in uploaded_entries {
                 if confirmed.contains(&entry.digest) {
                     local_cas_entries.push(entry);
@@ -1542,6 +1879,7 @@ impl GrpcOutputUploader {
                 }
             }
         }
+        local_cas_entries.extend(already_confirmed_entries);
 
         if !local_cas_entries.is_empty()
             && let Some(local_cas) = self.local_cas_for_direct_fetch.as_ref()
@@ -3423,6 +3761,84 @@ where
         .map_err(|e| anyhow::anyhow!("S3 pre-signed GET blocking task failed: {e}"))?
 }
 
+/// Opens `path` immediately and returns a streaming `reqwest::Body` that reads
+/// `PRESIGNED_PUT_CHUNK_BYTES` (512 KiB) chunks on a blocking thread with
+/// bounded read-ahead (`PRESIGNED_PUT_READAHEAD_CHUNKS`), avoiding `reqwest`'s
+/// 4 KiB per-read `tokio::fs::File` overhead. Must be called inside a Tokio
+/// runtime (invokes `tokio::task::spawn_blocking` after `File::open` succeeds).
+fn open_presigned_file_body(path: &Path) -> std::io::Result<reqwest::Body> {
+    let mut file = std::fs::File::open(path)?;
+    let (tx, rx) = mpsc::channel::<std::io::Result<Vec<u8>>>(PRESIGNED_PUT_READAHEAD_CHUNKS);
+    tokio::task::spawn_blocking(move || {
+        use std::io::Read as _;
+        loop {
+            let mut buf = vec![0u8; PRESIGNED_PUT_CHUNK_BYTES];
+            match file.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.truncate(n);
+                    if tx.blocking_send(Ok(buf)).is_err() {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    let _ = tx.blocking_send(Err(e));
+                    break;
+                }
+            }
+        }
+    });
+    Ok(reqwest::Body::wrap_stream(ReceiverStream::new(rx)))
+}
+
+fn open_presigned_file_range_body(
+    path: &Path,
+    offset: u64,
+    len: u64,
+) -> std::io::Result<reqwest::Body> {
+    use std::io::{Read as _, Seek as _};
+    let mut file = std::fs::File::open(path)?;
+    file.seek(std::io::SeekFrom::Start(offset))?;
+    let (tx, rx) = mpsc::channel::<std::io::Result<Vec<u8>>>(PRESIGNED_PUT_READAHEAD_CHUNKS);
+    tokio::task::spawn_blocking(move || {
+        let mut limited = file.take(len);
+        let mut total_read = 0u64;
+        loop {
+            let remaining = (len - total_read) as usize;
+            if remaining == 0 {
+                break;
+            }
+            let chunk_cap = PRESIGNED_PUT_CHUNK_BYTES.min(remaining);
+            let mut buf = vec![0u8; chunk_cap];
+            match limited.read(&mut buf) {
+                Ok(0) => {
+                    let _ = tx.blocking_send(Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        format!(
+                            "presigned multipart part truncated: read {total_read} < expected {len}"
+                        ),
+                    )));
+                    break;
+                }
+                Ok(n) => {
+                    total_read += n as u64;
+                    buf.truncate(n);
+                    if tx.blocking_send(Ok(buf)).is_err() {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    let _ = tx.blocking_send(Err(e));
+                    break;
+                }
+            }
+        }
+    });
+    Ok(reqwest::Body::wrap_stream(ReceiverStream::new(rx)))
+}
+
 enum PresignedPutSource<'a> {
     Bytes(tonic::codegen::Bytes),
     TempFile { path: &'a Path, size_bytes: u64 },
@@ -3447,10 +3863,9 @@ async fn put_presigned_with_retry(
                 (bytes.len() as u64, reqwest::Body::from(bytes.clone()))
             }
             PresignedPutSource::TempFile { path, size_bytes } => {
-                let file = tokio::fs::File::open(*path).await.map_err(|e| {
-                    format!("{label} failed opening staged S3 PUT temp file: {e}")
-                })?;
-                (*size_bytes, reqwest::Body::from(file))
+                let body = open_presigned_file_body(path)
+                    .map_err(|e| format!("{label} failed opening staged S3 PUT temp file: {e}"))?;
+                (*size_bytes, body)
             }
         };
         match http
@@ -4992,6 +5407,65 @@ async fn upload_dtlto_transient_files(
     }
 }
 
+async fn pull_dtlto_output_with_retry(
+    cas_pool: &Arc<WorkerCasPool>,
+    sandbox_mgr: &Arc<SandboxManager>,
+    digest: &str,
+    cancel: Option<&crate::worker::executor::DtltoCancelToken>,
+) -> Result<Vec<PinGuard>, String> {
+    const BACKOFF_MS: [u64; 4] = [200, 500, 1000, 2000];
+    let mut attempt = 0usize;
+    loop {
+        if cancel.is_some_and(crate::worker::executor::DtltoCancelToken::is_cancelled) {
+            return Err("DTLTO materialization cancelled".to_string());
+        }
+        let pull_res = if let Some(tok) = cancel {
+            tokio::select! {
+                biased;
+                _ = tok.cancelled() => {
+                    return Err("DTLTO materialization cancelled".to_string());
+                }
+                res = pull_digests_into_cas_singleflight(
+                    cas_pool,
+                    sandbox_mgr,
+                    [digest.to_string()],
+                ) => res,
+            }
+        } else {
+            pull_digests_into_cas_singleflight(cas_pool, sandbox_mgr, [digest.to_string()]).await
+        };
+        match pull_res {
+            Ok(pins) => return Ok(pins),
+            Err(err) => {
+                if attempt >= BACKOFF_MS.len() {
+                    let short = &digest[..digest.len().min(12)];
+                    return Err(format!("dtlto dl {short}: {err:#}"));
+                }
+                let delay_ms = BACKOFF_MS[attempt];
+                attempt += 1;
+                tracing::warn!(
+                    digest = %digest,
+                    attempt,
+                    delay_ms,
+                    error = %format!("{err:#}"),
+                    "retrying transient DTLTO output CAS download"
+                );
+                if let Some(tok) = cancel {
+                    tokio::select! {
+                        biased;
+                        _ = tok.cancelled() => {
+                            return Err("DTLTO materialization cancelled".to_string());
+                        }
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(delay_ms)) => {}
+                    }
+                } else {
+                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                }
+            }
+        }
+    }
+}
+
 async fn fetch_dtlto_output_object_from_cas(
     cas_pool: &Arc<WorkerCasPool>,
     sandbox_mgr: &Arc<SandboxManager>,
@@ -5008,9 +5482,7 @@ async fn fetch_dtlto_output_object_from_cas(
             "invalid DTLTO output expected_raw_size {expected_raw_size}"
         ));
     }
-    let pins = pull_digests_into_cas_singleflight(cas_pool, sandbox_mgr, [digest.to_string()])
-        .await
-        .map_err(|e| format!("failed downloading DTLTO output {digest}: {e:#}"))?;
+    let pins = pull_dtlto_output_with_retry(cas_pool, sandbox_mgr, digest, None).await?;
     let sandbox_mgr_c = Arc::clone(sandbox_mgr);
     let digest_owned = digest.to_string();
     tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
@@ -5633,19 +6105,13 @@ impl DtltoHostBridge for GrpcDtltoHostBridge {
                 "unsupported DTLTO target triple for streaming materialization: {target_triple:?}"
             ));
         }
-        let pins = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => {
-                return Err("DTLTO materialization cancelled".to_string());
-            }
-            res = pull_digests_into_cas_singleflight(
-                &self.cas_pool,
-                &self.sandbox_mgr,
-                [digest.to_string()],
-            ) => {
-                res.map_err(|e| format!("failed downloading DTLTO output {digest}: {e:#}"))?
-            }
-        };
+        let pins = pull_dtlto_output_with_retry(
+            &self.cas_pool,
+            &self.sandbox_mgr,
+            digest,
+            Some(&cancel),
+        )
+        .await?;
         if cancel.is_cancelled() {
             return Err("DTLTO materialization cancelled".to_string());
         }
@@ -5809,19 +6275,13 @@ impl DtltoHostBridge for GrpcDtltoHostBridge {
                 "unsupported DTLTO target triple for CAS materialization: {target_triple:?}"
             ));
         }
-        let pins = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => {
-                return Err("DTLTO materialization cancelled".to_string());
-            }
-            res = pull_digests_into_cas_singleflight(
-                &self.cas_pool,
-                &self.sandbox_mgr,
-                [digest.to_string()],
-            ) => {
-                res.map_err(|e| format!("failed downloading DTLTO output {digest}: {e:#}"))?
-            }
-        };
+        let pins = pull_dtlto_output_with_retry(
+            &self.cas_pool,
+            &self.sandbox_mgr,
+            digest,
+            Some(&cancel),
+        )
+        .await?;
         if cancel.is_cancelled() {
             return Err("DTLTO materialization cancelled".to_string());
         }
@@ -6128,6 +6588,7 @@ fn aggregate_toolchain_infos(
     allow_sysroot_lld: bool,
     allow_dtlto_leader: bool,
     allow_rustdoc: bool,
+    allow_fast_rmeta: bool,
 ) -> Vec<ToolchainInfo> {
     let mut aggregated: Vec<ToolchainInfo> = Vec::new();
     let mut index: HashMap<(String, String, String, String), usize> = HashMap::new();
@@ -6155,6 +6616,12 @@ fn aggregate_toolchain_infos(
             aggregated[idx].cranelift_supported |= tc.info.cranelift_supported;
             aggregated[idx].clippy_supported |= tc.info.clippy_supported;
             aggregated[idx].rustdoc_supported |= allow_rustdoc && tc.info.rustdoc_supported;
+            aggregated[idx].supports_fast_rmeta |= allow_fast_rmeta
+                && crate::worker::fast_rmeta::find_fast_rmeta_bundle(
+                    &tc.info.commit_hash,
+                    &tc.info.host_triple,
+                )
+                .is_some();
             let existing = &mut aggregated[idx].target_triples;
             for triple in &tc.info.target_triples {
                 if !existing.contains(triple) {
@@ -6179,6 +6646,12 @@ fn aggregate_toolchain_infos(
             info.supports_dtlto_leader =
                 allow_dtlto_leader && info.supports_bundled_rust_lld && info.supports_dtlto_leader;
             info.rustdoc_supported = allow_rustdoc && info.rustdoc_supported;
+            info.supports_fast_rmeta = allow_fast_rmeta
+                && crate::worker::fast_rmeta::find_fast_rmeta_bundle(
+                    &info.commit_hash,
+                    &info.host_triple,
+                )
+                .is_some();
             let mut dedup_targets = Vec::with_capacity(info.target_triples.len());
             for triple in info.target_triples {
                 if !dedup_targets.contains(&triple) {
@@ -6205,9 +6678,16 @@ fn snapshot_toolchain_infos(
     allow_sysroot_lld: bool,
     allow_dtlto_leader: bool,
     allow_rustdoc: bool,
+    allow_fast_rmeta: bool,
 ) -> Vec<ToolchainInfo> {
     let guard = toolchains.read().expect("toolchains rwlock poisoned");
-    aggregate_toolchain_infos(&guard, allow_sysroot_lld, allow_dtlto_leader, allow_rustdoc)
+    aggregate_toolchain_infos(
+        &guard,
+        allow_sysroot_lld,
+        allow_dtlto_leader,
+        allow_rustdoc,
+        allow_fast_rmeta,
+    )
 }
 
 fn hydrate_cached_cgu_plugins(toolchains: &mut [DiscoveredToolchain], plugins_dir: &Path) {
@@ -6231,6 +6711,7 @@ fn spawn_plugin_warmup_task(
     allow_sysroot_lld: bool,
     allow_dtlto_leader: bool,
     allow_rustdoc: bool,
+    allow_fast_rmeta: bool,
     install_lock: Arc<tokio::sync::Mutex<()>>,
     toolchains: Arc<RwLock<Vec<DiscoveredToolchain>>>,
     toolchain_gen: Arc<AtomicU64>,
@@ -6321,6 +6802,7 @@ fn spawn_plugin_warmup_task(
                                 allow_sysroot_lld,
                                 allow_dtlto_leader,
                                 allow_rustdoc,
+                                allow_fast_rmeta,
                             ))
                         } else {
                             None
@@ -7279,6 +7761,8 @@ async fn run_worker_inner(
         && kvm_ctx
             .as_ref()
             .is_none_or(|k| k.guest_caps.supports_dtlto_leader);
+    let allow_fast_rmeta =
+        matches!(resolved_sandbox_mode, WorkerSandboxMode::LinuxNs { .. }) && kvm_ctx.is_none();
     let dynamic_tracker = Arc::new(Mutex::new(DynamicToolchainTracker::new(
         config.worker.max_auto_installed_toolchains,
         &discovered,
@@ -7351,6 +7835,34 @@ async fn run_worker_inner(
         config.worker.resolved_delta_base_cache_max_bytes(),
     )?);
 
+    let bootstrap_work_dir = sandbox_mgr.work_dir.clone();
+    let fast_rmeta_bundle_dir = config.worker.fast_rmeta_bundle_dir.clone();
+    let fast_rmeta_bundle_s3_uri = config.worker.fast_rmeta_bundle_s3_uri.clone();
+    let fast_rmeta_bundle_s3_sha256 = config.worker.fast_rmeta_bundle_s3_sha256.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        crate::worker::thin_link::bootstrap_thin_link_bin_from_s3_if_configured(
+            &bootstrap_work_dir,
+        );
+        crate::worker::thin_link::bootstrap_bc_split_bin_from_s3_if_configured(
+            &bootstrap_work_dir,
+        );
+        if let Some(bundle) = crate::worker::fast_rmeta::bootstrap_fast_rmeta_bundle_if_configured(
+            &bootstrap_work_dir,
+            fast_rmeta_bundle_dir.as_deref(),
+            fast_rmeta_bundle_s3_uri.as_deref(),
+            fast_rmeta_bundle_s3_sha256.as_deref(),
+        ) {
+            tracing::info!(
+                root_dir = %bundle.root_dir.display(),
+                rustc_commit_hash = %bundle.manifest.rustc_commit_hash,
+                host_triple = %bundle.manifest.host_triple,
+                has_jemalloc = bundle.jemalloc_so.is_some(),
+                "bootstrapped fast-rmeta bundle"
+            );
+        }
+    })
+    .await;
+
     let jobserver_budget = (max_concurrent_jobs.min(cpu_cores)).max(1) as usize;
     let jobserver_dir = config.resolved_data_dir().join("worker").join("jobserver");
     cleanup_stale_jobserver_fifos(&jobserver_dir);
@@ -7374,6 +7886,7 @@ async fn run_worker_inner(
             allow_sysroot_lld,
             allow_dtlto_leader,
             allow_rustdoc,
+            allow_fast_rmeta,
             Arc::clone(&install_lock),
             Arc::clone(&toolchains),
             Arc::clone(&toolchain_gen),
@@ -7550,6 +8063,11 @@ async fn run_worker_inner(
                 .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
                 .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES)
         };
+        let wrap_multipart_client = |ch: Channel| {
+            CasMultipartServiceClient::new(InterceptedService::new(ch, auth_interceptor.clone()))
+                .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+                .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+        };
         let dtlto_client = DtltoServiceClient::new(InterceptedService::new(
             first_cas_channel.clone(),
             auth_interceptor.clone(),
@@ -7563,6 +8081,8 @@ async fn run_worker_inner(
         .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
         .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES);
         let mut cas_clients = Vec::with_capacity(WORKER_CAS_POOL_SIZE);
+        let mut multipart_clients = Vec::with_capacity(WORKER_CAS_POOL_SIZE);
+        multipart_clients.push(wrap_multipart_client(first_cas_channel.clone()));
         cas_clients.push(wrap_cas_client(first_cas_channel));
 
         if WORKER_CAS_POOL_SIZE > 1 {
@@ -7588,7 +8108,10 @@ async fn run_worker_inner(
             };
             for joined in extra_results {
                 match joined {
-                    Ok(Ok(ch)) => cas_clients.push(wrap_cas_client(ch)),
+                    Ok(Ok(ch)) => {
+                        multipart_clients.push(wrap_multipart_client(ch.clone()));
+                        cas_clients.push(wrap_cas_client(ch));
+                    }
                     Ok(Err(err)) => {
                         tracing::debug!(
                             error = %err,
@@ -7605,7 +8128,8 @@ async fn run_worker_inner(
                 }
             }
         }
-        let cas_pool = Arc::new(WorkerCasPool::new(cas_clients));
+        let cas_pool =
+            Arc::new(WorkerCasPool::new(cas_clients).with_multipart_clients(multipart_clients));
 
         let (reg_gen, toolchain_infos) = {
             let guard = toolchains.read().expect("toolchains rwlock poisoned");
@@ -7615,6 +8139,7 @@ async fn run_worker_inner(
                 allow_sysroot_lld,
                 allow_dtlto_leader,
                 allow_rustdoc,
+                allow_fast_rmeta,
             );
             (gen_val, infos)
         };
@@ -7857,6 +8382,7 @@ async fn run_worker_inner(
                 allow_sysroot_lld,
                 allow_dtlto_leader,
                 allow_rustdoc,
+                allow_fast_rmeta,
             );
             if out_tx
                 .send(WorkerToCoordinator {
@@ -8165,6 +8691,8 @@ async fn run_worker_inner(
                                 let sandbox_mode_c = resolved_sandbox_mode.clone();
                                 let kvm_ctx_c = kvm_ctx.clone();
                                 let post_link_bg_sem_c = Arc::clone(&post_link_bg_sem);
+                                let fast_rmeta_min_source_bytes =
+                                    config.worker.fast_rmeta_min_source_bytes;
 
                                 job_tasks.spawn(async move {
                                     run_assigned_job(
@@ -8215,6 +8743,7 @@ async fn run_worker_inner(
                                         dtlto_resume_mailboxes_c,
                                         Some(delta_worker_client_c),
                                         post_link_bg_sem_c,
+                                        fast_rmeta_min_source_bytes,
                                     )
                                     .await;
                                 });
@@ -8280,6 +8809,7 @@ async fn run_worker_inner(
                                             allow_sysroot_lld,
                                             allow_dtlto_leader,
                                             allow_rustdoc,
+                                            allow_fast_rmeta,
                                         ))
                                     } else {
                                         None
@@ -8397,6 +8927,7 @@ async fn run_worker_inner(
                                                 allow_sysroot_lld,
                                                 allow_dtlto_leader,
                                                 allow_rustdoc,
+                                                allow_fast_rmeta,
                                             ))
                                         };
 
@@ -8616,6 +9147,7 @@ async fn run_worker_inner(
                                                     allow_sysroot_lld,
                                                     allow_dtlto_leader,
                                                     allow_rustdoc,
+                                                    allow_fast_rmeta,
                                                 )
                                             };
                                             tracing::info!(
@@ -11517,6 +12049,7 @@ async fn run_assigned_job(
     dtlto_resume_mailboxes: DtltoResumeMailboxMap,
     delta_worker_client: Option<WorkerServiceClient<CoordinatorChannel>>,
     post_link_bg_sem: Arc<Semaphore>,
+    fast_rmeta_min_source_bytes: u64,
 ) {
     if let Err(reason) = crate::coordinator::validate::validate_execute_request_args_and_env(&req) {
         remove_cancel(&active_cancels, &job_id);
@@ -12158,35 +12691,61 @@ async fn run_assigned_job(
         ValidatedShardRole::Assemble => None,
     });
 
+    let is_linux_ns =
+        matches!(resolved_sandbox_mode, WorkerSandboxMode::LinuxNs { .. }) && kvm_ctx.is_none();
+    let selected_fast_rmeta = crate::worker::fast_rmeta::select_fast_rmeta_bundle(
+        is_linux_ns,
+        req.disable_fast_rmeta,
+        can_pipeline_rmeta && !disable_pipelining && !is_sharded,
+        req.source_bytes,
+        fast_rmeta_min_source_bytes,
+        &req.normalized_args,
+        &req.rustc_commit_hash,
+        &tc_host_triple,
+    );
+    tracing::debug!(
+        job_id = %job_id,
+        selected = selected_fast_rmeta.is_some(),
+        is_linux_ns,
+        disable_fast_rmeta = req.disable_fast_rmeta,
+        can_pipeline_rmeta,
+        disable_pipelining,
+        is_sharded,
+        source_bytes = req.source_bytes,
+        min_source_bytes = fast_rmeta_min_source_bytes,
+        commit = %req.rustc_commit_hash,
+        host = %tc_host_triple,
+        "fast-rmeta eligibility check"
+    );
+    let (fast_rmeta_cfg, phase_b_done_rx) = if let Some(bundle) = selected_fast_rmeta {
+        let (phase_b_done_tx, phase_b_done_rx) = oneshot::channel::<()>();
+        (
+            Some(crate::worker::fast_rmeta::FastRmetaJobConfig {
+                bundle,
+                phase_b_frontend_done_tx: Some(phase_b_done_tx),
+            }),
+            Some(phase_b_done_rx),
+        )
+    } else {
+        (None, None)
+    };
+
     let (pipelined_tx, forwarder_task) = if !is_rustc_driver || disable_pipelining || is_sharded {
         (None, None)
     } else {
-        let (tx, mut rx) = mpsc::channel::<PipelinedMetadataEmit>(4);
-        let out_tx_c = out_tx.clone();
-        let job_id_c = job_id.clone();
-        let mut extra = if can_pipeline_rmeta && semaphore_permits > 1 && codegen_slot_cap == 1 {
+        let (tx, rx) = mpsc::channel::<PipelinedMetadataEmit>(4);
+        let extra = if can_pipeline_rmeta && semaphore_permits > 1 && codegen_slot_cap == 1 {
             permit.split((semaphore_permits - 1) as usize)
         } else {
             None
         };
-        let handle = tokio::spawn(async move {
-            while let Some(pm) = rx.recv().await {
-                let msg = WorkerToCoordinator {
-                    msg: Some(worker_to_coordinator::Msg::JobPipelinedMetadata(
-                        JobPipelinedMetadata {
-                            job_id: job_id_c.clone(),
-                            metadata: Some(pm.metadata),
-                            json_artifact_line: pm.json_artifact_line,
-                            inline_blob: pm.inline_blob,
-                        },
-                    )),
-                };
-                if out_tx_c.send(msg).await.is_err() {
-                    break;
-                }
-                drop(extra.take());
-            }
-        });
+        let handle = spawn_pipelined_metadata_forwarder(
+            job_id.clone(),
+            rx,
+            out_tx.clone(),
+            extra,
+            phase_b_done_rx,
+        );
         (Some(tx), Some(handle))
     };
 
@@ -12595,6 +13154,7 @@ async fn run_assigned_job(
                     real_ws_manifest_root: (!req.real_ws_manifest_root.is_empty())
                         .then_some(req.real_ws_manifest_root),
                     post_link_bg_tx,
+                    fast_rmeta: fast_rmeta_cfg,
                 },
                 exec_cancel_rx,
                 uploader,
@@ -12718,6 +13278,7 @@ async fn run_assigned_job(
                 inline_outputs,
                 dtlto_fallback,
                 dtlto_telemetry,
+                fast_rmeta_mismatch,
             } => {
                 if !is_sharded {
                     update_speed_score_completed(&speed_score, base_score);
@@ -12739,6 +13300,7 @@ async fn run_assigned_job(
                             dtlto_fallback: dtlto_fallback
                                 || (is_transparent_dtlto && dtlto_disabled),
                             binary_delta,
+                            fast_rmeta_mismatch,
                         })),
                     })
                     .await;
@@ -12816,6 +13378,54 @@ async fn run_assigned_job(
         }
     }
     spawn_post_link_bg_work(&post_link_bg_sem, post_link_bg_rx);
+}
+
+fn spawn_pipelined_metadata_forwarder(
+    job_id: String,
+    mut rx: mpsc::Receiver<PipelinedMetadataEmit>,
+    out_tx: mpsc::Sender<WorkerToCoordinator>,
+    mut extra: Option<tokio::sync::OwnedSemaphorePermit>,
+    mut phase_b_done_rx: Option<oneshot::Receiver<()>>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        while let Some(pm) = rx.recv().await {
+            let defer_slot_release = pm.defer_slot_release;
+            let msg = WorkerToCoordinator {
+                msg: Some(worker_to_coordinator::Msg::JobPipelinedMetadata(
+                    JobPipelinedMetadata {
+                        job_id: job_id.clone(),
+                        metadata: Some(pm.metadata),
+                        json_artifact_line: pm.json_artifact_line,
+                        inline_blob: pm.inline_blob,
+                        defer_slot_release,
+                    },
+                )),
+            };
+            if out_tx.send(msg).await.is_err() {
+                break;
+            }
+            if !defer_slot_release {
+                drop(extra.take());
+            } else if let Some(done_rx) = phase_b_done_rx.take()
+                && done_rx.await.is_ok()
+            {
+                let released_slots = extra.as_ref().map(|e| e.num_permits() as u32).unwrap_or(0);
+                drop(extra.take());
+                if released_slots > 0 {
+                    let _ = out_tx
+                        .send(WorkerToCoordinator {
+                            msg: Some(worker_to_coordinator::Msg::JobSlotsReleased(
+                                JobSlotsReleased {
+                                    job_id: job_id.clone(),
+                                    released_slots,
+                                },
+                            )),
+                        })
+                        .await;
+                }
+            }
+        }
+    })
 }
 
 fn spawn_post_link_bg_work(
@@ -15358,6 +15968,7 @@ mod tests {
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
         let toolchains = vec![
             DiscoveredToolchain {
@@ -15434,7 +16045,7 @@ mod tests {
         );
 
         let lock = RwLock::new(toolchains);
-        let aggregated = snapshot_toolchain_infos(&lock, true, false, false);
+        let aggregated = snapshot_toolchain_infos(&lock, true, false, false, false);
         assert_eq!(aggregated.len(), 1);
         assert_eq!(
             aggregated[0].target_triples,
@@ -15483,6 +16094,7 @@ mod tests {
                 rustdoc_supported: false,
                 supports_bundled_rust_lld: false,
                 supports_dtlto_leader: false,
+                supports_fast_rmeta: false,
             },
             rustc_bin: PathBuf::from(bin),
             clippy_bin: None,
@@ -15795,6 +16407,7 @@ mod tests {
                 rustdoc_supported: false,
                 supports_bundled_rust_lld: false,
                 supports_dtlto_leader: false,
+                supports_fast_rmeta: false,
             },
             rustc_bin: PathBuf::from(bin),
             clippy_bin: None,
@@ -15817,6 +16430,7 @@ mod tests {
                 ),
             ],
             true,
+            false,
             false,
             false,
         );
@@ -15844,6 +16458,7 @@ mod tests {
             false,
             false,
             false,
+            false,
         );
         assert_eq!(aggregated_disallowed.len(), 1);
         assert!(!aggregated_disallowed[0].supports_sysroot_lld_linking);
@@ -15855,6 +16470,7 @@ mod tests {
                 make_tc(vec!["aarch64-unknown-linux-gnu"], "/opt/b/bin/rustc", false),
             ],
             true,
+            false,
             false,
             false,
         );
@@ -15887,6 +16503,7 @@ mod tests {
                 rustdoc_supported: false,
                 supports_bundled_rust_lld: false,
                 supports_dtlto_leader: false,
+                supports_fast_rmeta: false,
             },
             rustc_bin: PathBuf::from(bin),
             clippy_bin: None,
@@ -15907,6 +16524,7 @@ mod tests {
             false,
             false,
             false,
+            false,
         );
         assert_eq!(aggregated.len(), 1);
         assert!(aggregated[0].parallel_frontend_supported);
@@ -15916,6 +16534,7 @@ mod tests {
                 make_tc("/opt/a/bin/rustc", false),
                 make_tc("/opt/b/bin/rustc", false),
             ],
+            false,
             false,
             false,
             false,
@@ -15946,6 +16565,7 @@ mod tests {
                 rustdoc_supported: false,
                 supports_bundled_rust_lld: false,
                 supports_dtlto_leader: false,
+                supports_fast_rmeta: false,
             },
             rustc_bin: PathBuf::from(bin),
             clippy_bin: None,
@@ -15966,6 +16586,7 @@ mod tests {
             false,
             false,
             false,
+            false,
         );
         assert_eq!(aggregated.len(), 1);
         assert!(aggregated[0].cranelift_supported);
@@ -15975,6 +16596,7 @@ mod tests {
                 make_tc("/opt/a/bin/rustc", false),
                 make_tc("/opt/b/bin/rustc", false),
             ],
+            false,
             false,
             false,
             false,
@@ -16005,6 +16627,7 @@ mod tests {
                 rustdoc_supported: false,
                 supports_bundled_rust_lld: false,
                 supports_dtlto_leader: false,
+                supports_fast_rmeta: false,
             },
             rustc_bin: PathBuf::from(bin),
             clippy_bin: None,
@@ -16086,6 +16709,7 @@ mod tests {
                     rustdoc_supported: false,
                     supports_bundled_rust_lld: false,
                     supports_dtlto_leader: false,
+                    supports_fast_rmeta: false,
                 },
                 rustc_bin: PathBuf::from(bin),
                 clippy_bin,
@@ -16158,7 +16782,7 @@ mod tests {
             })
         );
 
-        let aggregated = aggregate_toolchain_infos(&toolchains, false, false, false);
+        let aggregated = aggregate_toolchain_infos(&toolchains, false, false, false, false);
         assert_eq!(aggregated.len(), 1);
         assert!(aggregated[0].clippy_supported);
     }
@@ -16191,6 +16815,7 @@ mod tests {
                     rustdoc_supported,
                     supports_bundled_rust_lld: false,
                     supports_dtlto_leader: false,
+                    supports_fast_rmeta: false,
                 },
                 rustc_bin: PathBuf::from(bin),
                 clippy_bin: None,
@@ -16263,11 +16888,11 @@ mod tests {
             })
         );
 
-        let masked = aggregate_toolchain_infos(&toolchains, false, false, false);
+        let masked = aggregate_toolchain_infos(&toolchains, false, false, false, false);
         assert_eq!(masked.len(), 1);
         assert!(!masked[0].rustdoc_supported);
 
-        let allowed = aggregate_toolchain_infos(&toolchains, false, false, true);
+        let allowed = aggregate_toolchain_infos(&toolchains, false, false, true, false);
         assert_eq!(allowed.len(), 1);
         assert!(allowed[0].rustdoc_supported);
     }
@@ -16312,6 +16937,7 @@ mod tests {
                     rustdoc_supported: false,
                     supports_bundled_rust_lld: false,
                     supports_dtlto_leader: false,
+                    supports_fast_rmeta: false,
                 },
                 rustc_bin: PathBuf::from("/opt/nightly-cached/bin/rustc"),
                 clippy_bin: None,
@@ -16343,6 +16969,7 @@ mod tests {
                     rustdoc_supported: false,
                     supports_bundled_rust_lld: false,
                     supports_dtlto_leader: false,
+                    supports_fast_rmeta: false,
                 },
                 rustc_bin: PathBuf::from("/opt/nightly-uncached/bin/rustc"),
                 clippy_bin: None,
@@ -16374,6 +17001,7 @@ mod tests {
                     rustdoc_supported: false,
                     supports_bundled_rust_lld: false,
                     supports_dtlto_leader: false,
+                    supports_fast_rmeta: false,
                 },
                 rustc_bin: PathBuf::from("/opt/stable/bin/rustc"),
                 clippy_bin: None,
@@ -16426,6 +17054,7 @@ mod tests {
                 rustdoc_supported: false,
                 supports_bundled_rust_lld: false,
                 supports_dtlto_leader: false,
+                supports_fast_rmeta: false,
             },
             rustc_bin: PathBuf::from(bin),
             clippy_bin: None,
@@ -17432,6 +18061,7 @@ mod tests {
                 rustdoc_supported: false,
                 supports_bundled_rust_lld: false,
                 supports_dtlto_leader: false,
+                supports_fast_rmeta: false,
             },
             rustc_bin: PathBuf::from(bin),
             clippy_bin: None,
@@ -17619,6 +18249,7 @@ mod tests {
                 rustdoc_supported: false,
                 supports_bundled_rust_lld: false,
                 supports_dtlto_leader: false,
+                supports_fast_rmeta: false,
             },
             rustc_bin: PathBuf::from("/opt/rustc/bin/rustc"),
             clippy_bin: None,
@@ -17710,6 +18341,7 @@ mod tests {
             Arc::new(Mutex::new(HashMap::new())),
             None,
             Arc::new(Semaphore::new(MAX_CONCURRENT_POST_LINK_BG_TASKS)),
+            crate::worker::fast_rmeta::DEFAULT_FAST_RMETA_MIN_SOURCE_BYTES,
         )
         .await;
 
@@ -17772,6 +18404,7 @@ mod tests {
                             },
                             json_artifact_line: b"{\"artifact\":\"libfoo.rmeta\"}\n".to_vec(),
                             inline_blob: None,
+                            defer_slot_release: false,
                         })
                         .await;
                 }
@@ -17790,6 +18423,7 @@ mod tests {
                     inline_outputs: Vec::new(),
                     dtlto_fallback: false,
                     dtlto_telemetry: None,
+                    fast_rmeta_mismatch: false,
                 }
             }
         }
@@ -17827,6 +18461,7 @@ mod tests {
                 rustdoc_supported: false,
                 supports_bundled_rust_lld: false,
                 supports_dtlto_leader: false,
+                supports_fast_rmeta: false,
             },
             rustc_bin: PathBuf::from("/opt/rustc/bin/rustc"),
             clippy_bin: None,
@@ -17917,6 +18552,7 @@ mod tests {
             Arc::new(Mutex::new(HashMap::new())),
             None,
             Arc::new(Semaphore::new(MAX_CONCURRENT_POST_LINK_BG_TASKS)),
+            crate::worker::fast_rmeta::DEFAULT_FAST_RMETA_MIN_SOURCE_BYTES,
         )
         .await;
 
@@ -18007,6 +18643,7 @@ mod tests {
             Arc::new(Mutex::new(HashMap::new())),
             None,
             Arc::new(Semaphore::new(MAX_CONCURRENT_POST_LINK_BG_TASKS)),
+            crate::worker::fast_rmeta::DEFAULT_FAST_RMETA_MIN_SOURCE_BYTES,
         )
         .await;
         let msg = out_rx.recv().await.expect("expected JobCompleted");
@@ -18900,6 +19537,7 @@ mod tests {
                 rustdoc_supported: false,
                 supports_bundled_rust_lld: false,
                 supports_dtlto_leader: false,
+                supports_fast_rmeta: false,
             },
             rustc_bin: PathBuf::from("/opt/aarch64/bin/rustc"),
             clippy_bin: None,
@@ -20020,6 +20658,7 @@ mod tests {
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
 
         let req = ExecuteRequest {
@@ -22882,6 +23521,7 @@ mod tests {
                 rustdoc_supported: false,
                 supports_bundled_rust_lld: false,
                 supports_dtlto_leader: false,
+                supports_fast_rmeta: false,
             },
             rustc_bin: PathBuf::from("/opt/rustup/bin/rustc"),
             clippy_bin: None,
@@ -23118,6 +23758,7 @@ mod tests {
                     rustdoc_supported: false,
                     supports_bundled_rust_lld: false,
                     supports_dtlto_leader: false,
+                    supports_fast_rmeta: false,
                 },
                 rustc_bin,
                 clippy_bin: clippy.then(|| bin_dir.join("cargo-clippy")),
@@ -23310,6 +23951,7 @@ mod tests {
                 rustdoc_supported: false,
                 supports_bundled_rust_lld: false,
                 supports_dtlto_leader: false,
+                supports_fast_rmeta: false,
             },
             rustc_bin: PathBuf::from("/opt/x86_64/bin/rustc"),
             clippy_bin: None,
@@ -23387,6 +24029,7 @@ mod tests {
                 rustdoc_supported: false,
                 supports_bundled_rust_lld: false,
                 supports_dtlto_leader: false,
+                supports_fast_rmeta: false,
             },
             rustc_bin: PathBuf::from("/opt/x86_64/bin/rustc"),
             clippy_bin: None,
@@ -23470,6 +24113,7 @@ mod tests {
                 rustdoc_supported: false,
                 supports_bundled_rust_lld: true,
                 supports_dtlto_leader: true,
+                supports_fast_rmeta: false,
             },
             rustc_bin,
             clippy_bin: None,
@@ -23483,20 +24127,20 @@ mod tests {
         };
 
         // 1. linux-ns (allow_sysroot_lld=true, allow_dtlto_leader=true) preserves both.
-        let linux_ns = aggregate_toolchain_infos(&[base_tc.clone()], true, true, false);
+        let linux_ns = aggregate_toolchain_infos(&[base_tc.clone()], true, true, false, false);
         assert_eq!(linux_ns.len(), 1);
         assert!(linux_ns[0].supports_bundled_rust_lld);
         assert!(linux_ns[0].supports_dtlto_leader);
 
         // 2. none (allow_sysroot_lld=true, allow_dtlto_leader=false) clamps dtlto_leader=false
         //    while preserving supports_bundled_rust_lld.
-        let sandbox_none = aggregate_toolchain_infos(&[base_tc.clone()], true, false, false);
+        let sandbox_none = aggregate_toolchain_infos(&[base_tc.clone()], true, false, false, false);
         assert_eq!(sandbox_none.len(), 1);
         assert!(sandbox_none[0].supports_bundled_rust_lld);
         assert!(!sandbox_none[0].supports_dtlto_leader);
 
         // 3. No sysroot lld (allow_sysroot_lld=false) clears both even if allow_dtlto_leader=true.
-        let no_lld = aggregate_toolchain_infos(&[base_tc.clone()], false, true, false);
+        let no_lld = aggregate_toolchain_infos(&[base_tc.clone()], false, true, false, false);
         assert_eq!(no_lld.len(), 1);
         assert!(!no_lld[0].supports_bundled_rust_lld);
         assert!(!no_lld[0].supports_dtlto_leader);
@@ -23527,7 +24171,8 @@ mod tests {
         apply_guest_capabilities_to_toolchain(&mut kvm_tc_legacy, &legacy_guest_caps);
         assert!(kvm_tc_legacy.info.supports_bundled_rust_lld);
         assert!(!kvm_tc_legacy.info.supports_dtlto_leader);
-        let kvm_agg_legacy = aggregate_toolchain_infos(&[kvm_tc_legacy], true, false, false);
+        let kvm_agg_legacy =
+            aggregate_toolchain_infos(&[kvm_tc_legacy], true, false, false, false);
         assert!(kvm_agg_legacy[0].supports_bundled_rust_lld);
         assert!(!kvm_agg_legacy[0].supports_dtlto_leader);
 
@@ -23540,7 +24185,7 @@ mod tests {
         apply_guest_capabilities_to_toolchain(&mut kvm_tc_dtlto, &dtlto_guest_caps);
         assert!(kvm_tc_dtlto.info.supports_bundled_rust_lld);
         assert!(kvm_tc_dtlto.info.supports_dtlto_leader);
-        let kvm_agg_dtlto = aggregate_toolchain_infos(&[kvm_tc_dtlto], true, true, false);
+        let kvm_agg_dtlto = aggregate_toolchain_infos(&[kvm_tc_dtlto], true, true, false, false);
         assert!(kvm_agg_dtlto[0].supports_bundled_rust_lld);
         assert!(kvm_agg_dtlto[0].supports_dtlto_leader);
     }
@@ -23582,6 +24227,7 @@ mod tests {
                 rustdoc_supported: false,
                 supports_bundled_rust_lld: true,
                 supports_dtlto_leader: true,
+                supports_fast_rmeta: false,
             },
             rustc_bin,
             clippy_bin: None,
@@ -23674,6 +24320,7 @@ mod tests {
                 rustdoc_supported: false,
                 supports_bundled_rust_lld: bundled,
                 supports_dtlto_leader: false,
+                supports_fast_rmeta: false,
             },
             rustc_bin: rustc_bin.clone(),
             clippy_bin: None,
@@ -23778,6 +24425,7 @@ mod tests {
                 rustdoc_supported: false,
                 supports_bundled_rust_lld: bundled,
                 supports_dtlto_leader: dtlto_leader,
+                supports_fast_rmeta: false,
             },
             rustc_bin: rustc_bin.clone(),
             clippy_bin: None,
@@ -24428,6 +25076,7 @@ mod tests {
                         inline_outputs: Vec::new(),
                         dtlto_fallback: false,
                         dtlto_telemetry: None,
+                        fast_rmeta_mismatch: false,
                     }
                 }
             }
@@ -24465,6 +25114,7 @@ mod tests {
                     rustdoc_supported: false,
                     supports_bundled_rust_lld: true,
                     supports_dtlto_leader: false,
+                    supports_fast_rmeta: false,
                 },
                 rustc_bin: PathBuf::from("/opt/rustc/bin/rustc"),
                 clippy_bin: None,
@@ -24555,6 +25205,7 @@ mod tests {
                     Arc::new(Mutex::new(HashMap::new())),
                     None,
                     Arc::new(Semaphore::new(MAX_CONCURRENT_POST_LINK_BG_TASKS)),
+                    crate::worker::fast_rmeta::DEFAULT_FAST_RMETA_MIN_SOURCE_BYTES,
                 )
                 .await;
             });
@@ -25528,6 +26179,82 @@ mod tests {
             "GET stream error leaked presigned URL credentials: {stream_err_str}"
         );
         trunc_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn open_presigned_file_body_streams_multi_chunk_file_and_fails_on_missing() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let missing_path = tmp.path().join("does-not-exist.zst");
+        let err = open_presigned_file_body(&missing_path)
+            .expect_err("missing path should fail synchronously");
+        assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+
+        let payload_len = (1024 + 256) * 1024;
+        assert!(payload_len > 2 * PRESIGNED_PUT_CHUNK_BYTES);
+        let payload = make_prng_bytes(payload_len, 0x51a7_c0de_2026_1225);
+        let expected_hash = blake3::hash(&payload);
+        let file_path = tmp.path().join("multi-chunk.zst");
+        std::fs::write(&file_path, &payload).unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 16 * 1024];
+            let header_end = loop {
+                let n = sock.read(&mut chunk).await.unwrap();
+                assert!(n > 0, "unexpected EOF before HTTP headers");
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let header_text = String::from_utf8_lossy(&buf[..header_end]).to_string();
+            let mut lines = header_text.split("\r\n");
+            let req_line = lines.next().unwrap_or("");
+            assert!(req_line.starts_with("PUT /upload/multi-chunk.zst "));
+            let mut content_length: Option<usize> = None;
+            for line in lines {
+                if let Some((k, v)) = line.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("content-length")
+                {
+                    content_length = v.trim().parse().ok();
+                }
+            }
+            let content_length = content_length.expect("missing Content-Length header");
+            while buf.len() < header_end + content_length {
+                let n = sock.read(&mut chunk).await.unwrap();
+                assert!(n > 0, "unexpected EOF before Content-Length bytes received");
+                buf.extend_from_slice(&chunk[..n]);
+            }
+            let body = buf[header_end..header_end + content_length].to_vec();
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            (content_length, body)
+        });
+
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let url = reqwest::Url::parse(&format!("http://{addr}/upload/multi-chunk.zst")).unwrap();
+        put_presigned_with_retry(
+            &http,
+            &url,
+            PresignedPutSource::TempFile {
+                path: &file_path,
+                size_bytes: payload_len as u64,
+            },
+            "multi-chunk test",
+        )
+        .await
+        .expect("put_presigned_with_retry should succeed");
+
+        let (received_len, received_body) = srv.await.unwrap();
+        assert_eq!(received_len, payload_len);
+        assert_eq!(received_body.len(), payload_len);
+        assert_eq!(blake3::hash(&received_body), expected_hash);
     }
 
     fn make_prng_bytes(len: usize, mut state: u64) -> Vec<u8> {
@@ -26924,6 +27651,7 @@ mod tests {
                 rustdoc_supported: false,
                 supports_bundled_rust_lld: true,
                 supports_dtlto_leader: true,
+                supports_fast_rmeta: false,
             };
             tx.send(WorkerToCoordinator {
                 msg: Some(worker_to_coordinator::Msg::Register(WorkerRegister {
@@ -27032,6 +27760,7 @@ mod tests {
                     real_ws_manifest_root: String::new(),
                     thinlto_mode: ThinLtoMode::ScopedRlibDtlto as i32,
                     delta_base_digest: String::new(),
+                    disable_fast_rmeta: false,
                 })
                 .await
                 .unwrap()
@@ -27432,6 +28161,7 @@ cat "$in" > "$out"
                     opt_bin: opt_ok_bin,
                     libllvm_path: None,
                     fused_split_bin: None,
+                    thin_link_bin: None,
                 },
                 tools_forbidden: crate::worker::clang::LlvmSplitTools {
                     llvm_major: 22,
@@ -27439,6 +28169,7 @@ cat "$in" > "$out"
                     opt_bin: opt_bad_bin,
                     libllvm_path: None,
                     fused_split_bin: None,
+                    thin_link_bin: None,
                 },
                 split_ok_log,
                 forbidden_marker,
@@ -28089,5 +28820,599 @@ cat "$in" > "$out"
         worker_a.bg_uploads.shutdown().await;
         worker_b.bg_uploads.shutdown().await;
         coord.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn worker_multipart_upload_completes_and_falls_back_on_unimplemented() {
+        use std::sync::atomic::AtomicUsize;
+        use crate::proto::cas_multipart_service_server::{
+            CasMultipartService, CasMultipartServiceServer,
+        };
+        use crate::proto::cas_service_server::{CasService, CasServiceServer};
+        use crate::proto::{
+            AbortPresignedMultipartUploadRequest, AbortPresignedMultipartUploadResponse,
+            BlobChunk, CompletePresignedMultipartUploadRequest,
+            CompletePresignedMultipartUploadResponse, ConfirmPresignedUploadsRequest,
+            ConfirmPresignedUploadsResponse, FindMissingBlobsRequest, FindMissingBlobsResponse,
+            GetPresignedDownloadUrlsRequest, GetPresignedDownloadUrlsResponse,
+            PresignedMultipartPartUrl, RequestPresignedMultipartUploadRequest,
+            RequestPresignedMultipartUploadResponse, RequestPresignedUploadUrlsRequest,
+            RequestPresignedUploadUrlsResponse, UploadBlobLiveAck, UploadBlobResponse,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tonic::transport::server::TcpIncoming;
+
+        // Mock HTTP S3 server supporting PUT ?partNumber=N&uploadId=ID
+        let uploaded_parts: Arc<Mutex<HashMap<(String, u32), Vec<u8>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let fail_part_number: Arc<Mutex<Option<u32>>> = Arc::new(Mutex::new(None));
+
+        let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_addr = http_listener.local_addr().unwrap();
+        let uploaded_parts_srv = Arc::clone(&uploaded_parts);
+        let fail_part_srv = Arc::clone(&fail_part_number);
+        let http_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = http_listener.accept().await else {
+                    break;
+                };
+                let parts_map = Arc::clone(&uploaded_parts_srv);
+                let fail_part = Arc::clone(&fail_part_srv);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end = loop {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let header_text = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let mut lines = header_text.split("\r\n");
+                    let req_line = lines.next().unwrap_or("");
+                    let mut req_parts = req_line.split_whitespace();
+                    let method = req_parts.next().unwrap_or("");
+                    let path = req_parts.next().unwrap_or("");
+                    let (_base_path, query) = path.split_once('?').unwrap_or((path, ""));
+                    let mut content_length = 0usize;
+                    for line in lines {
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_length = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    while buf.len() < header_end + content_length {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let body = buf[header_end..header_end + content_length].to_vec();
+
+                    let mut pn: Option<u32> = None;
+                    let mut uid: Option<String> = None;
+                    for kv in query.split('&') {
+                        if let Some((k, v)) = kv.split_once('=') {
+                            if k == "partNumber" {
+                                pn = v.parse().ok();
+                            } else if k == "uploadId" {
+                                uid = Some(v.to_string());
+                            }
+                        }
+                    }
+
+                    if method == "PUT"
+                        && let (Some(part_num), Some(upload_id)) = (pn, uid)
+                    {
+                        if *fail_part.lock().unwrap() == Some(part_num) {
+                            let _ = sock
+                                .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                .await;
+                        } else {
+                            parts_map
+                                .lock()
+                                .unwrap()
+                                .insert((upload_id, part_num), body);
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nETag: \"etag-{part_num}\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        }
+                    } else {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    }
+                });
+            }
+        });
+
+        #[derive(Clone)]
+        struct NoopCas;
+
+        #[tonic::async_trait]
+        impl CasService for NoopCas {
+            async fn find_missing_blobs(
+                &self,
+                _r: tonic::Request<FindMissingBlobsRequest>,
+            ) -> Result<tonic::Response<FindMissingBlobsResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            async fn upload_blob(
+                &self,
+                _r: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<UploadBlobResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            type UploadBlobLiveStream =
+                tokio_stream::wrappers::ReceiverStream<Result<UploadBlobLiveAck, tonic::Status>>;
+            async fn upload_blob_live(
+                &self,
+                _r: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<Self::UploadBlobLiveStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            async fn batch_upload_blobs(
+                &self,
+                _r: tonic::Request<tonic::Streaming<BlobChunk>>,
+            ) -> Result<tonic::Response<crate::proto::BatchUploadBlobsResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            type DownloadBlobStream =
+                tokio_stream::wrappers::ReceiverStream<Result<BlobChunk, tonic::Status>>;
+            async fn download_blob(
+                &self,
+                _r: tonic::Request<DownloadBlobRequest>,
+            ) -> Result<tonic::Response<Self::DownloadBlobStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            type BatchDownloadBlobsStream = tokio_stream::wrappers::ReceiverStream<
+                Result<crate::proto::BatchDownloadBlobEvent, tonic::Status>,
+            >;
+            async fn batch_download_blobs(
+                &self,
+                _r: tonic::Request<crate::proto::BatchDownloadBlobsRequest>,
+            ) -> Result<tonic::Response<Self::BatchDownloadBlobsStream>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            async fn renew_session_lease(
+                &self,
+                _r: tonic::Request<crate::proto::RenewSessionLeaseRequest>,
+            ) -> Result<tonic::Response<crate::proto::RenewSessionLeaseResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            async fn release_session_lease(
+                &self,
+                _r: tonic::Request<crate::proto::ReleaseSessionLeaseRequest>,
+            ) -> Result<tonic::Response<crate::proto::ReleaseSessionLeaseResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            async fn get_presigned_download_urls(
+                &self,
+                _r: tonic::Request<GetPresignedDownloadUrlsRequest>,
+            ) -> Result<tonic::Response<GetPresignedDownloadUrlsResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            async fn request_presigned_upload_urls(
+                &self,
+                _r: tonic::Request<RequestPresignedUploadUrlsRequest>,
+            ) -> Result<tonic::Response<RequestPresignedUploadUrlsResponse>, tonic::Status>
+            {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+            async fn confirm_presigned_uploads(
+                &self,
+                _r: tonic::Request<ConfirmPresignedUploadsRequest>,
+            ) -> Result<tonic::Response<ConfirmPresignedUploadsResponse>, tonic::Status> {
+                Err(tonic::Status::unimplemented("unused"))
+            }
+        }
+
+        #[derive(Clone)]
+        struct MockMultipartSvc {
+            http_addr: std::net::SocketAddr,
+            unimplemented: Arc<AtomicBool>,
+            next_id: Arc<AtomicUsize>,
+            completed_parts: Arc<Mutex<Vec<Vec<(u32, String)>>>>,
+            aborted_ids: Arc<Mutex<Vec<String>>>,
+        }
+
+        #[tonic::async_trait]
+        impl CasMultipartService for MockMultipartSvc {
+            async fn request_presigned_multipart_upload(
+                &self,
+                request: tonic::Request<RequestPresignedMultipartUploadRequest>,
+            ) -> Result<tonic::Response<RequestPresignedMultipartUploadResponse>, tonic::Status>
+            {
+                if self.unimplemented.load(Ordering::Relaxed) {
+                    return Err(tonic::Status::unimplemented("multipart disabled"));
+                }
+                let req = request.into_inner();
+                let part_count = req.compressed_size_bytes.div_ceil(req.part_size_bytes) as u32;
+                let upload_id = format!("wmp-{}", self.next_id.fetch_add(1, Ordering::SeqCst) + 1);
+                let part_urls = (1..=part_count)
+                    .map(|pn| PresignedMultipartPartUrl {
+                        part_number: pn,
+                        url: format!(
+                            "http://{}/mp/{}?partNumber={pn}&uploadId={upload_id}",
+                            self.http_addr, req.digest
+                        ),
+                    })
+                    .collect();
+                Ok(tonic::Response::new(
+                    RequestPresignedMultipartUploadResponse {
+                        already_present: false,
+                        upload_id,
+                        part_urls,
+                    },
+                ))
+            }
+
+            async fn complete_presigned_multipart_upload(
+                &self,
+                request: tonic::Request<CompletePresignedMultipartUploadRequest>,
+            ) -> Result<tonic::Response<CompletePresignedMultipartUploadResponse>, tonic::Status>
+            {
+                let req = request.into_inner();
+                self.completed_parts.lock().unwrap().push(
+                    req.parts
+                        .into_iter()
+                        .map(|p| (p.part_number, p.etag))
+                        .collect(),
+                );
+                Ok(tonic::Response::new(
+                    CompletePresignedMultipartUploadResponse { confirmed: true },
+                ))
+            }
+
+            async fn abort_presigned_multipart_upload(
+                &self,
+                request: tonic::Request<AbortPresignedMultipartUploadRequest>,
+            ) -> Result<tonic::Response<AbortPresignedMultipartUploadResponse>, tonic::Status>
+            {
+                self.aborted_ids
+                    .lock()
+                    .unwrap()
+                    .push(request.into_inner().upload_id);
+                Ok(tonic::Response::new(
+                    AbortPresignedMultipartUploadResponse {},
+                ))
+            }
+        }
+
+        let unimplemented = Arc::new(AtomicBool::new(false));
+        let completed_parts = Arc::new(Mutex::new(Vec::new()));
+        let aborted_ids = Arc::new(Mutex::new(Vec::new()));
+        let mock_mp = MockMultipartSvc {
+            http_addr,
+            unimplemented: Arc::clone(&unimplemented),
+            next_id: Arc::new(AtomicUsize::new(0)),
+            completed_parts: Arc::clone(&completed_parts),
+            aborted_ids: Arc::clone(&aborted_ids),
+        };
+
+        let grpc_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let grpc_addr = grpc_listener.local_addr().unwrap();
+        let incoming = TcpIncoming::from(grpc_listener).with_nodelay(Some(true));
+        let grpc_task = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(CasServiceServer::new(NoopCas))
+                .add_service(CasMultipartServiceServer::new(mock_mp))
+                .serve_with_incoming(incoming)
+                .await;
+        });
+
+        let ch = Endpoint::from_shared(format!("http://{grpc_addr}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let cas_client =
+            CasServiceClient::new(crate::transport::wrap_unauthenticated_channel(ch.clone()));
+        let mp_client =
+            CasMultipartServiceClient::new(crate::transport::wrap_unauthenticated_channel(ch));
+        let cas_pool = WorkerCasPool::from_single(cas_client).with_multipart_clients(vec![mp_client]);
+
+        let dir = tempfile::tempdir().unwrap();
+        let zst_path = dir.path().join("giant.zst");
+        let zst_bytes = make_prng_bytes(40 * 1024, 0x1d2_0001);
+        std::fs::write(&zst_path, &zst_bytes).unwrap();
+        let digest = blake3::hash(&zst_bytes).to_hex().to_string();
+        let part_size = 16 * 1024; // 3 parts: 16 KiB, 16 KiB, 8 KiB
+
+        // (a) Happy path -> AlreadyConfirmed, all 3 parts uploaded & reassembled
+        let out_happy = try_upload_zstd_file_multipart(
+            &cas_pool,
+            &cas_pool.http_client,
+            &digest,
+            100 * 1024,
+            &zst_path,
+            zst_bytes.len() as u64,
+            part_size,
+        )
+        .await;
+        assert!(matches!(out_happy, MultipartAttemptOutcome::AlreadyConfirmed));
+        assert!(cas_pool.presigned_multipart_supported.load(Ordering::Relaxed));
+        {
+            let comp = completed_parts.lock().unwrap();
+            assert_eq!(comp.len(), 1);
+            assert_eq!(
+                comp[0],
+                vec![
+                    (1, "\"etag-1\"".to_string()),
+                    (2, "\"etag-2\"".to_string()),
+                    (3, "\"etag-3\"".to_string()),
+                ]
+            );
+        }
+        {
+            let parts = uploaded_parts.lock().unwrap();
+            let mut reassembled = Vec::new();
+            for pn in 1..=3 {
+                reassembled.extend_from_slice(parts.get(&("wmp-1".to_string(), pn)).unwrap());
+            }
+            assert_eq!(reassembled, zst_bytes);
+        }
+
+        // (b) Part 503 failure -> calls AbortPresignedMultipartUpload and falls back
+        *fail_part_number.lock().unwrap() = Some(2);
+        let out_fail = try_upload_zstd_file_multipart(
+            &cas_pool,
+            &cas_pool.http_client,
+            &digest,
+            100 * 1024,
+            &zst_path,
+            zst_bytes.len() as u64,
+            part_size,
+        )
+        .await;
+        assert!(matches!(out_fail, MultipartAttemptOutcome::FallbackToSinglePut));
+        assert_eq!(aborted_ids.lock().unwrap().as_slice(), &["wmp-2"]);
+        *fail_part_number.lock().unwrap() = None;
+
+        // (c) Status::unimplemented -> sets presigned_multipart_supported = false and falls back
+        unimplemented.store(true, Ordering::Relaxed);
+        let out_unimpl = try_upload_zstd_file_multipart(
+            &cas_pool,
+            &cas_pool.http_client,
+            &digest,
+            100 * 1024,
+            &zst_path,
+            zst_bytes.len() as u64,
+            part_size,
+        )
+        .await;
+        assert!(matches!(out_unimpl, MultipartAttemptOutcome::FallbackToSinglePut));
+        assert!(!cas_pool.presigned_multipart_supported.load(Ordering::Relaxed));
+
+        grpc_task.abort();
+        http_task.abort();
+    }
+
+    #[test]
+    fn aggregate_toolchain_infos_sets_supports_fast_rmeta_only_for_linux_ns_with_matching_bundle() {
+        let matching_commit = "f457aabbccddeeff001122334455667788990011";
+        let unmatched_commit = "0000111122223333444455556666777788889999";
+        let host = "x86_64-unknown-linux-gnu";
+
+        crate::worker::fast_rmeta::register_fast_rmeta_bundle(
+            crate::worker::fast_rmeta::FastRmetaBundle {
+                root_dir: PathBuf::from("/tmp/fast-rmeta-test"),
+                rustc_bin: PathBuf::from("/tmp/fast-rmeta-test/bin/rustc"),
+                lib_dir: PathBuf::from("/tmp/fast-rmeta-test/lib"),
+                det_getrandom_so: PathBuf::from("/tmp/fast-rmeta-test/lib/libdet_getrandom.so"),
+                jemalloc_so: None,
+                manifest: crate::worker::fast_rmeta::FastRmetaManifest {
+                    rustc_commit_hash: matching_commit.to_string(),
+                    host_triple: host.to_string(),
+                    metadata_version: "1".to_string(),
+                    cfg_version: "1".to_string(),
+                    virtual_rust_source_base_dir: "/rustc/test".to_string(),
+                },
+            },
+        );
+
+        let make_tc = |commit: &str, bin: &str| DiscoveredToolchain {
+            info: ToolchainInfo {
+                rustc_release: "1.101.0-nightly".to_string(),
+                commit_hash: commit.to_string(),
+                commit_date: "2026-10-25".to_string(),
+                host_triple: host.to_string(),
+                llvm_version: "22.0.0".to_string(),
+                target_triples: vec![host.to_string()],
+                cgu_sharding_supported: false,
+                supports_sysroot_lld_linking: false,
+                bitcode_sharding_supported: false,
+                llvm_targets: Vec::new(),
+                parallel_frontend_supported: false,
+                cranelift_supported: false,
+                supports_darwin_lld_linking: false,
+                supports_msvc_lld_linking: false,
+                clippy_supported: false,
+                rustdoc_supported: false,
+                supports_bundled_rust_lld: false,
+                supports_dtlto_leader: false,
+                supports_fast_rmeta: false,
+            },
+            rustc_bin: PathBuf::from(bin),
+            clippy_bin: None,
+            rustdoc_bin: None,
+            cgu_plugin_path: None,
+            lld_bin: None,
+            darwin_lld_bin: None,
+            msvc_lld_bin: None,
+            llvm_lib_path: None,
+            rustup_toolchain_name: None,
+        };
+
+        let matched_a = make_tc(matching_commit, "/opt/a/bin/rustc");
+        let matched_b = make_tc(matching_commit, "/opt/b/bin/rustc");
+        let unmatched = make_tc(unmatched_commit, "/opt/c/bin/rustc");
+
+        // linux-ns (allow_fast_rmeta = true): sets supports_fast_rmeta only for matching bundle.
+        let agg_linux_ns = aggregate_toolchain_infos(
+            &[matched_a.clone(), matched_b.clone(), unmatched.clone()],
+            false,
+            false,
+            false,
+            true,
+        );
+        assert_eq!(agg_linux_ns.len(), 2);
+        let matched_info = agg_linux_ns
+            .iter()
+            .find(|i| i.commit_hash == matching_commit)
+            .expect("matching toolchain info");
+        let unmatched_info = agg_linux_ns
+            .iter()
+            .find(|i| i.commit_hash == unmatched_commit)
+            .expect("unmatched toolchain info");
+        assert!(matched_info.supports_fast_rmeta);
+        assert!(!unmatched_info.supports_fast_rmeta);
+
+        // Non-linux-ns / kvm-microvm (allow_fast_rmeta = false): never advertises supports_fast_rmeta.
+        let agg_non_linux_ns = aggregate_toolchain_infos(
+            &[matched_a, matched_b, unmatched],
+            false,
+            false,
+            false,
+            false,
+        );
+        assert!(
+            agg_non_linux_ns.iter().all(|i| !i.supports_fast_rmeta),
+            "supports_fast_rmeta must be false when allow_fast_rmeta is false"
+        );
+    }
+
+    #[tokio::test]
+    async fn forwarder_task_defers_permit_release_until_phase_b_done_and_emits_job_slots_released() {
+        let make_pm = |defer: bool| PipelinedMetadataEmit {
+            metadata: crate::proto::OutputFile {
+                rel_path: "libfoo.rmeta".to_string(),
+                digest: "a".repeat(64),
+                size_bytes: 16,
+                is_executable: false,
+            },
+            json_artifact_line: b"{\"artifact\":\"libfoo.rmeta\"}\n".to_vec(),
+            inline_blob: None,
+            defer_slot_release: defer,
+        };
+
+        // 1. Deferred release with extra permits (codegen_slot_cap == 1, semaphore_permits == 3):
+        //    extra permits stay held across JobPipelinedMetadata(defer_slot_release=true),
+        //    then drop and emit JobSlotsReleased(released_slots=2) once Phase B finishes frontend.
+        let sem = Arc::new(Semaphore::new(3));
+        let mut permit = Arc::clone(&sem).acquire_many_owned(3).await.unwrap();
+        let extra = permit.split(2);
+        let (pm_tx, pm_rx) = mpsc::channel(4);
+        let (out_tx, mut out_rx) = mpsc::channel(8);
+        let (phase_b_done_tx, phase_b_done_rx) = oneshot::channel();
+        let handle = spawn_pipelined_metadata_forwarder(
+            "job-fast-defer".to_string(),
+            pm_rx,
+            out_tx,
+            extra,
+            Some(phase_b_done_rx),
+        );
+
+        pm_tx.send(make_pm(true)).await.unwrap();
+        let first = out_rx.recv().await.expect("JobPipelinedMetadata");
+        match first.msg {
+            Some(worker_to_coordinator::Msg::JobPipelinedMetadata(pm)) => {
+                assert_eq!(pm.job_id, "job-fast-defer");
+                assert!(pm.defer_slot_release);
+            }
+            other => panic!("expected JobPipelinedMetadata, got {other:?}"),
+        }
+        assert_eq!(
+            sem.available_permits(),
+            0,
+            "extra permits must remain held while waiting for Phase B frontend"
+        );
+        assert!(
+            matches!(out_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty)),
+            "JobSlotsReleased must not be emitted before Phase B frontend finishes"
+        );
+
+        phase_b_done_tx.send(()).unwrap();
+        let second = out_rx.recv().await.expect("JobSlotsReleased");
+        match second.msg {
+            Some(worker_to_coordinator::Msg::JobSlotsReleased(rel)) => {
+                assert_eq!(rel.job_id, "job-fast-defer");
+                assert_eq!(rel.released_slots, 2);
+            }
+            other => panic!("expected JobSlotsReleased, got {other:?}"),
+        }
+        assert_eq!(
+            sem.available_permits(),
+            2,
+            "extra permits must be released once Phase B frontend finishes"
+        );
+        drop(pm_tx);
+        handle.await.unwrap();
+        drop(permit);
+        assert_eq!(sem.available_permits(), 3);
+
+        // 2. Invariant when extra is None (e.g. codegen_slot_cap > 1):
+        //    never emit JobSlotsReleased from forwarder_task even after phase_b_done fires.
+        let (pm_tx2, pm_rx2) = mpsc::channel(4);
+        let (out_tx2, mut out_rx2) = mpsc::channel(8);
+        let (phase_b_done_tx2, phase_b_done_rx2) = oneshot::channel();
+        let handle2 = spawn_pipelined_metadata_forwarder(
+            "job-fast-no-extra".to_string(),
+            pm_rx2,
+            out_tx2,
+            None,
+            Some(phase_b_done_rx2),
+        );
+        pm_tx2.send(make_pm(true)).await.unwrap();
+        let _ = out_rx2.recv().await.expect("JobPipelinedMetadata");
+        phase_b_done_tx2.send(()).unwrap();
+        drop(pm_tx2);
+        handle2.await.unwrap();
+        assert!(
+            out_rx2.try_recv().is_err(),
+            "forwarder_task must never emit JobSlotsReleased when extra is None"
+        );
+
+        // 3. When Phase B fails before emitting .rmeta (phase_b_done_tx dropped):
+        //    no JobSlotsReleased is sent and extra permits drop cleanly when forwarder exits.
+        let sem3 = Arc::new(Semaphore::new(2));
+        let mut permit3 = Arc::clone(&sem3).acquire_many_owned(2).await.unwrap();
+        let extra3 = permit3.split(1);
+        let (pm_tx3, pm_rx3) = mpsc::channel(4);
+        let (out_tx3, mut out_rx3) = mpsc::channel(8);
+        let (phase_b_done_tx3, phase_b_done_rx3) = oneshot::channel();
+        let handle3 = spawn_pipelined_metadata_forwarder(
+            "job-fast-phase-b-fail".to_string(),
+            pm_rx3,
+            out_tx3,
+            extra3,
+            Some(phase_b_done_rx3),
+        );
+        pm_tx3.send(make_pm(true)).await.unwrap();
+        let _ = out_rx3.recv().await.expect("JobPipelinedMetadata");
+        drop(phase_b_done_tx3);
+        drop(pm_tx3);
+        handle3.await.unwrap();
+        assert!(
+            out_rx3.try_recv().is_err(),
+            "must not emit JobSlotsReleased when Phase B fails before emitting .rmeta"
+        );
+        assert_eq!(
+            sem3.available_permits(),
+            1,
+            "extra permit must drop cleanly when forwarder_task exits"
+        );
+        drop(permit3);
     }
 }

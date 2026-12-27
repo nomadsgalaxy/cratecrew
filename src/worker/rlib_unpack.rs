@@ -54,9 +54,11 @@ pub const PROACTIVE_RLIB_PREWARM_MIN_BYTES: u64 =
     crate::dtlto_validate::RLIB_SPLIT_MIN_MEMBER_BYTES;
 const PROACTIVE_PREWARM_MAX_WORKERS: usize = 16;
 const PROACTIVE_PREWARM_MAX_QUEUE: usize = 256;
+#[cfg(target_os = "linux")]
+const PROACTIVE_PREWARM_NICE: i32 = 5;
 pub const INTERNAL_UNIQUIFY_BC_SUBCOMMAND: &str = "__internal-uniquify-bc";
 
-/// Selects the `llvm-split` partition count for an eligible giant bitcode member:
+/// Selects the bitcode split partition count for an eligible giant bitcode member:
 /// `32` slices for monoliths `>= 384 MiB` (e.g. `databend_common_functions` 587 MiB cgu.00),
 /// `16` slices for `80..384 MiB`, `8` slices for `40..80 MiB`, `4` slices for `20..40 MiB`,
 /// and `2` slices for `10..20 MiB`.
@@ -72,6 +74,20 @@ static UNPACK_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 #[derive(Debug, Clone)]
 pub struct ArMemberSpan {
     pub name: String,
+    pub header_offset: u64,
+    pub payload_offset: u64,
+    pub payload_len: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArSymtabKind {
+    SysV32,
+    Sym64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArSymtabSpan {
+    pub kind: ArSymtabKind,
     pub payload_offset: u64,
     pub payload_len: u64,
 }
@@ -111,14 +127,17 @@ impl From<std::io::Error> for ArScanError {
 /// Sequential streaming `!<arch>\n` scanner handling standard 16-byte short names,
 /// GNU `//` long-name table (both `\n`/`/` and COFF NUL-terminated, preserving the exact
 /// `"embedded NUL byte in GNU long member name"` error message!), BSD `#1/<len>` (capped at
-/// `MAX_BSD_LONG_NAME_BYTES`), skipping `/` and `/SYM64/`, rejecting `!<thin>\n` and trailing garbage.
-pub fn scan_ar_members<R, F>(
+/// `MAX_BSD_LONG_NAME_BYTES`), reporting `/` and `/SYM64/` via `on_symtab`, and rejecting
+/// `!<thin>\n` and trailing garbage.
+pub fn scan_ar_members_with_symtab<R, S, F>(
     reader: &mut R,
     total_len: u64,
+    mut on_symtab: S,
     mut on_member: F,
 ) -> Result<(), ArScanError>
 where
     R: Read + Seek,
+    S: FnMut(&mut R, ArSymtabSpan) -> Result<(), ArScanError>,
     F: FnMut(&mut R, ArMemberSpan) -> Result<(), ArScanError>,
 {
     if total_len < 8 {
@@ -193,6 +212,18 @@ where
             .trim_end_matches(' ');
 
         let (name, payload_offset, payload_len) = if raw_name == "/" || raw_name == "/SYM64/" {
+            on_symtab(
+                reader,
+                ArSymtabSpan {
+                    kind: if raw_name == "/SYM64/" {
+                        ArSymtabKind::Sym64
+                    } else {
+                        ArSymtabKind::SysV32
+                    },
+                    payload_offset: body_start,
+                    payload_len: member_size,
+                },
+            )?;
             offset = next_offset;
             continue;
         } else if raw_name == "//" {
@@ -314,6 +345,7 @@ where
             reader,
             ArMemberSpan {
                 name,
+                header_offset: offset,
                 payload_offset,
                 payload_len,
             },
@@ -328,6 +360,19 @@ where
         )));
     }
     Ok(())
+}
+
+/// Sequential streaming `!<arch>\n` scanner skipping `/` and `/SYM64/` symbol tables.
+pub fn scan_ar_members<R, F>(
+    reader: &mut R,
+    total_len: u64,
+    on_member: F,
+) -> Result<(), ArScanError>
+where
+    R: Read + Seek,
+    F: FnMut(&mut R, ArMemberSpan) -> Result<(), ArScanError>,
+{
+    scan_ar_members_with_symtab(reader, total_len, |_, _| Ok(()), on_member)
 }
 
 /// Shared GNU `ld.lld` value-taking flag predicate (also delegated to by `lld_driver::is_value_taking_lld_flag`).
@@ -1234,7 +1279,7 @@ pub enum CachedRlibMember {
 }
 
 pub const CACHED_RLIB_MANIFEST_VERSION_UNSPLIT: u32 = 4;
-pub const CACHED_RLIB_MANIFEST_VERSION_SPLIT: u32 = 9;
+pub const CACHED_RLIB_MANIFEST_VERSION_SPLIT: u32 = 13;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CachedRlibSplitSlice {
@@ -1252,9 +1297,9 @@ pub struct CachedRlibSplitMember {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct CachedRlibManifest {
-    /// `4` for unsplit entries (`split_llvm_major == 0`), `9` for split entries
-    /// (uniquified + `has_embedded_llvmbc` + adaptive 2/4/8/16/32-way split schema with `.dwo`
-    /// members skipped, invalidating pre-existing v1–v8 manifests).
+    /// `4` for unsplit entries (`split_llvm_major == 0`), `13` for split entries
+    /// (uniquified + `has_embedded_llvmbc` + adaptive 2/4/8/16/32-way split schema at
+    /// 10/20/40/80/384 MiB with `.dwo` members skipped, invalidating pre-existing v1–v12 manifests).
     pub version: u32,
     pub pure_native: bool,
     #[serde(default)]
@@ -1493,10 +1538,220 @@ impl Drop for OptPermitGuard {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn current_linux_tid() -> Option<i32> {
+    // SAFETY: SYS_gettid is a read-only syscall taking no arguments that returns the caller's TID.
+    let tid = unsafe { libc::syscall(libc::SYS_gettid) };
+    i32::try_from(tid).ok().filter(|&t| t > 0)
+}
+
+#[cfg(target_os = "linux")]
+fn can_restore_nice_zero() -> bool {
+    static CAN_RESTORE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CAN_RESTORE.get_or_init(|| {
+        // SAFETY: geteuid takes no arguments and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            return true;
+        }
+        let mut lim = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // Linux RLIMIT_NICE ceiling is `20 - nice`, so `rlim_cur >= 20` permits lowering
+        // nice back to 0 without CAP_SYS_NICE.
+        // SAFETY: getrlimit with RLIMIT_NICE writes into a valid mutable rlimit struct.
+        unsafe { libc::getrlimit(libc::RLIMIT_NICE, &mut lim) == 0 && lim.rlim_cur >= 20 }
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn lower_prewarm_thread_priority() {
+    if can_restore_nice_zero() {
+        // SAFETY: setpriority with PRIO_PROCESS and pid 0 is a safe Linux syscall
+        // affecting only the calling thread under NPTL.
+        unsafe {
+            let _ = libc::setpriority(libc::PRIO_PROCESS, 0, PROACTIVE_PREWARM_NICE);
+        }
+    } else {
+        // Unprivileged Linux processes with RLIMIT_NICE < 20 cannot reverse a nice penalty,
+        // so use SCHED_BATCH instead: it yields wakeup preemption to interactive tasks and
+        // can be restored to SCHED_OTHER unprivileged on foreground boost.
+        let param = libc::sched_param { sched_priority: 0 };
+        // SAFETY: sched_setscheduler with pid 0 and a valid sched_param pointer sets only
+        // the calling thread's scheduling policy.
+        unsafe {
+            let _ = libc::sched_setscheduler(0, libc::SCHED_BATCH, &param);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn best_effort_boost_pid_to_foreground(id: i32) {
+    if id <= 0 {
+        return;
+    }
+    let param = libc::sched_param { sched_priority: 0 };
+    // SAFETY: sched_setscheduler with a positive TID/PID and valid sched_param pointer
+    // restores SCHED_BATCH -> SCHED_OTHER unprivileged; failure (e.g. ESRCH) is non-fatal.
+    unsafe {
+        let _ = libc::sched_setscheduler(id, libc::SCHED_OTHER, &param);
+    }
+    if can_restore_nice_zero() {
+        // SAFETY: setpriority with PRIO_PROCESS and a positive TID/PID takes no pointer
+        // arguments; failure (e.g. ESRCH if exited) is non-fatal, while EACCES/EPERM is
+        // logged once to surface misconfiguration.
+        let rc = unsafe { libc::setpriority(libc::PRIO_PROCESS, id as libc::id_t, 0) };
+        if rc == -1 {
+            let err = std::io::Error::last_os_error().raw_os_error();
+            if matches!(err, Some(libc::EACCES | libc::EPERM)) {
+                static BOOST_EACCES_WARNED: AtomicBool = AtomicBool::new(false);
+                if !BOOST_EACCES_WARNED.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(
+                        id,
+                        errno = err,
+                        "failed to restore foreground nice 0 via setpriority (EACCES/EPERM)"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct InFlightPriorityState {
+    is_background: bool,
+    boosted: bool,
+    active_ids: Vec<i32>,
+}
+
 #[derive(Debug)]
 struct InFlightUnpackSlot {
     done: Mutex<bool>,
     cvar: std::sync::Condvar,
+    #[cfg(target_os = "linux")]
+    priority: Mutex<InFlightPriorityState>,
+}
+
+struct ActivePriorityIdGuard<'a> {
+    #[cfg(target_os = "linux")]
+    slot: Option<&'a InFlightUnpackSlot>,
+    #[cfg(target_os = "linux")]
+    id: i32,
+    #[cfg(not(target_os = "linux"))]
+    _marker: std::marker::PhantomData<&'a InFlightUnpackSlot>,
+}
+
+impl ActivePriorityIdGuard<'_> {
+    fn none() -> Self {
+        Self {
+            #[cfg(target_os = "linux")]
+            slot: None,
+            #[cfg(target_os = "linux")]
+            id: 0,
+            #[cfg(not(target_os = "linux"))]
+            _marker: std::marker::PhantomData,
+        }
+    }
+}
+
+impl Drop for ActivePriorityIdGuard<'_> {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let Some(slot) = self.slot {
+            let mut st = slot.priority.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = st.active_ids.iter().position(|&x| x == self.id) {
+                st.active_ids.swap_remove(pos);
+            }
+        }
+    }
+}
+
+impl InFlightUnpackSlot {
+    fn new(is_background: bool) -> Self {
+        #[cfg(target_os = "linux")]
+        let priority = {
+            let mut active_ids = Vec::new();
+            if is_background && let Some(tid) = current_linux_tid() {
+                active_ids.push(tid);
+            }
+            Mutex::new(InFlightPriorityState {
+                is_background,
+                boosted: false,
+                active_ids,
+            })
+        };
+        #[cfg(not(target_os = "linux"))]
+        let _ = is_background;
+        Self {
+            done: Mutex::new(false),
+            cvar: std::sync::Condvar::new(),
+            #[cfg(target_os = "linux")]
+            priority,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn register_active_id(&self, id: i32) -> ActivePriorityIdGuard<'_> {
+        if id <= 0 {
+            return ActivePriorityIdGuard::none();
+        }
+        let mut st = self.priority.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.is_background {
+            return ActivePriorityIdGuard::none();
+        }
+        st.active_ids.push(id);
+        if st.boosted {
+            best_effort_boost_pid_to_foreground(id);
+        }
+        drop(st);
+        ActivePriorityIdGuard {
+            slot: Some(self),
+            id,
+        }
+    }
+
+    fn register_current_thread(&self) -> ActivePriorityIdGuard<'_> {
+        #[cfg(target_os = "linux")]
+        {
+            current_linux_tid().map_or_else(ActivePriorityIdGuard::none, |tid| {
+                self.register_active_id(tid)
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            ActivePriorityIdGuard::none()
+        }
+    }
+
+    fn register_child_pid(&self, pid: u32) -> ActivePriorityIdGuard<'_> {
+        #[cfg(target_os = "linux")]
+        {
+            i32::try_from(pid)
+                .ok()
+                .filter(|&p| p > 0)
+                .map_or_else(ActivePriorityIdGuard::none, |p| self.register_active_id(p))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = pid;
+            ActivePriorityIdGuard::none()
+        }
+    }
+
+    fn request_foreground_boost(&self) {
+        #[cfg(target_os = "linux")]
+        {
+            let mut st = self.priority.lock().unwrap_or_else(|e| e.into_inner());
+            if !st.is_background {
+                return;
+            }
+            st.boosted = true;
+            for &id in &st.active_ids {
+                best_effort_boost_pid_to_foreground(id);
+            }
+        }
+    }
 }
 
 struct InFlightLeaderGuard<'a> {
@@ -1516,6 +1771,15 @@ impl Drop for InFlightLeaderGuard<'_> {
             if map.get(&self.key).is_some_and(|s| Arc::ptr_eq(s, &self.slot)) {
                 map.remove(&self.key);
             }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            self.slot
+                .priority
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .active_ids
+                .clear();
         }
         let mut done = self.slot.done.lock().unwrap_or_else(|e| e.into_inner());
         *done = true;
@@ -1551,6 +1815,101 @@ pub struct HostStagePathRoots {
     pub real_out_dir_mount: Option<String>,
 }
 
+#[derive(Debug, Default)]
+pub struct StageBreakdownStats {
+    pub local_hits: AtomicUsize,
+    pub s3_split_hits: AtomicUsize,
+    pub local_splits: AtomicUsize,
+    pub fused_fallbacks: AtomicUsize,
+    pub inflight_waits: AtomicUsize,
+    pub inflight_wait_ms: AtomicU64,
+    pub slowest_rlib: Mutex<Option<(String, u64, usize)>>,
+}
+
+impl StageBreakdownStats {
+    pub fn record_rlib_timing(&self, rlib_path: &Path, elapsed_ms: u64, max_split_ways: usize) {
+        if elapsed_ms == 0 {
+            return;
+        }
+        let raw_name = rlib_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("rlib");
+        let mut guard = self.slowest_rlib.lock().unwrap_or_else(|e| e.into_inner());
+        let replace = match guard.as_ref() {
+            None => true,
+            Some((_, prev_ms, prev_ways)) => {
+                elapsed_ms > *prev_ms || (elapsed_ms == *prev_ms && max_split_ways > *prev_ways)
+            }
+        };
+        if replace {
+            *guard = Some((raw_name.to_string(), elapsed_ms, max_split_ways));
+        }
+    }
+
+    pub fn format_compact(&self) -> String {
+        let local_hits = self.local_hits.load(Ordering::Relaxed);
+        let s3_split_hits = self.s3_split_hits.load(Ordering::Relaxed);
+        let local_splits = self.local_splits.load(Ordering::Relaxed);
+        let fused_fallbacks = self.fused_fallbacks.load(Ordering::Relaxed);
+        let inflight_waits = self.inflight_waits.load(Ordering::Relaxed);
+        let inflight_wait_ms = self.inflight_wait_ms.load(Ordering::Relaxed);
+
+        let mut out = format!(
+            "hits={local_hits},s3={s3_split_hits},spl={local_splits},fb={fused_fallbacks},wait={inflight_waits}/{inflight_wait_ms}ms"
+        );
+
+        let slowest = self
+            .slowest_rlib
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some((raw_name, top_ms, top_ways)) = slowest
+            && top_ms > 0
+        {
+            let base = raw_name.rsplit(['/', '\\']).next().unwrap_or(&raw_name);
+            let mut top_name: String = base
+                .chars()
+                .filter(|c| c.is_ascii_graphic())
+                .take(32)
+                .collect();
+            if top_name.is_empty() {
+                top_name = "rlib".to_string();
+            }
+            out.push_str(&format!(",top={top_name}:{top_ms}ms(w{top_ways})"));
+        }
+
+        if out.len() > 128 {
+            out.truncate(128);
+        }
+        out
+    }
+}
+
+struct InFlightWaitTimer<'a> {
+    stats: Option<&'a StageBreakdownStats>,
+    started: Instant,
+}
+
+impl<'a> InFlightWaitTimer<'a> {
+    fn start(stats: Option<&'a StageBreakdownStats>) -> Self {
+        Self {
+            stats,
+            started: Instant::now(),
+        }
+    }
+}
+
+impl Drop for InFlightWaitTimer<'_> {
+    fn drop(&mut self) {
+        if let Some(s) = self.stats {
+            let elapsed_ms = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            s.inflight_waits.fetch_add(1, Ordering::Relaxed);
+            s.inflight_wait_ms.fetch_add(elapsed_ms, Ordering::Relaxed);
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct HostStageOutcome {
     pub outcome: UnpackRlibsOutcome,
@@ -1559,6 +1918,7 @@ pub struct HostStageOutcome {
     pub cache_misses: usize,
     pub pure_native_hits: usize,
     pub staged_bc_digests: HashMap<String, (String, u64)>,
+    pub stage_breakdown: String,
 }
 
 fn open_nonblocking_regular_file(host_path: &Path) -> Result<(File, fs::Metadata), UnpackRlibsError> {
@@ -1639,14 +1999,18 @@ fn wait_split_child(
     cancel: &AtomicBool,
     local_abort: Option<&AtomicBool>,
     deadline: Instant,
+    in_flight_slot: Option<&InFlightUnpackSlot>,
 ) -> SplitChildWaitOutcome {
+    let pid_guard = in_flight_slot.map(|s| s.register_child_pid(child.id()));
     loop {
         if cancel.load(Ordering::Acquire) {
+            drop(pid_guard);
             let _ = child.kill();
             let _ = child.wait();
             return SplitChildWaitOutcome::Cancelled;
         }
         if local_abort.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            drop(pid_guard);
             let _ = child.kill();
             let _ = child.wait();
             return SplitChildWaitOutcome::Aborted;
@@ -1655,6 +2019,7 @@ fn wait_split_child(
             Ok(Some(status)) => return SplitChildWaitOutcome::Exited(status),
             Ok(None) => {
                 if Instant::now() >= deadline {
+                    drop(pid_guard);
                     let _ = child.kill();
                     let _ = child.wait();
                     return SplitChildWaitOutcome::TimedOut;
@@ -1662,6 +2027,7 @@ fn wait_split_child(
                 std::thread::sleep(Duration::from_millis(10));
             }
             Err(e) => {
+                drop(pid_guard);
                 let _ = child.kill();
                 let _ = child.wait();
                 return SplitChildWaitOutcome::Error(e);
@@ -2021,6 +2387,7 @@ fn try_run_fused_split_binary(
     remaining_budget_bytes: u64,
     deadline: Instant,
     cancel: &AtomicBool,
+    in_flight_slot: Option<&InFlightUnpackSlot>,
 ) -> Result<FusedSplitOutcome, UnpackRlibsError> {
     let out_prefix = temp_dir.join(format!("m{member_idx}_p"));
     let mut child = match std::process::Command::new(fused_bin)
@@ -2048,7 +2415,7 @@ fn try_run_fused_split_binary(
         }
     };
 
-    match wait_split_child(&mut child, cancel, None, deadline) {
+    match wait_split_child(&mut child, cancel, None, deadline, in_flight_slot) {
         SplitChildWaitOutcome::Exited(status) if status.success() => {}
         SplitChildWaitOutcome::Cancelled => {
             cleanup_split_artifacts(temp_dir, member_idx, split_ways);
@@ -2117,6 +2484,7 @@ fn try_run_fused_split_binary(
         for (p, slot) in slots.iter().enumerate() {
             let local_abort = &local_abort;
             s.spawn(move || {
+                let _tid_guard = in_flight_slot.map(|slot| slot.register_current_thread());
                 if cancel.load(Ordering::Acquire) || local_abort.load(Ordering::Acquire) {
                     return;
                 }
@@ -2222,6 +2590,7 @@ fn try_run_fused_split_binary(
 /// and leaving `bc_path` intact so the caller keeps the unsplit member!).
 /// Returns `Err(UnpackRlibsError::Fallback("DTLTO input staging cancelled"))` ONLY if `cancel` fired
 /// (after cleaning up partial `split_uniq_*`, `split_raw_*`, and `m{member_idx}_p*.bc` files).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn try_split_giant_bitcode_member(
     bc_path: &Path,
@@ -2233,6 +2602,35 @@ pub(crate) fn try_split_giant_bitcode_member(
     remaining_budget_bytes: u64,
     opt_pool: &Arc<OptPermitPool>,
     cancel: &AtomicBool,
+) -> Result<Option<Vec<CachedRlibMember>>, UnpackRlibsError> {
+    try_split_giant_bitcode_member_with_slot(
+        bc_path,
+        temp_dir,
+        member_idx,
+        unique_suffix,
+        tools,
+        split_ways,
+        remaining_budget_bytes,
+        opt_pool,
+        cancel,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_split_giant_bitcode_member_with_slot(
+    bc_path: &Path,
+    temp_dir: &Path,
+    member_idx: usize,
+    unique_suffix: &str,
+    tools: &crate::worker::clang::LlvmSplitTools,
+    split_ways: usize,
+    remaining_budget_bytes: u64,
+    opt_pool: &Arc<OptPermitPool>,
+    cancel: &AtomicBool,
+    in_flight_slot: Option<&InFlightUnpackSlot>,
+    stats: Option<&StageBreakdownStats>,
 ) -> Result<Option<Vec<CachedRlibMember>>, UnpackRlibsError> {
     if split_ways < 2 {
         return Ok(None);
@@ -2268,10 +2666,20 @@ pub(crate) fn try_split_giant_bitcode_member(
             remaining_budget_bytes,
             deadline,
             cancel,
+            in_flight_slot,
         )? {
-            FusedSplitOutcome::Succeeded(members) => return Ok(Some(members)),
+            FusedSplitOutcome::Succeeded(members) => {
+                if let Some(s) = stats {
+                    s.local_splits.fetch_add(1, Ordering::Relaxed);
+                }
+                return Ok(Some(members));
+            }
             FusedSplitOutcome::FailOpenUnsplit => return Ok(None),
-            FusedSplitOutcome::FallbackToThreeTool => {}
+            FusedSplitOutcome::FallbackToThreeTool => {
+                if let Some(s) = stats {
+                    s.fused_fallbacks.fetch_add(1, Ordering::Relaxed);
+                }
+            }
         }
     }
 
@@ -2312,7 +2720,7 @@ pub(crate) fn try_split_giant_bitcode_member(
                 return Ok(None);
             }
         };
-        match wait_split_child(&mut uniq_child, cancel, None, deadline) {
+        match wait_split_child(&mut uniq_child, cancel, None, deadline, in_flight_slot) {
             SplitChildWaitOutcome::Exited(status) if status.success() => {
                 if !fs::symlink_metadata(&uniq_bc)
                     .is_ok_and(|m| m.file_type().is_file() && m.len() > 0)
@@ -2396,7 +2804,7 @@ pub(crate) fn try_split_giant_bitcode_member(
         }
     };
 
-    let split_wait = wait_split_child(&mut split_child, cancel, None, deadline);
+    let split_wait = wait_split_child(&mut split_child, cancel, None, deadline, in_flight_slot);
     let _ = fs::remove_file(&uniq_bc);
     match split_wait {
         SplitChildWaitOutcome::Exited(status) if status.success() => {}
@@ -2464,6 +2872,7 @@ pub(crate) fn try_split_giant_bitcode_member(
             let slot = &slots[p];
             let local_abort = &local_abort;
             s.spawn(move || {
+                let _tid_guard = in_flight_slot.map(|slot| slot.register_current_thread());
                 if cancel.load(Ordering::Acquire) || local_abort.load(Ordering::Acquire) {
                     return;
                 }
@@ -2503,7 +2912,7 @@ pub(crate) fn try_split_giant_bitcode_member(
                     }
                 };
 
-                match wait_split_child(&mut child, cancel, Some(local_abort), deadline) {
+                match wait_split_child(&mut child, cancel, Some(local_abort), deadline, in_flight_slot) {
                     SplitChildWaitOutcome::Exited(status) if status.success() => {}
                     SplitChildWaitOutcome::Cancelled | SplitChildWaitOutcome::Aborted => {
                         return;
@@ -2607,6 +3016,10 @@ pub(crate) fn try_split_giant_bitcode_member(
         );
         cleanup_split_artifacts(temp_dir, member_idx, split_ways);
         return Ok(None);
+    }
+
+    if let Some(s) = stats {
+        s.local_splits.fetch_add(1, Ordering::Relaxed);
     }
 
     Ok(Some(members))
@@ -3187,6 +3600,8 @@ impl RlibUnpackCache {
         &self,
         key: &RlibUnpackCacheKey,
         cancel: &AtomicBool,
+        is_foreground: bool,
+        stats: Option<&StageBreakdownStats>,
     ) -> Result<Option<InFlightLeaderGuard<'_>>, UnpackRlibsError> {
         if cancel.load(Ordering::Acquire) {
             return Err(UnpackRlibsError::Fallback(
@@ -3198,10 +3613,7 @@ impl RlibUnpackCache {
             if let Some(existing) = map.get(key) {
                 Arc::clone(existing)
             } else {
-                let slot = Arc::new(InFlightUnpackSlot {
-                    done: Mutex::new(false),
-                    cvar: std::sync::Condvar::new(),
-                });
+                let slot = Arc::new(InFlightUnpackSlot::new(!is_foreground));
                 map.insert(key.clone(), Arc::clone(&slot));
                 return Ok(Some(InFlightLeaderGuard {
                     cache: self,
@@ -3210,6 +3622,10 @@ impl RlibUnpackCache {
                 }));
             }
         };
+        let _wait_timer = InFlightWaitTimer::start(stats);
+        if is_foreground {
+            wait_slot.request_foreground_boost();
+        }
         let mut done = wait_slot.done.lock().unwrap_or_else(|e| e.into_inner());
         while !*done {
             if cancel.load(Ordering::Acquire) {
@@ -3232,6 +3648,8 @@ impl RlibUnpackCache {
         &self,
         key: &RlibUnpackCacheKey,
         cancel: &AtomicBool,
+        is_foreground: bool,
+        stats: Option<&StageBreakdownStats>,
     ) -> Result<bool, UnpackRlibsError> {
         if cancel.load(Ordering::Acquire) {
             return Err(UnpackRlibsError::Fallback(
@@ -3245,6 +3663,10 @@ impl RlibUnpackCache {
         let Some(wait_slot) = wait_slot else {
             return Ok(false);
         };
+        let _wait_timer = InFlightWaitTimer::start(stats);
+        if is_foreground {
+            wait_slot.request_foreground_boost();
+        }
         let mut done = wait_slot.done.lock().unwrap_or_else(|e| e.into_inner());
         while !*done {
             if cancel.load(Ordering::Acquire) {
@@ -3327,6 +3749,32 @@ impl RlibUnpackCache {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn get_or_unpack_and_pin_with_split_and_remote_stats(
+        self: &Arc<Self>,
+        rlib_host_path: &Path,
+        key: &RlibUnpackCacheKey,
+        max_rlib_extract_bytes: u64,
+        split_tools: Option<&crate::worker::clang::LlvmSplitTools>,
+        remote_fetcher: Option<&dyn RlibSplitRemoteFetcher>,
+        split_publisher: Option<&Arc<dyn RlibSplitPublisher>>,
+        cancel: &AtomicBool,
+        stats: Option<&StageBreakdownStats>,
+    ) -> Result<(PathBuf, CachedRlibManifest, RlibUnpackPinGuard, bool), UnpackRlibsError> {
+        self.get_or_unpack_and_pin_inner_with_priority(
+            rlib_host_path,
+            key,
+            max_rlib_extract_bytes,
+            split_tools,
+            GIANT_BITCODE_SPLIT_THRESHOLD_BYTES,
+            remote_fetcher,
+            split_publisher,
+            cancel,
+            true,
+            stats,
+        )
+    }
+
     /// Internal seam allowing unit tests to exercise splitting with a small threshold (e.g. 16 bytes)
     /// without allocating a 48 MiB `.rlib` fixture.
     #[allow(clippy::too_many_arguments)]
@@ -3341,6 +3789,76 @@ impl RlibUnpackCache {
         split_publisher: Option<&Arc<dyn RlibSplitPublisher>>,
         cancel: &AtomicBool,
     ) -> Result<(PathBuf, CachedRlibManifest, RlibUnpackPinGuard, bool), UnpackRlibsError> {
+        self.get_or_unpack_and_pin_inner_with_priority(
+            rlib_host_path,
+            key,
+            max_rlib_extract_bytes,
+            split_tools,
+            split_threshold_bytes,
+            remote_fetcher,
+            split_publisher,
+            cancel,
+            true,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn get_or_unpack_and_pin_inner_with_priority(
+        self: &Arc<Self>,
+        rlib_host_path: &Path,
+        key: &RlibUnpackCacheKey,
+        max_rlib_extract_bytes: u64,
+        split_tools: Option<&crate::worker::clang::LlvmSplitTools>,
+        split_threshold_bytes: u64,
+        remote_fetcher: Option<&dyn RlibSplitRemoteFetcher>,
+        split_publisher: Option<&Arc<dyn RlibSplitPublisher>>,
+        cancel: &AtomicBool,
+        is_foreground: bool,
+        stats: Option<&StageBreakdownStats>,
+    ) -> Result<(PathBuf, CachedRlibManifest, RlibUnpackPinGuard, bool), UnpackRlibsError> {
+        let rlib_started = Instant::now();
+        let res = self.get_or_unpack_and_pin_inner_with_priority_impl(
+            rlib_host_path,
+            key,
+            max_rlib_extract_bytes,
+            split_tools,
+            split_threshold_bytes,
+            remote_fetcher,
+            split_publisher,
+            cancel,
+            is_foreground,
+            stats,
+        );
+        if let Ok((_, ref manifest, _, _)) = res
+            && let Some(s) = stats
+        {
+            let elapsed_ms = u64::try_from(rlib_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let max_ways = manifest
+                .split_members
+                .iter()
+                .map(|m| m.slices.len())
+                .max()
+                .unwrap_or(0);
+            s.record_rlib_timing(rlib_host_path, elapsed_ms, max_ways);
+        }
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn get_or_unpack_and_pin_inner_with_priority_impl(
+        self: &Arc<Self>,
+        rlib_host_path: &Path,
+        key: &RlibUnpackCacheKey,
+        max_rlib_extract_bytes: u64,
+        split_tools: Option<&crate::worker::clang::LlvmSplitTools>,
+        split_threshold_bytes: u64,
+        remote_fetcher: Option<&dyn RlibSplitRemoteFetcher>,
+        split_publisher: Option<&Arc<dyn RlibSplitPublisher>>,
+        cancel: &AtomicBool,
+        is_foreground: bool,
+        stats: Option<&StageBreakdownStats>,
+    ) -> Result<(PathBuf, CachedRlibManifest, RlibUnpackPinGuard, bool), UnpackRlibsError> {
         if cancel.load(Ordering::Acquire) {
             return Err(UnpackRlibsError::Fallback(
                 "DTLTO input staging cancelled".to_string(),
@@ -3348,7 +3866,7 @@ impl RlibUnpackCache {
         }
 
         let final_dir = self.entry_dir_path(key)?;
-        let _leader_guard = loop {
+        let leader_guard = loop {
             if cancel.load(Ordering::Acquire) {
                 return Err(UnpackRlibsError::Fallback(
                     "DTLTO input staging cancelled".to_string(),
@@ -3357,7 +3875,7 @@ impl RlibUnpackCache {
             if let Some((dir, manifest, pin)) = self.get_and_pin(key)? {
                 return Ok((dir, manifest, pin, true));
             }
-            match self.acquire_in_flight_or_wait(key, cancel)? {
+            match self.acquire_in_flight_or_wait(key, cancel, is_foreground, stats)? {
                 Some(guard) => {
                     if let Some((dir, manifest, pin)) = self.get_and_pin(key)? {
                         return Ok((dir, manifest, pin, true));
@@ -3391,14 +3909,14 @@ impl RlibUnpackCache {
             if let Some((dir, manifest, pin)) = self.get_and_pin(&raw_only_key)?
                 && !manifest.has_embedded_llvmbc
             {
-                drop(_leader_guard);
+                drop(leader_guard);
                 return Ok((dir, manifest, pin, true));
             }
-            let _ = self.wait_if_in_flight(&raw_only_key, cancel)?;
+            let _ = self.wait_if_in_flight(&raw_only_key, cancel, is_foreground, stats)?;
             if let Some((dir, manifest, pin)) = self.get_and_pin(&raw_only_key)?
                 && !manifest.has_embedded_llvmbc
             {
-                drop(_leader_guard);
+                drop(leader_guard);
                 return Ok((dir, manifest, pin, true));
             }
         } else if bitcode_members > 0 && !has_embedded_llvmbc && !key.extract_embedded_llvmbc {
@@ -3410,7 +3928,7 @@ impl RlibUnpackCache {
             if let Some((dir, manifest, pin)) = self.get_and_pin(&emb_key)?
                 && !manifest.has_embedded_llvmbc
             {
-                drop(_leader_guard);
+                drop(leader_guard);
                 return Ok((dir, manifest, pin, true));
             }
         }
@@ -3610,6 +4128,12 @@ impl RlibUnpackCache {
                                                                 remote_split_meta,
                                                             ),
                                                         );
+                                                    }
+                                                    if !remote_covered.is_empty()
+                                                        && let Some(s) = stats
+                                                    {
+                                                        s.s3_split_hits
+                                                            .fetch_add(1, Ordering::Relaxed);
                                                     }
                                                 }
                                             }
@@ -3889,10 +4413,12 @@ impl RlibUnpackCache {
                         };
                         let run_worker_ref = &run_worker;
 
+                        let leader_slot: &InFlightUnpackSlot = &leader_guard.slot;
                         std::thread::scope(|s| {
                             for permit in extra_permits {
                                 s.spawn(move || {
                                     let _permit = permit;
+                                    let _tid_guard = leader_slot.register_current_thread();
                                     run_worker_ref();
                                 });
                             }
@@ -3967,6 +4493,7 @@ impl RlibUnpackCache {
                 let results_slots: Vec<Mutex<Option<Result<Option<Vec<CachedRlibMember>>, UnpackRlibsError>>>> =
                     (0..giant_indices.len()).map(|_| Mutex::new(None)).collect();
 
+                let leader_slot: &InFlightUnpackSlot = &leader_guard.slot;
                 std::thread::scope(|s| {
                     for _ in 0..worker_count {
                         let next_job = &next_job;
@@ -3975,6 +4502,7 @@ impl RlibUnpackCache {
                         let results_slots = &results_slots;
                         let temp_dir = &temp_dir;
                         s.spawn(move || {
+                            let _tid_guard = leader_slot.register_current_thread();
                             loop {
                                 let slot_idx = next_job.fetch_add(1, Ordering::Relaxed);
                                 if slot_idx >= giant_indices.len() {
@@ -3990,7 +4518,7 @@ impl RlibUnpackCache {
                                 let budget = written_bytes.saturating_add(per_giant_extra);
                                 let unique_suffix =
                                     format!("{digest_prefix}_{}", entry.member_idx);
-                                let res = try_split_giant_bitcode_member(
+                                let res = try_split_giant_bitcode_member_with_slot(
                                     dst,
                                     temp_dir,
                                     entry.member_idx,
@@ -4000,6 +4528,8 @@ impl RlibUnpackCache {
                                     budget,
                                     &self.opt_pool,
                                     cancel,
+                                    Some(leader_slot),
+                                    stats,
                                 );
                                 *results_slots[slot_idx]
                                     .lock()
@@ -4263,7 +4793,7 @@ impl RlibUnpackCache {
             trash_dirs.append(&mut evicted_trash);
         }
 
-        drop(_leader_guard);
+        drop(leader_guard);
         Self::cleanup_trash_dirs(trash_dirs);
         let pin = RlibUnpackPinGuard {
             cache: Arc::clone(self),
@@ -4475,19 +5005,6 @@ impl ProactiveRlibPrewarmer {
             let cancel = Arc::clone(&self.cancel);
             let name = format!("shardc-rlib-prewarm-{worker_idx}");
             match std::thread::Builder::new().name(name).spawn(move || {
-                #[cfg(target_os = "linux")]
-                {
-                    // On Linux NPTL, setpriority(PRIO_PROCESS, 0, 10) lowers only this background
-                    // prewarm thread's nice value (and any shardc-bc-split / llvm-split / opt
-                    // children it spawns), yielding to foreground 48-slot rustc jobs (~9:1 CFS
-                    // weight ratio) while avoiding extreme starvation if a foreground StageInputs
-                    // link leader coalesces onto an in-flight prewarm singleflight leader.
-                    // SAFETY: setpriority with PRIO_PROCESS and pid 0 is a safe Linux syscall
-                    // with no pointer arguments; failure is non-fatal (best-effort deprioritization).
-                    unsafe {
-                        let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 10);
-                    }
-                }
                 loop {
                     let job = {
                         let mut q = state.queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -4503,13 +5020,23 @@ impl ProactiveRlibPrewarmer {
                         q.queued_keys.remove(&job.key);
                         job
                     };
+                    #[cfg(target_os = "linux")]
+                    // Reset priority/scheduling policy at the start of every job so a
+                    // foreground boost on an earlier singleflight slot never leaks onto
+                    // subsequent background jobs.
+                    lower_prewarm_thread_priority();
                     let started = Instant::now();
-                    let res = cache.get_or_unpack_and_pin_with_split(
+                    let res = cache.get_or_unpack_and_pin_inner_with_priority(
                         &job.rlib_path,
                         &job.key,
                         job.max_rlib_extract_bytes,
                         job.split_tools.as_ref(),
+                        GIANT_BITCODE_SPLIT_THRESHOLD_BYTES,
+                        None,
+                        None,
                         &cancel,
+                        false,
+                        None,
                     );
                     let elapsed_ms = started.elapsed().as_millis();
                     match res {
@@ -4998,6 +5525,7 @@ pub fn stage_dtlto_inputs_with_cache_and_remote(
     let mut cache_hits: usize = 0;
     let mut cache_misses: usize = 0;
     let mut pure_native_hits: usize = 0;
+    let stats = StageBreakdownStats::default();
 
     let split_llvm_major = split_tools.map_or(0, |t| t.llvm_major);
     let split_uniquified = split_tools.is_some_and(|t| t.supports_uniquified_split());
@@ -5106,6 +5634,7 @@ pub fn stage_dtlto_inputs_with_cache_and_remote(
                 let next_idx = &next_idx;
                 let prewarmed_out = &prewarmed_out;
                 let pins_out = &pins_out;
+                let stats_ref = &stats;
                 s.spawn(move || {
                     while !local_stop.load(Ordering::Acquire) && !cancel.load(Ordering::Acquire) {
                         let idx = next_idx.fetch_add(1, Ordering::Relaxed);
@@ -5123,7 +5652,7 @@ pub fn stage_dtlto_inputs_with_cache_and_remote(
                         } else {
                             None
                         };
-                        match cache.get_or_unpack_and_pin_with_split_and_remote(
+                        match cache.get_or_unpack_and_pin_with_split_and_remote_stats(
                             host_path,
                             key,
                             max_staged_bytes,
@@ -5131,6 +5660,7 @@ pub fn stage_dtlto_inputs_with_cache_and_remote(
                             fetcher_ref,
                             publisher_ref,
                             cancel,
+                            Some(stats_ref),
                         ) {
                             Ok((entry_dir, manifest, pin, cache_hit)) => {
                                 prewarmed_out
@@ -5207,7 +5737,7 @@ pub fn stage_dtlto_inputs_with_cache_and_remote(
                         )
                     } else {
                         let (entry_dir, manifest, pin, cache_hit) = cache
-                            .get_or_unpack_and_pin_with_split_and_remote(
+                            .get_or_unpack_and_pin_with_split_and_remote_stats(
                                 &host_path,
                                 &key,
                                 max_staged_bytes,
@@ -5223,6 +5753,7 @@ pub fn stage_dtlto_inputs_with_cache_and_remote(
                                     None
                                 },
                                 cancel,
+                                Some(&stats),
                             )?;
                         pins.push(pin);
                         (
@@ -5258,7 +5789,7 @@ pub fn stage_dtlto_inputs_with_cache_and_remote(
                                 split_uniquified,
                             };
                             let (entry_dir, manifest, pin, cache_hit) = cache
-                                .get_or_unpack_and_pin_with_split_and_remote(
+                                .get_or_unpack_and_pin_with_split_and_remote_stats(
                                     &host_path,
                                     &key,
                                     max_staged_bytes,
@@ -5274,6 +5805,7 @@ pub fn stage_dtlto_inputs_with_cache_and_remote(
                                         None
                                     },
                                     cancel,
+                                    Some(&stats),
                                 )?;
                             pins.push(pin);
                             (
@@ -5293,6 +5825,7 @@ pub fn stage_dtlto_inputs_with_cache_and_remote(
                                     root_dir.join(&rel_path).display()
                                 ))
                             })?;
+                            let writable_started = Instant::now();
                             unpack_single_rlib_direct(
                                 file,
                                 arg,
@@ -5314,6 +5847,10 @@ pub fn stage_dtlto_inputs_with_cache_and_remote(
                                 &mut rewritten_args,
                                 Some(cancel),
                             )?;
+                            let writable_ms =
+                                u64::try_from(writable_started.elapsed().as_millis())
+                                    .unwrap_or(u64::MAX);
+                            stats.record_rlib_timing(&root_dir.join(&rel_path), writable_ms, 0);
                             i += 1;
                             continue;
                         }
@@ -5336,6 +5873,7 @@ pub fn stage_dtlto_inputs_with_cache_and_remote(
                 continue;
             }
 
+            let stage_member_started = Instant::now();
             stage_cached_rlib_manifest_members(
                 entry_dir,
                 manifest,
@@ -5356,6 +5894,15 @@ pub fn stage_dtlto_inputs_with_cache_and_remote(
                 &mut rewritten_args,
                 cancel,
             )?;
+            let stage_member_ms =
+                u64::try_from(stage_member_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let max_ways = manifest
+                .split_members
+                .iter()
+                .map(|m| m.slices.len())
+                .max()
+                .unwrap_or(0);
+            stats.record_rlib_timing(&host_path, stage_member_ms, max_ways);
             i += 1;
             continue;
         }
@@ -5423,6 +5970,8 @@ pub fn stage_dtlto_inputs_with_cache_and_remote(
     }
 
     cache.flush_host_file_digests();
+    stats.local_hits.store(cache_hits, Ordering::Relaxed);
+    let stage_breakdown = stats.format_compact();
 
     Ok(HostStageOutcome {
         outcome: UnpackRlibsOutcome {
@@ -5436,6 +5985,7 @@ pub fn stage_dtlto_inputs_with_cache_and_remote(
         cache_misses,
         pure_native_hits,
         staged_bc_digests,
+        stage_breakdown,
     })
 }
 
@@ -5453,6 +6003,7 @@ fn resolve_single_local_rlib(
     cache: &Arc<RlibUnpackCache>,
     cancel: &AtomicBool,
     split_tools: Option<&crate::worker::clang::LlvmSplitTools>,
+    stats: &StageBreakdownStats,
 ) -> Result<ResolvedLocalRlib, UnpackRlibsError> {
     let canon_key = fs::canonicalize(abs_path).unwrap_or_else(|_| abs_path.to_path_buf());
     let rlib_digest = match precomputed_rlib_digests
@@ -5468,13 +6019,17 @@ fn resolve_single_local_rlib(
         split_llvm_major: split_tools.map_or(0, |t| t.llvm_major),
         split_uniquified: split_tools.is_some_and(|t| t.supports_uniquified_split()),
     };
-    let (entry_dir, manifest, pin, cache_hit) = cache.get_or_unpack_and_pin_with_split(
-        abs_path,
-        &key,
-        max_staged_bytes,
-        split_tools,
-        cancel,
-    )?;
+    let (entry_dir, manifest, pin, cache_hit) = cache
+        .get_or_unpack_and_pin_with_split_and_remote_stats(
+            abs_path,
+            &key,
+            max_staged_bytes,
+            split_tools,
+            None,
+            None,
+            cancel,
+            Some(stats),
+        )?;
     Ok(ResolvedLocalRlib {
         entry_dir,
         manifest,
@@ -5532,6 +6087,7 @@ pub fn stage_local_dtlto_inputs_with_cache(
         scan_i += 1;
     }
 
+    let stats = StageBreakdownStats::default();
     let mut resolved_rlibs: HashMap<PathBuf, ResolvedLocalRlib> =
         HashMap::with_capacity(unique_rlibs.len());
     if unique_rlibs.len() > 1 {
@@ -5547,6 +6103,7 @@ pub fn stage_local_dtlto_inputs_with_cache(
 
         std::thread::scope(|s| {
             for _ in 0..num_workers {
+                let stats_ref = &stats;
                 s.spawn(|| {
                     loop {
                         if local_abort.load(Ordering::Acquire) {
@@ -5567,6 +6124,7 @@ pub fn stage_local_dtlto_inputs_with_cache(
                             cache,
                             cancel,
                             split_tools,
+                            stats_ref,
                         );
                         if res.is_err() {
                             local_abort.store(true, Ordering::Release);
@@ -5610,6 +6168,7 @@ pub fn stage_local_dtlto_inputs_with_cache(
     let mut cache_hits: usize = 0;
     let mut cache_misses: usize = 0;
     let mut pure_native_hits: usize = 0;
+    let stats = StageBreakdownStats::default();
 
     let mut i = 0;
     while i < lld_args.len() {
@@ -5646,6 +6205,7 @@ pub fn stage_local_dtlto_inputs_with_cache(
                     cache,
                     cancel,
                     split_tools,
+                    &stats,
                 )?;
                 resolved_rlibs.insert(abs_path.clone(), resolved);
             }
@@ -5676,6 +6236,7 @@ pub fn stage_local_dtlto_inputs_with_cache(
                 continue;
             }
 
+            let stage_member_started = Instant::now();
             stage_cached_rlib_manifest_members(
                 &resolved.entry_dir,
                 &resolved.manifest,
@@ -5696,6 +6257,16 @@ pub fn stage_local_dtlto_inputs_with_cache(
                 &mut rewritten_args,
                 cancel,
             )?;
+            let stage_member_ms =
+                u64::try_from(stage_member_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let max_ways = resolved
+                .manifest
+                .split_members
+                .iter()
+                .map(|m| m.slices.len())
+                .max()
+                .unwrap_or(0);
+            stats.record_rlib_timing(&abs_path, stage_member_ms, max_ways);
             i += 1;
             continue;
         }
@@ -5735,6 +6306,8 @@ pub fn stage_local_dtlto_inputs_with_cache(
     }
 
     cache.flush_host_file_digests();
+    stats.local_hits.store(cache_hits, Ordering::Relaxed);
+    let stage_breakdown = stats.format_compact();
 
     Ok(HostStageOutcome {
         outcome: UnpackRlibsOutcome {
@@ -5748,6 +6321,7 @@ pub fn stage_local_dtlto_inputs_with_cache(
         cache_misses,
         pure_native_hits,
         staged_bc_digests,
+        stage_breakdown,
     })
 }
 
@@ -5787,6 +6361,97 @@ mod tests {
         if (data.len() & 1) == 1 {
             archive.push(b'\n');
         }
+    }
+
+    #[test]
+    fn scan_ar_members_with_symtab_reports_symtab_and_header_offsets() {
+        // 1. SysV32 `/` symtab + odd-sized member + second member (verifies 2-byte alignment padding).
+        let mut ar32 = b"!<arch>\n".to_vec();
+        let sym32_payload = [0u8, 0, 0, 1, 0, 0, 0, 68, b'f', b'o', b'o', 0];
+        push_ar_member(&mut ar32, "/", &sym32_payload);
+        // Header at 8..68, payload at 68..80 (even len 12) => first member header at 80.
+        push_ar_member(&mut ar32, "odd.o/", b"123");
+        // Header at 80..140, payload at 140..143 (len 3) + 1 pad byte => second member header at 144.
+        push_ar_member(&mut ar32, "two.o/", b"abcd");
+
+        let mut symtabs32 = Vec::new();
+        let mut members32 = Vec::new();
+        let total32 = ar32.len() as u64;
+        let mut cur32 = std::io::Cursor::new(ar32);
+        scan_ar_members_with_symtab(
+            &mut cur32,
+            total32,
+            |_, s| {
+                symtabs32.push(s);
+                Ok(())
+            },
+            |_, m| {
+                members32.push(m);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            symtabs32,
+            vec![ArSymtabSpan {
+                kind: ArSymtabKind::SysV32,
+                payload_offset: 8 + 60,
+                payload_len: sym32_payload.len() as u64,
+            }]
+        );
+        assert_eq!(members32.len(), 2);
+        assert_eq!(members32[0].name, "odd.o");
+        assert_eq!(members32[0].header_offset, 80);
+        assert_eq!(members32[0].payload_offset, 140);
+        assert_eq!(members32[0].payload_len, 3);
+        assert_eq!(members32[1].name, "two.o");
+        assert_eq!(members32[1].header_offset, 144);
+        assert_eq!(members32[1].payload_offset, 204);
+        assert_eq!(members32[1].payload_len, 4);
+
+        // 2. `/SYM64/` symtab + odd-sized member + second member.
+        let mut ar64 = b"!<arch>\n".to_vec();
+        let sym64_payload = vec![0u8; 17]; // odd-length symtab payload (padded before next member)
+        push_ar_member(&mut ar64, "/SYM64/", &sym64_payload);
+        // Header at 8..68, payload at 68..85 + 1 pad byte => first member header at 86.
+        push_ar_member(&mut ar64, "a.o/", b"x");
+        // Header at 86..146, payload at 146..147 + 1 pad byte => second member header at 148.
+        push_ar_member(&mut ar64, "b.o/", b"yy");
+
+        let mut symtabs64 = Vec::new();
+        let mut members64 = Vec::new();
+        let total64 = ar64.len() as u64;
+        let mut cur64 = std::io::Cursor::new(ar64);
+        scan_ar_members_with_symtab(
+            &mut cur64,
+            total64,
+            |_, s| {
+                symtabs64.push(s);
+                Ok(())
+            },
+            |_, m| {
+                members64.push(m);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            symtabs64,
+            vec![ArSymtabSpan {
+                kind: ArSymtabKind::Sym64,
+                payload_offset: 8 + 60,
+                payload_len: sym64_payload.len() as u64,
+            }]
+        );
+        assert_eq!(members64.len(), 2);
+        assert_eq!(members64[0].name, "a.o");
+        assert_eq!(members64[0].header_offset, 86);
+        assert_eq!(members64[0].payload_offset, 146);
+        assert_eq!(members64[0].payload_len, 1);
+        assert_eq!(members64[1].name, "b.o");
+        assert_eq!(members64[1].header_offset, 148);
+        assert_eq!(members64[1].payload_offset, 208);
+        assert_eq!(members64[1].payload_len, 2);
     }
 
     #[test]
@@ -7280,6 +7945,7 @@ cat "$in" > "$out"
             opt_bin: fake_opt_ok,
             libllvm_path: None,
             fused_split_bin: None,
+            thin_link_bin: None,
         };
 
         // (a) Successful 2-way split removes unsplit m0.bc and split_raw_*, persists manifest.json.
@@ -7380,6 +8046,7 @@ cat "$in" > "$out"
             opt_bin: fake_opt_fail,
             libllvm_path: None,
             fused_split_bin: None,
+            thin_link_bin: None,
         };
         let (fail_dir, fail_manifest, fail_pin, fail_hit) = cache_fail
             .get_or_unpack_and_pin_inner(
@@ -7530,6 +8197,7 @@ cat "$in" > "$out"
             opt_bin: fake_opt,
             libllvm_path: None,
             fused_split_bin: None,
+            thin_link_bin: None,
         });
 
         let barrier = Arc::new(Barrier::new(8));
@@ -7593,7 +8261,7 @@ cat "$in" > "$out"
 
         let leader_cancel = AtomicBool::new(false);
         let leader_guard = cache
-            .acquire_in_flight_or_wait(&key, &leader_cancel)
+            .acquire_in_flight_or_wait(&key, &leader_cancel, true, None)
             .unwrap()
             .expect("leader must acquire in-flight slot");
 
@@ -7656,7 +8324,7 @@ cat "$in" > "$out"
 
         // 2. Blocked waiter wakes when leader drops without committing, acquires leadership, and succeeds.
         let leader_guard = cache
-            .acquire_in_flight_or_wait(&key, &cancel)
+            .acquire_in_flight_or_wait(&key, &cancel, true, None)
             .unwrap()
             .expect("leader must acquire in-flight slot");
         let cache_c = Arc::clone(&cache);
@@ -8180,7 +8848,7 @@ cat "$in" > "$out"
 
         let leader_cancel = AtomicBool::new(false);
         let leader_guard = cache
-            .acquire_in_flight_or_wait(&key1, &leader_cancel)
+            .acquire_in_flight_or_wait(&key1, &leader_cancel, true, None)
             .unwrap()
             .expect("leader must acquire in-flight slot");
         assert!(
@@ -8428,6 +9096,7 @@ done
             opt_bin: sentinel_opt.clone(),
             libllvm_path: None,
             fused_split_bin: Some(fused_ok.clone()),
+            thin_link_bin: None,
         };
         let cancel = AtomicBool::new(false);
         let members1 = try_split_giant_bitcode_member(
@@ -8477,6 +9146,7 @@ done
             opt_bin: sentinel_opt.clone(),
             libllvm_path: None,
             fused_split_bin: Some(fused_asm),
+            thin_link_bin: None,
         };
         let res2 = try_split_giant_bitcode_member(
             &bc2,
@@ -8520,6 +9190,7 @@ exit 1
             opt_bin: working_opt,
             libllvm_path: None,
             fused_split_bin: Some(fused_err),
+            thin_link_bin: None,
         };
         let members3 = try_split_giant_bitcode_member(
             &bc3,
@@ -8590,6 +9261,7 @@ exec sleep 30
             opt_bin: sentinel_opt,
             libllvm_path: None,
             fused_split_bin: Some(fused_sleep),
+            thin_link_bin: None,
         };
         let cancel5 = Arc::new(AtomicBool::new(false));
         let cancel5_c = Arc::clone(&cancel5);
@@ -8822,6 +9494,7 @@ cat "$in" > "$out"
             opt_bin: fake_opt,
             libllvm_path: None,
             fused_split_bin: None,
+            thin_link_bin: None,
         };
 
         let cas_dir = tmp.path().join("cas");
@@ -8937,6 +9610,26 @@ cat "$in" > "$out"
         stale_v8_split.version = 8;
         let dir_v8 = copy_entry("stale_v8", &stale_v8_split);
         assert!(RlibUnpackCache::load_and_validate_manifest(&dir_v8, true).is_none());
+
+        let mut stale_v9_split = manifest.clone();
+        stale_v9_split.version = 9;
+        let dir_v9 = copy_entry("stale_v9", &stale_v9_split);
+        assert!(RlibUnpackCache::load_and_validate_manifest(&dir_v9, true).is_none());
+
+        let mut stale_v10_split = manifest.clone();
+        stale_v10_split.version = 10;
+        let dir_v10 = copy_entry("stale_v10", &stale_v10_split);
+        assert!(RlibUnpackCache::load_and_validate_manifest(&dir_v10, true).is_none());
+
+        let mut stale_v11_split = manifest.clone();
+        stale_v11_split.version = 11;
+        let dir_v11 = copy_entry("stale_v11", &stale_v11_split);
+        assert!(RlibUnpackCache::load_and_validate_manifest(&dir_v11, true).is_none());
+
+        let mut stale_v12_split = manifest.clone();
+        stale_v12_split.version = 12;
+        let dir_v12 = copy_entry("stale_v12", &stale_v12_split);
+        assert!(RlibUnpackCache::load_and_validate_manifest(&dir_v12, true).is_none());
     }
 
     #[test]
@@ -8963,6 +9656,7 @@ cat "$in" > "$out"
             opt_bin: fail_opt,
             libllvm_path: None,
             fused_split_bin: None,
+            thin_link_bin: None,
         };
 
         // 4 slices where p=0 and p=1 share identical content/digest to test hardlink placement.
@@ -9120,6 +9814,7 @@ cat "$in" > "$out"
             opt_bin: fake_opt,
             libllvm_path: None,
             fused_split_bin: None,
+            thin_link_bin: None,
         };
 
         let make_valid_hit = |member_idx: u32, orig_size: u64, slice_size: u64| {
@@ -9315,6 +10010,7 @@ cat "$in" > "$out"
             opt_bin: fake_opt,
             libllvm_path: None,
             fused_split_bin: None,
+            thin_link_bin: None,
         };
 
         let key = RlibUnpackCacheKey {
@@ -9454,6 +10150,7 @@ cat "$in" > "$out"
             opt_bin: fake_opt,
             libllvm_path: None,
             fused_split_bin: None,
+            thin_link_bin: None,
         };
 
         // 1. ProactiveRlibPrewarmer transfers pin only for split entries.
@@ -9580,6 +10277,10 @@ cat "$in" > "$out"
             Some(&link_publisher_dyn),
         )
         .expect("link-leader miss must unpack, locally split, and publish");
+        assert!(!outcome.stage_breakdown.is_empty());
+        assert!(outcome.stage_breakdown.len() <= 128);
+        assert!(outcome.stage_breakdown.is_ascii());
+        assert!(outcome.stage_breakdown.contains("spl=1"));
 
         {
             let published = link_publisher.published.lock().unwrap();
@@ -9596,6 +10297,39 @@ cat "$in" > "$out"
         );
         link_publisher.published.lock().unwrap().clear();
         assert_eq!(cache2.inner.lock().unwrap().entries[&key_link].pin_count, 0);
+    }
+
+    #[test]
+    fn proactive_prewarm_stage_breakdown_formats_counters_and_bounds_ascii() {
+        let stats = StageBreakdownStats::default();
+        stats.local_hits.store(4, Ordering::Relaxed);
+        stats.s3_split_hits.store(2, Ordering::Relaxed);
+        stats.local_splits.store(1, Ordering::Relaxed);
+        stats.fused_fallbacks.store(1, Ordering::Relaxed);
+        stats.inflight_waits.store(3, Ordering::Relaxed);
+        stats.inflight_wait_ms.store(75, Ordering::Relaxed);
+
+        let zero_only = stats.format_compact();
+        assert_eq!(zero_only, "hits=4,s3=2,spl=1,fb=1,wait=3/75ms");
+
+        stats.record_rlib_timing(
+            Path::new("/tmp/deps/libvery_long_crate_name_with_non_ascii_\u{2603}_suffix-1234567890.rlib"),
+            1234,
+            8,
+        );
+        let with_top = stats.format_compact();
+        assert!(with_top.len() <= 128);
+        assert!(with_top.is_ascii());
+        assert!(with_top.starts_with("hits=4,s3=2,spl=1,fb=1,wait=3/75ms,top="));
+        assert!(with_top.ends_with(":1234ms(w8)"));
+        let top_part = with_top
+            .split(",top=")
+            .nth(1)
+            .unwrap()
+            .split(':')
+            .next()
+            .unwrap();
+        assert!(top_part.len() <= 32);
     }
 
     #[test]
@@ -9708,6 +10442,7 @@ cat "$in" > "$out"
             opt_bin: fake_opt,
             libllvm_path: None,
             fused_split_bin: None,
+            thin_link_bin: None,
         };
 
         let bc = make_bitcode(b"pure-bitcode-reuse-e0-payload");
@@ -9832,6 +10567,7 @@ cat "$in" > "$out"
             opt_bin: fake_opt,
             libllvm_path: None,
             fused_split_bin: None,
+            thin_link_bin: None,
         });
 
         let bc = make_bitcode(b"pure-bitcode-coalesce-e1-onto-e0");
@@ -9995,6 +10731,7 @@ cat "$in" > "$out"
             opt_bin: fake_opt,
             libllvm_path: None,
             fused_split_bin: None,
+            thin_link_bin: None,
         };
 
         let rlib_src = tmp.path().join("libcanon_remote.rlib");
@@ -10188,6 +10925,7 @@ cat "$in" > "$out"
             opt_bin: fake_opt,
             libllvm_path: None,
             fused_split_bin: None,
+            thin_link_bin: None,
         };
 
         let embedded_bc = make_bitcode(b"embedded-llvmbc-section-over-16-bytes");
@@ -10500,16 +11238,17 @@ cat "$in" > "$out"
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn proactive_prewarm_worker_runs_at_nice_10_without_lowering_caller_thread() {
+    fn proactive_prewarm_worker_lowers_priority_without_affecting_caller_thread() {
         use std::sync::atomic::AtomicI32;
 
         #[derive(Debug)]
-        struct NiceRecordingPublisher {
+        struct PriorityRecordingPublisher {
             worker_nice: Arc<AtomicI32>,
+            worker_sched: Arc<AtomicI32>,
             done: Arc<(Mutex<bool>, std::sync::Condvar)>,
         }
 
-        impl RlibSplitPublisher for NiceRecordingPublisher {
+        impl RlibSplitPublisher for PriorityRecordingPublisher {
             fn publish_split(
                 &self,
                 _key: RlibUnpackCacheKey,
@@ -10518,7 +11257,9 @@ cat "$in" > "$out"
                 _pin: RlibUnpackPinGuard,
             ) {
                 let nice = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+                let sched = unsafe { libc::sched_getscheduler(0) };
                 self.worker_nice.store(nice, Ordering::Release);
+                self.worker_sched.store(sched, Ordering::Release);
                 let (lock, cvar) = &*self.done;
                 let mut finished = lock.lock().unwrap();
                 *finished = true;
@@ -10527,6 +11268,7 @@ cat "$in" > "$out"
         }
 
         let caller_nice = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+        let caller_sched = unsafe { libc::sched_getscheduler(0) };
 
         let tmp = tempfile::tempdir().unwrap();
         let cas_dir = tmp.path().join("cas");
@@ -10574,6 +11316,7 @@ cat "$in" > "$out"
             opt_bin: fake_opt,
             libllvm_path: None,
             fused_split_bin: None,
+            thin_link_bin: None,
         };
 
         let giant_src = tmp.path().join("libgiant_nice.rlib");
@@ -10589,9 +11332,11 @@ cat "$in" > "$out"
         };
 
         let worker_nice = Arc::new(AtomicI32::new(i32::MIN));
+        let worker_sched = Arc::new(AtomicI32::new(i32::MIN));
         let done = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
-        let publisher = Arc::new(NiceRecordingPublisher {
+        let publisher = Arc::new(PriorityRecordingPublisher {
             worker_nice: Arc::clone(&worker_nice),
+            worker_sched: Arc::clone(&worker_sched),
             done: Arc::clone(&done),
         });
 
@@ -10612,14 +11357,134 @@ cat "$in" > "$out"
         assert!(*finished.0, "prewarm publisher must complete within 10s");
 
         let recorded_worker_nice = worker_nice.load(Ordering::Acquire);
-        if caller_nice <= 10 {
-            assert_eq!(recorded_worker_nice, 10);
+        let recorded_worker_sched = worker_sched.load(Ordering::Acquire);
+        if can_restore_nice_zero() {
+            if caller_nice <= PROACTIVE_PREWARM_NICE {
+                assert_eq!(recorded_worker_nice, PROACTIVE_PREWARM_NICE);
+            } else {
+                assert!(recorded_worker_nice >= PROACTIVE_PREWARM_NICE);
+            }
         } else {
-            assert!(recorded_worker_nice >= 10);
+            assert_eq!(recorded_worker_sched, libc::SCHED_BATCH);
+            assert_eq!(recorded_worker_nice, caller_nice);
         }
         let caller_nice_after = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+        let caller_sched_after = unsafe { libc::sched_getscheduler(0) };
         assert_eq!(caller_nice_after, caller_nice);
+        assert_eq!(caller_sched_after, caller_sched);
 
         prewarmer.shutdown();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn in_flight_unpack_slot_foreground_wait_marks_boosted_and_tracks_child_pids() {
+        let creator_tid = current_linux_tid().expect("Linux thread must have positive TID");
+
+        // 1. Background slot records creator TID before exposure, tracks scoped thread & child
+        //    PID guards, and flips boosted = true on request_foreground_boost().
+        let bg_slot = InFlightUnpackSlot::new(true);
+        {
+            let st = bg_slot.priority.lock().unwrap();
+            assert!(st.is_background);
+            assert!(!st.boosted);
+            assert_eq!(st.active_ids, vec![creator_tid]);
+        }
+
+        let self_pid = std::process::id();
+        let self_pid_i32 = i32::try_from(self_pid).unwrap();
+        let pid_guard = bg_slot.register_child_pid(self_pid);
+        let scoped_tid = std::thread::scope(|s| {
+            s.spawn(|| {
+                let tid = current_linux_tid().unwrap();
+                let _tid_guard = bg_slot.register_current_thread();
+                let st = bg_slot.priority.lock().unwrap();
+                assert!(st.active_ids.contains(&creator_tid));
+                assert!(st.active_ids.contains(&self_pid_i32));
+                assert!(st.active_ids.contains(&tid));
+                assert!(!st.boosted);
+                tid
+            })
+            .join()
+            .unwrap()
+        });
+        {
+            let st = bg_slot.priority.lock().unwrap();
+            assert!(!st.active_ids.contains(&scoped_tid));
+            assert!(st.active_ids.contains(&self_pid_i32));
+        }
+
+        bg_slot.request_foreground_boost();
+        {
+            let st = bg_slot.priority.lock().unwrap();
+            assert!(st.boosted);
+            assert!(st.active_ids.contains(&creator_tid));
+            assert!(st.active_ids.contains(&self_pid_i32));
+        }
+
+        // Registering another child PID while already boosted triggers best-effort boost and
+        // cleanly unregisters on guard drop.
+        let pid_guard2 = bg_slot.register_child_pid(self_pid);
+        assert_eq!(
+            bg_slot
+                .priority
+                .lock()
+                .unwrap()
+                .active_ids
+                .iter()
+                .filter(|&&id| id == self_pid_i32)
+                .count(),
+            2
+        );
+        drop(pid_guard2);
+        drop(pid_guard);
+        assert_eq!(
+            bg_slot.priority.lock().unwrap().active_ids,
+            vec![creator_tid]
+        );
+
+        // 2. Foreground slot keeps active_ids empty and boosted == false even after
+        //    request_foreground_boost() and guard registrations.
+        let fg_slot = InFlightUnpackSlot::new(false);
+        {
+            let _tid_guard = fg_slot.register_current_thread();
+            let _pid_guard = fg_slot.register_child_pid(self_pid);
+            let st = fg_slot.priority.lock().unwrap();
+            assert!(!st.is_background);
+            assert!(!st.boosted);
+            assert!(st.active_ids.is_empty());
+        }
+        fg_slot.request_foreground_boost();
+        {
+            let st = fg_slot.priority.lock().unwrap();
+            assert!(!st.boosted);
+            assert!(st.active_ids.is_empty());
+        }
+
+        // 3. Verify an actual kernel priority/policy boost on a real background thread.
+        let (slot_tx, slot_rx) = std::sync::mpsc::channel();
+        let (boosted_tx, boosted_rx) = std::sync::mpsc::channel();
+        let bg_handle = std::thread::spawn(move || {
+            lower_prewarm_thread_priority();
+            let nice_before = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+            let sched_before = unsafe { libc::sched_getscheduler(0) };
+            let slot = Arc::new(InFlightUnpackSlot::new(true));
+            slot_tx.send(Arc::clone(&slot)).unwrap();
+            boosted_rx.recv().unwrap();
+            let nice_after = unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) };
+            let sched_after = unsafe { libc::sched_getscheduler(0) };
+            (nice_before, sched_before, nice_after, sched_after)
+        });
+        let live_slot = slot_rx.recv().unwrap();
+        live_slot.request_foreground_boost();
+        boosted_tx.send(()).unwrap();
+        let (nice_before, sched_before, nice_after, sched_after) = bg_handle.join().unwrap();
+        if can_restore_nice_zero() {
+            assert_eq!(nice_before, PROACTIVE_PREWARM_NICE);
+            assert_eq!(nice_after, 0);
+        } else {
+            assert_eq!(sched_before, libc::SCHED_BATCH);
+            assert_eq!(sched_after, libc::SCHED_OTHER);
+        }
     }
 }
