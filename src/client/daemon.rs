@@ -34324,6 +34324,8 @@ esac
         //    must serve stale snapshot within grace with retry_after cooldown, and NEVER serve stale
         //    on non-transport error (Unauthenticated).
         delay_ms.store(0, Ordering::SeqCst);
+        // The timeouts above marked the coordinator as offline, which would skip the probe.
+        state.record_coordinator_success(&coord_url);
         assert!(
             state
                 .resolve_cluster_host_snapshot_with_timeout(&coord_url, Duration::from_secs(2))
@@ -34358,6 +34360,7 @@ esac
             let snap = guard.get_mut(&coord_url).unwrap();
             snap.retry_after = None;
         }
+        state.record_coordinator_success(&coord_url);
         fail_unauthenticated.store(true, Ordering::SeqCst);
         let after_unauth = state
             .resolve_cluster_host_snapshot_with_timeout(&coord_url, Duration::from_secs(2))
