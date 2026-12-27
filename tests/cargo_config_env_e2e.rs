@@ -142,6 +142,8 @@ printf 'SHARDC_REAL_RUSTDOC=%s\\n' \"${{SHARDC_REAL_RUSTDOC:-}}\"\n",
             .env("XDG_CONFIG_HOME", &self.xdg_config_home)
             .env("XDG_CACHE_HOME", &self.xdg_cache_home)
             .env("XDG_RUNTIME_DIR", &self.xdg_runtime_dir)
+            // There's no coordinator here, and the client would run plain cargo without it.
+            .env("SHARDC_TEST_SKIP_STARTUP_OFFLINE_CHECK", "1")
             .arg("--config")
             .arg(&self.cfg_path)
             .args(args);

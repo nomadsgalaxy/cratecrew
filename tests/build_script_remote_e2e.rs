@@ -741,6 +741,13 @@ fn main() {
         "PurgeTenantCache must invalidate Tenant A private entry and force re-execution"
     );
 
+    // An open cache remembers the epoch it read, so look at the file again.
+    let lac_a = LocalActionCache::open(
+        &ta.config.client_local_ac_path(),
+        1024,
+        64 * 1024 * 1024,
+    )
+    .unwrap();
     let epoch_after = lac_a
         .get_scope_meta(&coord.coord_url, &ta.tenant_scope)
         .unwrap()
