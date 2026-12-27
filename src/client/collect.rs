@@ -16,6 +16,10 @@ use crate::client::sysroot::{
 };
 use crate::proto::{InputFile, InputKind};
 
+/// Cap on the inputs of a crate that is only looked up in the cache. They are hashed but never sent, so this only
+/// keeps a package that sits next to a huge data folder from being read in full.
+pub(crate) const MAX_LOOKUP_INPUT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CollectOptions {
     pub use_tree_bundles: bool,
@@ -4378,6 +4382,72 @@ const COLLIDE_MEMBER: &str = include_str!("../../../../src/cmd/inside.txt");
             1024 * 1024,
         );
         assert_eq!(found_capped.len(), crate::action_key::MAX_WS_EXTRA_FILES);
+    }
+
+    #[tokio::test]
+    async fn out_dir_over_the_worker_budget_still_gets_a_stable_fingerprint() {
+        const BUDGET: u64 = crate::config::DEFAULT_CLIENT_MAX_SOURCE_BYTES;
+        let tmp = TempDir::new().unwrap();
+        // Nothing listens here, so the files are hashed in this process, in the same small chunks.
+        let daemon = DaemonClient::for_socket(tmp.path().join("no-daemon.sock"));
+
+        let collect = |checkout: &'static str, last_byte: u8, max_bytes: u64| {
+            let root = tmp.path().join(checkout);
+            let daemon = &daemon;
+            async move {
+                let (pkg, out_dir) = (root.join("pkg"), root.join("target/build/big/out"));
+                let deps = root.join("target/debug/deps");
+                for dir in [&pkg.join("src"), &out_dir, &deps] {
+                    fs::create_dir_all(dir).unwrap();
+                }
+                fs::write(pkg.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+                fs::write(out_dir.join("small.rs"), "pub const N: u8 = 1;\n").unwrap();
+                // A sparse file, so the test doesn't write 128 MiB.
+                let mut table = fs::File::create(out_dir.join("table.bin")).unwrap();
+                std::io::Seek::seek(&mut table, std::io::SeekFrom::Start(BUDGET)).unwrap();
+                std::io::Write::write_all(&mut table, &[last_byte]).unwrap();
+
+                let mut args: Vec<String> = ["--crate-name", "big", "--crate-type", "rlib", "--out-dir"]
+                    .map(str::to_string)
+                    .to_vec();
+                args.extend([deps.to_string_lossy().into_owned(), "src/lib.rs".to_string()]);
+                let Classification::RemoteEligible(classified) = classify_rustc_args(
+                    &args,
+                    &pkg,
+                    Some(&pkg),
+                    Some(&out_dir),
+                    Some(&root.join("target")),
+                    &[],
+                ) else {
+                    panic!("expected RemoteEligible");
+                };
+                try_collect_cargo_inputs_with_daemon_options(
+                    &classified,
+                    &empty_resolved_deps(),
+                    Some(&pkg),
+                    Some(&out_dir),
+                    max_bytes,
+                    daemon,
+                    CollectOptions::default(),
+                )
+                .await
+                .map(|c| {
+                    assert!(c.blob_bytes.is_empty(), "file contents are kept in memory");
+                    c.input_manifest
+                })
+            }
+        };
+
+        assert_eq!(
+            collect("first", 1, BUDGET).await.unwrap_err(),
+            InputCollectionError::OutDirBudgetExceeded
+        );
+        let first = collect("first", 1, MAX_LOOKUP_INPUT_BYTES).await.unwrap();
+        assert!(first.iter().any(|f| f.canonical_path == "out/table.bin"));
+        let second = collect("second", 1, MAX_LOOKUP_INPUT_BYTES).await.unwrap();
+        assert_eq!(first, second, "another checkout has the same fingerprint");
+        let changed = collect("second", 2, MAX_LOOKUP_INPUT_BYTES).await.unwrap();
+        assert_ne!(first, changed, "the last byte counts too");
     }
 
     #[test]

@@ -29,7 +29,8 @@ use crate::client::classify::{
     rewrite_target_cpu_native_args, strip_incremental_codegen_args, take_eq_or_next,
 };
 use crate::client::collect::{
-    ClippyConfigSource, CollectOptions, WorkspaceExtraFile, WorkspaceRootManifest,
+    ClippyConfigSource, CollectOptions, InputCollectionError, MAX_LOOKUP_INPUT_BYTES,
+    WorkspaceExtraFile, WorkspaceRootManifest,
     append_in_target_native_so_stubs_daemon, attach_ws_extra_entries, attach_ws_manifest_entry,
     detect_is_workspace_crate, discover_clippy_config, discover_workspace_extra_files,
     discover_workspace_root_manifest, remove_ws_extra_entries,
@@ -4862,8 +4863,15 @@ async fn run_wrap_traced(
     );
 
     if let Some(dc) = daemon {
-        let lookup_only = cache_excluded.then(|| dc.clone().cache_only());
-        let dc = lookup_only.as_ref().unwrap_or(dc);
+        let lookup_only = dc.clone().cache_only();
+        // Set for a crate that is looked up in the cache and compiled here on a miss, never on a worker.
+        let mut cached_local = cache_excluded.then_some(EXCLUDED_CRATE);
+        let local_outcome = if cache_excluded {
+            "local_only"
+        } else {
+            "local_fallback"
+        };
+        let mut max_input_bytes = config.client.max_source_bytes;
         enum AttemptOutcome {
             Completed {
                 output: WrapOutput,
@@ -4899,24 +4907,57 @@ async fn run_wrap_traced(
         );
 
         for bundle_attempt in 0..2 {
-            let use_bundles_this_attempt = daemon_caps
+            let mut use_bundles_this_attempt = daemon_caps
                 .as_ref()
                 .is_none_or(|c| c.has_tree_bundle_worker)
                 && bundle_attempt == 0;
             let collect_started = trace.is_some().then(Instant::now);
-            let collected_res = try_collect_cargo_inputs_with_daemon_options(
-                &classified,
-                &resolved_deps,
-                manifest_dir,
-                out_dir_env,
-                config.client.max_source_bytes,
-                dc,
-                CollectOptions {
-                    use_tree_bundles: use_bundles_this_attempt,
-                    out_dir_hygiene: config.client.out_dir_hygiene,
-                },
-            )
-            .await;
+            let collect = |max_input_bytes, use_tree_bundles| {
+                try_collect_cargo_inputs_with_daemon_options(
+                    &classified,
+                    &resolved_deps,
+                    manifest_dir,
+                    out_dir_env,
+                    max_input_bytes,
+                    dc,
+                    CollectOptions {
+                        use_tree_bundles,
+                        out_dir_hygiene: config.client.out_dir_hygiene,
+                    },
+                )
+            };
+            let mut collected_res = collect(max_input_bytes, use_bundles_this_attempt).await;
+            // The budget is for what a worker gets sent. The cache key only needs digests, and the daemon hashes
+            // single files in small chunks, where a tree bundle would be in memory as a whole.
+            if let Err(
+                err @ (InputCollectionError::SrcBudgetExceeded
+                | InputCollectionError::OutDirBudgetExceeded),
+            ) = &collected_res
+                && (cache_excluded
+                    || (config.client.cache_excluded_crates
+                        && !config.client.no_cache
+                        && !is_clippy
+                        && !is_test_crate
+                        && !is_remote_link
+                        && !classified.is_proc_macro_crate
+                        && !preserve_manifest_env_paths
+                        && !preserve_out_dir_env_path
+                        && classified.external_native_search_dirs.is_empty()
+                        && classified.external_framework_search_dirs.is_empty()))
+            {
+                let over_budget = err.fallback_reason();
+                collected_res = collect(MAX_LOOKUP_INPUT_BYTES, false).await;
+                if collected_res.is_ok() {
+                    cached_local.get_or_insert(over_budget);
+                    max_input_bytes = MAX_LOOKUP_INPUT_BYTES;
+                    use_bundles_this_attempt = false;
+                }
+            }
+            let dc = if cached_local.is_some() {
+                &lookup_only
+            } else {
+                dc
+            };
             if let (Some(t), Some(started)) = (trace.as_mut(), collect_started) {
                 t.add_collect_ms(started.elapsed().as_millis() as u64);
             }
@@ -5068,8 +5109,7 @@ async fn run_wrap_traced(
                         discover_workspace_root_manifest(mdir, cwd, config.client.max_source_bytes)
                     })
                     .as_ref()
-                && collected.source_bytes.saturating_add(wm.bytes.len() as u64)
-                    <= config.client.max_source_bytes
+                && collected.source_bytes.saturating_add(wm.bytes.len() as u64) <= max_input_bytes
             {
                 collected
                     .blob_paths
@@ -5100,10 +5140,7 @@ async fn run_wrap_traced(
                         config.client.max_source_bytes,
                     )
                 });
-                let mut remaining_budget = config
-                    .client
-                    .max_source_bytes
-                    .saturating_sub(collected.source_bytes);
+                let mut remaining_budget = max_input_bytes.saturating_sub(collected.source_bytes);
                 let mut selected_count = 0usize;
                 let mut added_bytes = 0u64;
                 for f in cached.iter() {
@@ -5255,7 +5292,7 @@ async fn run_wrap_traced(
                 let mut stream_closed = false;
 
                 let allow_speculative_hedge = !is_remote_link
-                    && !cache_excluded
+                    && cached_local.is_none()
                     && !is_shadow_tainted
                     && pipelined_emitted.is_none()
                     && !resolved_deps.has_stub_inputs()
@@ -6528,7 +6565,7 @@ async fn run_wrap_traced(
                     if let Some(notice) = user_notice {
                         eprintln!("shardc: {notice}");
                     }
-                    if cache_excluded
+                    if let Some(local_reason) = cached_local
                         && reason.as_deref() == Some(crate::client::daemon::ACTION_CACHE_MISS)
                         && !is_shadow_tainted
                         && !resolved_deps.has_rebuilt_inputs
@@ -6565,12 +6602,12 @@ async fn run_wrap_traced(
                             false,
                             None,
                             Some(StderrCapture::Everything(&mut compile)),
-                            Some(EXCLUDED_CRATE),
+                            Some(local_reason),
                             host_build_recipe.as_ref(),
                             None,
                         )
                         .await?;
-                        let mut trace_reason = EXCLUDED_CRATE.to_string();
+                        let mut trace_reason = local_reason.to_string();
                         if output.exit_code == 0 {
                             let stored = async {
                                 let inputs = list_request_inputs(
@@ -6580,6 +6617,7 @@ async fn run_wrap_traced(
                                     manifest_dir,
                                     out_dir_env,
                                     config,
+                                    max_input_bytes,
                                     dc,
                                     use_bundles_this_attempt,
                                 )
@@ -6607,7 +6645,7 @@ async fn run_wrap_traced(
                                 Ok(()) => tracing::info!(crate_name, "stored the local compile"),
                                 Err(why) => {
                                     tracing::info!(crate_name, %why, "did not store the local compile");
-                                    trace_reason = format!("{EXCLUDED_CRATE}, not stored: {why}");
+                                    trace_reason = format!("{local_reason}, not stored: {why}");
                                     if let excluded_cache::Refused::EnvNotInKey(key) = why
                                         && config.client.auto_env_discovery
                                     {
@@ -6625,7 +6663,7 @@ async fn run_wrap_traced(
                         }
                         if let Some(t) = trace.as_mut() {
                             t.add_local_exec_ms(compile.compile_ms);
-                            t.set_outcome("local_only", Some(trace_reason));
+                            t.set_outcome(local_outcome, Some(trace_reason));
                             if output.exit_code != 0 {
                                 let mut diagnostics: Vec<u8> = compile
                                     .stderr
@@ -6667,15 +6705,15 @@ async fn run_wrap_traced(
         {
             t.set_fallback(reason);
         }
-        if cache_excluded && let Some(t) = trace.as_mut() {
+        if let (Some(local_reason), Some(t)) = (cached_local, trace.as_mut()) {
             let why = if allow_linux_unpacked {
                 "its split debug info has the path of the target folder"
             } else {
                 fallback_reason.as_deref().unwrap_or("no lookup")
             };
             t.set_outcome(
-                "local_only",
-                Some(format!("{EXCLUDED_CRATE}, not stored: {why}")),
+                local_outcome,
+                Some(format!("{local_reason}, not stored: {why}")),
             );
         }
         let suppress_metadata_artifact_line = stream_stdio && final_pipelined_emitted.is_some();
@@ -8572,6 +8610,7 @@ async fn list_request_inputs(
     manifest_dir: Option<&Path>,
     out_dir_env: Option<&Path>,
     config: &Config,
+    max_input_bytes: u64,
     daemon: &DaemonClient,
     used_tree_bundles: bool,
 ) -> anyhow::Result<HashMap<String, String>> {
@@ -8587,7 +8626,7 @@ async fn list_request_inputs(
             resolved_deps,
             manifest_dir,
             out_dir_env,
-            config.client.max_source_bytes,
+            max_input_bytes,
             daemon,
             CollectOptions {
                 use_tree_bundles,

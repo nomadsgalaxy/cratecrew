@@ -265,6 +265,7 @@ A crate in `exclude_crates` never runs on a worker, and by default its result is
 - This is for libraries. Tests, binaries and proc macros in `exclude_crates` compile locally every time, as before.
 - The coordinator needs a version that knows this setting. An older one can still answer lookups, but it doesn't take the upload. To keep clients from uploading, set `allow_client_action_cache_writes = false` under `[coordinator]`.
 - A result isn't uploaded when it contains a path from your checkout, for example from a public constant made with `env!("CARGO_MANIFEST_DIR")`. It also isn't uploaded when the crate reads a file or an environment variable that the cache key doesn't cover. Your local compile is kept either way, and `RUST_LOG=info` shows the reason.
+- It also covers libraries outside `exclude_crates` whose sources and `OUT_DIR` together are over `max_source_bytes`. They're too big to send to a worker, so they compile on your machine, and the result is shared the same way. Above 4 GiB they aren't cached.
 - On Linux, set `split_debuginfo = "off"` for builds with debug info. The split files contain the path of your target folder, so those results aren't uploaded.
 - Don't turn it on for a crate with a macro that reads something Cargo isn't told about, such as a database or the network. cratecrew can't see that input, so you could get an outdated result.
 
