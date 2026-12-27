@@ -18,7 +18,7 @@ pub const DEFAULT_THIN_TARGET_MAX_EXTERNAL_STATIC_BYTES: u64 = 64 * 1024 * 1024;
 pub const DEFAULT_CLIENT_CAS_POOL_SIZE: usize = 4;
 pub const DEFAULT_CLIENT_MAX_SOURCE_BYTES: u64 = 128 * 1024 * 1024;
 pub const DEFAULT_CLIENT_LOCAL_CAS_MAX_BYTES: u64 = 10 * 1024 * 1024 * 1024; // 10 GiB
-pub const DEFAULT_MAX_CACHED_BINARY_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+pub const DEFAULT_MAX_CACHED_BINARY_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 pub const DEFAULT_MAX_CACHED_BINARIES_PER_TARGET: u64 = 3;
 pub const DEFAULT_MAX_CACHED_C_OBJECT_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_C_OBJECT_STDIO_BYTES: usize = 64 * 1024;
@@ -84,6 +84,11 @@ pub const MIN_WORKER_DRAIN_TIMEOUT_SECS: u64 = 1;
 pub const MAX_WORKER_DRAIN_TIMEOUT_SECS: u64 = 3600;
 pub const DEFAULT_WORKER_DELTA_BASE_CACHE_MAX_BYTES: u64 = 8 * 1024 * 1024 * 1024; // 8 GiB
 pub const MIN_WORKER_DELTA_BASE_CACHE_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB
+pub const DEFAULT_FAST_RMETA_MIN_SOURCE_BYTES: u64 = 16 * 1024;
+pub const ENV_SHARDC_FAST_RMETA_BUNDLE_DIR: &str = "SHARDC_FAST_RMETA_BUNDLE_DIR";
+pub const ENV_SHARDC_FAST_RMETA_BUNDLE_S3_URI: &str = "SHARDC_FAST_RMETA_BUNDLE_S3_URI";
+pub const ENV_SHARDC_FAST_RMETA_BUNDLE_SHA256: &str = "SHARDC_FAST_RMETA_BUNDLE_SHA256";
+pub const ENV_SHARDC_FAST_RMETA_MIN_SOURCE_BYTES: &str = "SHARDC_FAST_RMETA_MIN_SOURCE_BYTES";
 pub const DEFAULT_MAX_AUTO_INSTALLED_TOOLCHAINS: usize = 12;
 pub const DEFAULT_VM_MAX_VCPUS: u32 = 32;
 pub const MAX_FIRECRACKER_VCPUS: u32 = 32;
@@ -452,6 +457,7 @@ pub struct ClientConfig {
     pub cache_build_scripts: bool,
     /// Look `exclude_crates` up in the action cache, and upload the ones compiled here on a miss.
     pub cache_excluded_crates: bool,
+    pub speculative_build_scripts: bool,
     pub transparent_thinlto: bool,
     pub thinlto_scope: ThinLtoScope,
     pub thinlto_crates: Vec<String>,
@@ -514,6 +520,7 @@ impl Default for ClientConfig {
             thin_binaries: ThinBinariesMode::default(),
             cache_build_scripts: true,
             cache_excluded_crates: false,
+            speculative_build_scripts: true,
             transparent_thinlto: true,
             thinlto_scope: ThinLtoScope::default(),
             thinlto_crates: Vec::new(),
@@ -884,6 +891,10 @@ pub struct WorkerConfig {
     /// Optional explicit byte cap for `<cas_root>/delta_bases/` (0 or < 16 MiB disables).
     /// When `None`, resolves to `min(8 GiB, cas_max_bytes / 2)`.
     pub delta_base_cache_max_bytes: Option<u64>,
+    pub fast_rmeta_bundle_dir: Option<PathBuf>,
+    pub fast_rmeta_bundle_s3_uri: Option<String>,
+    pub fast_rmeta_bundle_s3_sha256: Option<String>,
+    pub fast_rmeta_min_source_bytes: u64,
 }
 
 impl Default for WorkerConfig {
@@ -948,6 +959,10 @@ impl Default for WorkerConfig {
             drain_timeout_secs: DEFAULT_WORKER_DRAIN_TIMEOUT_SECS,
             imds_spot_monitor: false,
             delta_base_cache_max_bytes: None,
+            fast_rmeta_bundle_dir: None,
+            fast_rmeta_bundle_s3_uri: None,
+            fast_rmeta_bundle_s3_sha256: None,
+            fast_rmeta_min_source_bytes: DEFAULT_FAST_RMETA_MIN_SOURCE_BYTES,
         }
     }
 }
@@ -1194,6 +1209,19 @@ impl Config {
                 &val,
             )?;
         }
+        if let Some(val) = env(ENV_SHARDC_FAST_RMETA_BUNDLE_DIR).filter(|s| !s.is_empty()) {
+            config.worker.fast_rmeta_bundle_dir = Some(PathBuf::from(val));
+        }
+        if let Some(val) = env(ENV_SHARDC_FAST_RMETA_BUNDLE_S3_URI).filter(|s| !s.is_empty()) {
+            config.worker.fast_rmeta_bundle_s3_uri = Some(val);
+        }
+        if let Some(val) = env(ENV_SHARDC_FAST_RMETA_BUNDLE_SHA256).filter(|s| !s.is_empty()) {
+            config.worker.fast_rmeta_bundle_s3_sha256 = Some(val);
+        }
+        if let Some(val) = env(ENV_SHARDC_FAST_RMETA_MIN_SOURCE_BYTES) {
+            config.worker.fast_rmeta_min_source_bytes =
+                parse_env_int::<u64>(ENV_SHARDC_FAST_RMETA_MIN_SOURCE_BYTES, &val)?;
+        }
         if let Some(val) = env("SHARDC_CGU_SHARDING") {
             config.client.cgu_sharding = parse_env_bool("SHARDC_CGU_SHARDING", &val)?;
         }
@@ -1319,6 +1347,10 @@ impl Config {
             && parse_env_bool("SHARDC_DISABLE_BUILD_SCRIPT_CACHE", &val)?
         {
             config.client.cache_build_scripts = false;
+        }
+        if let Some(val) = env("SHARDC_SPECULATIVE_BUILD_SCRIPTS") {
+            config.client.speculative_build_scripts =
+                parse_env_bool("SHARDC_SPECULATIVE_BUILD_SCRIPTS", &val)?;
         }
         if let Some(val) = env("SHARDC_TRANSPARENT_THINLTO") {
             config.client.transparent_thinlto =
@@ -3983,7 +4015,7 @@ cas_listen = "0.0.0.0:9900"
         assert!(default_cfg.client.cache_linked_binaries);
         assert_eq!(
             default_cfg.coordinator.max_cached_binary_bytes,
-            4 * 1024 * 1024 * 1024
+            8 * 1024 * 1024 * 1024
         );
         assert_eq!(
             default_cfg.coordinator.max_cached_binary_bytes,
@@ -7701,6 +7733,136 @@ thinlto_crates = ["arrow-arith", "databend_common", "arrow_arith", " "]
         assert!(
             err.to_string().contains("SHARDC_SPLIT_DEBUGINFO"),
             "expected error to mention SHARDC_SPLIT_DEBUGINFO, got: {err}"
+        );
+    }
+
+    #[test]
+    fn speculative_build_scripts_defaults_true_and_honors_env_override() {
+        let default_cfg = Config::load_with_env(None, &|_| None).unwrap();
+        assert!(default_cfg.client.speculative_build_scripts);
+
+        let disabled_env = Config::load_with_env(None, &|k| match k {
+            "SHARDC_SPECULATIVE_BUILD_SCRIPTS" => Some("0".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(!disabled_env.client.speculative_build_scripts);
+
+        let mut toml_file = tempfile::NamedTempFile::new().unwrap();
+        writeln!(toml_file, "[client]\nspeculative_build_scripts = false\n").unwrap();
+        let toml_disabled = Config::load_with_env(Some(toml_file.path()), &|_| None).unwrap();
+        assert!(!toml_disabled.client.speculative_build_scripts);
+
+        let env_enabled = Config::load_with_env(Some(toml_file.path()), &|k| match k {
+            "SHARDC_SPECULATIVE_BUILD_SCRIPTS" => Some("true".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert!(env_enabled.client.speculative_build_scripts);
+
+        let err = Config::load_with_env(None, &|k| match k {
+            "SHARDC_SPECULATIVE_BUILD_SCRIPTS" => Some("notabool".to_string()),
+            _ => None,
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("SHARDC_SPECULATIVE_BUILD_SCRIPTS"),
+            "expected error to mention SHARDC_SPECULATIVE_BUILD_SCRIPTS, got: {err}"
+        );
+    }
+
+    #[test]
+    fn worker_fast_rmeta_config_defaults_toml_and_env_overrides() {
+        let default_cfg = Config::load_with_env_options(None, true, &|_| None).unwrap();
+        assert_eq!(default_cfg.worker.fast_rmeta_bundle_dir, None);
+        assert_eq!(default_cfg.worker.fast_rmeta_bundle_s3_uri, None);
+        assert_eq!(default_cfg.worker.fast_rmeta_bundle_s3_sha256, None);
+        assert_eq!(
+            default_cfg.worker.fast_rmeta_min_source_bytes,
+            16_384
+        );
+
+        let mut toml_file = tempfile::NamedTempFile::new().unwrap();
+        writeln!(
+            toml_file,
+            "[worker]\n\
+             fast_rmeta_bundle_dir = \"/opt/fast-rmeta\"\n\
+             fast_rmeta_bundle_s3_uri = \"s3://bucket/worker-releases/bundle.tar.zst\"\n\
+             fast_rmeta_bundle_s3_sha256 = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n\
+             fast_rmeta_min_source_bytes = 524288\n"
+        )
+        .unwrap();
+        let toml_cfg = Config::load_with_env(Some(toml_file.path()), &|_| None).unwrap();
+        assert_eq!(
+            toml_cfg.worker.fast_rmeta_bundle_dir,
+            Some(PathBuf::from("/opt/fast-rmeta"))
+        );
+        assert_eq!(
+            toml_cfg.worker.fast_rmeta_bundle_s3_uri.as_deref(),
+            Some("s3://bucket/worker-releases/bundle.tar.zst")
+        );
+        assert_eq!(
+            toml_cfg.worker.fast_rmeta_bundle_s3_sha256.as_deref(),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+        assert_eq!(toml_cfg.worker.fast_rmeta_min_source_bytes, 524_288);
+
+        let empty_ignored = Config::load_with_env(Some(toml_file.path()), &|k| match k {
+            ENV_SHARDC_FAST_RMETA_BUNDLE_DIR => Some(String::new()),
+            ENV_SHARDC_FAST_RMETA_BUNDLE_S3_URI => Some(String::new()),
+            ENV_SHARDC_FAST_RMETA_BUNDLE_SHA256 => Some(String::new()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(
+            empty_ignored.worker.fast_rmeta_bundle_dir,
+            Some(PathBuf::from("/opt/fast-rmeta"))
+        );
+        assert_eq!(
+            empty_ignored.worker.fast_rmeta_bundle_s3_uri.as_deref(),
+            Some("s3://bucket/worker-releases/bundle.tar.zst")
+        );
+        assert_eq!(
+            empty_ignored.worker.fast_rmeta_bundle_s3_sha256.as_deref(),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+
+        let env_override = Config::load_with_env(Some(toml_file.path()), &|k| match k {
+            ENV_SHARDC_FAST_RMETA_BUNDLE_DIR => Some("/var/lib/fast-rmeta".to_string()),
+            ENV_SHARDC_FAST_RMETA_BUNDLE_S3_URI => {
+                Some("s3://other-bucket/worker-releases/new.tar.zst".to_string())
+            }
+            ENV_SHARDC_FAST_RMETA_BUNDLE_SHA256 => {
+                Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string())
+            }
+            ENV_SHARDC_FAST_RMETA_MIN_SOURCE_BYTES => Some("1048576".to_string()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(
+            env_override.worker.fast_rmeta_bundle_dir,
+            Some(PathBuf::from("/var/lib/fast-rmeta"))
+        );
+        assert_eq!(
+            env_override.worker.fast_rmeta_bundle_s3_uri.as_deref(),
+            Some("s3://other-bucket/worker-releases/new.tar.zst")
+        );
+        assert_eq!(
+            env_override.worker.fast_rmeta_bundle_s3_sha256.as_deref(),
+            Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+        );
+        assert_eq!(env_override.worker.fast_rmeta_min_source_bytes, 1_048_576);
+
+        let err = Config::load_with_env_options(None, true, &|k| match k {
+            ENV_SHARDC_FAST_RMETA_MIN_SOURCE_BYTES => Some("not-a-number".to_string()),
+            _ => None,
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains(ENV_SHARDC_FAST_RMETA_MIN_SOURCE_BYTES),
+            "expected error to mention {ENV_SHARDC_FAST_RMETA_MIN_SOURCE_BYTES}, got: {err}"
         );
     }
 }

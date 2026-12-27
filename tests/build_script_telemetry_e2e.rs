@@ -216,6 +216,7 @@ fn stub_meta(
     host_profile_dir: &Path,
 ) -> BuildScriptStubMetadata {
     BuildScriptStubMetadata {
+        barrier_only: false,
         real_sibling_filename: format!("build_script_build-{crate_name}.shardc-real"),
         original_real_abs_path: format!(
             "/tmp/target/debug/build/{crate_name}/build_script_build.shardc-real"
@@ -374,6 +375,7 @@ fn main() {
         daemon_socket_parent_dir: daemon.sock_path.parent().map(Path::to_path_buf),
         outer_path_entries: Vec::new(),
         allow_tier2: false,
+        allow_failed_git_probe: false,
         private_jobserver_tokens: None,
     };
 

@@ -19,7 +19,7 @@ pub const MAX_DTLTO_DWO_FILE_NAME_BYTES: usize = 4_096;
 pub const DTLTO_DWO_CACHE_KEY_TAG: &[u8] = b"dwo-file-name-v1\0";
 pub const DTLTO_CANONICAL_INDEX_CACHE_KEY_TAG: &[u8] = b"shardc.dtlto.canonical_index.v1\0";
 pub const RLIB_SPLIT_CACHE_KEY_DOMAIN: &[u8] = b"shardc-rlib-split-v1\0";
-pub const RLIB_SPLIT_MANIFEST_SCHEMA_VERSION: u32 = 7;
+pub const RLIB_SPLIT_MANIFEST_SCHEMA_VERSION: u32 = 11;
 pub const RLIB_SPLIT_MIN_MEMBER_BYTES: u64 = 10 * 1024 * 1024; // 10 MiB
 pub const RLIB_SPLIT_MEDIUM_MEMBER_BYTES: u64 = 20 * 1024 * 1024; // 20 MiB
 pub const RLIB_SPLIT_LARGE_MEMBER_BYTES: u64 = 40 * 1024 * 1024; // 40 MiB
@@ -30,6 +30,7 @@ pub const RLIB_SPLIT_WAYS_MEDIUM: usize = 4;
 pub const RLIB_SPLIT_WAYS_DEFAULT: usize = 8;
 pub const RLIB_SPLIT_WAYS_XLARGE: usize = 16;
 pub const RLIB_SPLIT_WAYS_MEGA: usize = 32;
+pub const RLIB_SPLIT_MAX_TOTAL_SLICES: usize = 2_048;
 pub const RLIB_SPLIT_MAX_SLICE_BYTES: u64 = 1024 * 1024 * 1024; // 1 GiB
 pub const RLIB_SPLIT_MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024 * 1024; // 16 GiB
 
@@ -562,11 +563,13 @@ pub fn compute_dtlto_object_cache_key(
         feed_len_prefixed_str(&mut h, &job.canonical_index_digest);
     }
 
-    let sorted_imports: BTreeSet<(&str, &str)> = job
+    let mut sorted_imports: Vec<(&str, &str)> = job
         .imports
         .iter()
         .map(|imp| (imp.name.as_str(), imp.digest.as_str()))
         .collect();
+    sorted_imports.sort_unstable();
+    sorted_imports.dedup();
     h.update(&(sorted_imports.len() as u64).to_le_bytes());
     for (name, imp_digest) in sorted_imports {
         feed_len_prefixed_str(&mut h, name);
@@ -696,10 +699,9 @@ pub fn validate_rlib_split_manifest(
         total_slices = total_slices
             .checked_add(member.slices.len())
             .ok_or_else(|| "rlib split manifest total slice count overflow".to_string())?;
-        if total_slices > crate::proto::MAX_PRESIGNED_RPC_ITEMS {
+        if total_slices > RLIB_SPLIT_MAX_TOTAL_SLICES {
             return Err(format!(
-                "rlib split manifest total slice count ({total_slices}) exceeds max ({})",
-                crate::proto::MAX_PRESIGNED_RPC_ITEMS
+                "rlib split manifest total slice count ({total_slices}) exceeds max ({RLIB_SPLIT_MAX_TOTAL_SLICES})"
             ));
         }
 
@@ -1031,6 +1033,65 @@ mod tests {
         )
         .unwrap();
         assert_eq!(k_base, k_reordered);
+
+        // Both adjacent and non-adjacent duplicate (name, digest) imports must match deduplicated imports.
+        let mut adj_dup_job = base_job.clone();
+        adj_dup_job.imports = vec![
+            ThinLtoImportInput {
+                name: "imp_a.bc".to_string(),
+                digest: digest('c'),
+            },
+            ThinLtoImportInput {
+                name: "imp_a.bc".to_string(),
+                digest: digest('c'),
+            },
+            ThinLtoImportInput {
+                name: "imp_b.bc".to_string(),
+                digest: digest('d'),
+            },
+            ThinLtoImportInput {
+                name: "imp_b.bc".to_string(),
+                digest: digest('d'),
+            },
+        ];
+        let k_adj_dup = compute_dtlto_object_cache_key(
+            "acme",
+            22,
+            "x86_64-unknown-linux-gnu",
+            &args,
+            &adj_dup_job,
+        )
+        .unwrap();
+        assert_eq!(k_base, k_adj_dup);
+
+        let mut non_adj_dup_job = base_job.clone();
+        non_adj_dup_job.imports = vec![
+            ThinLtoImportInput {
+                name: "imp_b.bc".to_string(),
+                digest: digest('d'),
+            },
+            ThinLtoImportInput {
+                name: "imp_a.bc".to_string(),
+                digest: digest('c'),
+            },
+            ThinLtoImportInput {
+                name: "imp_b.bc".to_string(),
+                digest: digest('d'),
+            },
+            ThinLtoImportInput {
+                name: "imp_a.bc".to_string(),
+                digest: digest('c'),
+            },
+        ];
+        let k_non_adj_dup = compute_dtlto_object_cache_key(
+            "acme",
+            22,
+            "x86_64-unknown-linux-gnu",
+            &args,
+            &non_adj_dup_job,
+        )
+        .unwrap();
+        assert_eq!(k_base, k_non_adj_dup);
 
         // Tenant isolation: different namespace -> different key; empty/"public" rejected.
         assert!(
@@ -1917,6 +1978,8 @@ mod tests {
         assert!(compute_rlib_split_cache_key("acme", &rlib_d, true, 22, true, 4).is_err());
         assert!(compute_rlib_split_cache_key("acme", &rlib_d, true, 22, true, 5).is_err());
         assert!(compute_rlib_split_cache_key("acme", &rlib_d, true, 22, true, 6).is_err());
+        assert!(compute_rlib_split_cache_key("acme", &rlib_d, true, 22, true, 7).is_err());
+        assert!(compute_rlib_split_cache_key("acme", &rlib_d, true, 22, true, 8).is_err());
         assert!(
             compute_rlib_split_cache_key(
                 "acme",
@@ -2014,6 +2077,12 @@ mod tests {
         );
         assert!(
             validate_rlib_split_manifest(&RlibSplitManifestProto {
+                members: vec![make_member(0, 200 * 1024 * 1024, 32, 1024)],
+            })
+            .is_err()
+        );
+        assert!(
+            validate_rlib_split_manifest(&RlibSplitManifestProto {
                 members: vec![make_member(0, RLIB_SPLIT_LARGE_MEMBER_BYTES, 4, 1024)],
             })
             .is_err()
@@ -2057,20 +2126,48 @@ mod tests {
         conflicting_dup.members[0].slices[1].raw_size = 2048;
         assert!(validate_rlib_split_manifest(&conflicting_dup).is_err());
 
-        // Rejects total slices > 256 (33 * 8 = 264 > 256; 32 * 8 = 256 passes).
-        let ok_256 = RlibSplitManifestProto {
-            members: (0..32u32)
-                .map(|idx| make_member(idx, RLIB_SPLIT_LARGE_MEMBER_BYTES, 8, 1024))
+        // Accepts > 256 slices up to RLIB_SPLIT_MAX_TOTAL_SLICES (64 * 32 = 2048 passes) and rejects 2050 > 2048.
+        let ok_2048 = RlibSplitManifestProto {
+            members: (0..64u32)
+                .map(|idx| {
+                    make_member(
+                        idx,
+                        RLIB_SPLIT_MEGA_MEMBER_BYTES,
+                        RLIB_SPLIT_WAYS_MEGA,
+                        1024,
+                    )
+                })
                 .collect(),
         };
-        assert_eq!(validate_rlib_split_manifest(&ok_256).unwrap().unique_slices.len(), 256);
+        assert_eq!(
+            validate_rlib_split_manifest(&ok_2048).unwrap().unique_slices.len(),
+            RLIB_SPLIT_MAX_TOTAL_SLICES
+        );
 
+        let mut too_many_slices_members: Vec<_> = (0..64u32)
+            .map(|idx| {
+                make_member(
+                    idx,
+                    RLIB_SPLIT_MEGA_MEMBER_BYTES,
+                    RLIB_SPLIT_WAYS_MEGA,
+                    1024,
+                )
+            })
+            .collect();
+        too_many_slices_members.push(make_member(
+            64,
+            RLIB_SPLIT_MIN_MEMBER_BYTES,
+            RLIB_SPLIT_WAYS_SMALL,
+            1024,
+        ));
         let too_many_slices = RlibSplitManifestProto {
-            members: (0..33u32)
-                .map(|idx| make_member(idx, RLIB_SPLIT_LARGE_MEMBER_BYTES, 8, 1024))
-                .collect(),
+            members: too_many_slices_members,
         };
-        assert!(validate_rlib_split_manifest(&too_many_slices).is_err());
+        let too_many_err = validate_rlib_split_manifest(&too_many_slices).unwrap_err();
+        assert!(
+            too_many_err.contains(&RLIB_SPLIT_MAX_TOTAL_SLICES.to_string()),
+            "expected error mentioning {RLIB_SPLIT_MAX_TOTAL_SLICES}, got: {too_many_err}"
+        );
 
         // Rejects total manifest bytes > 16 GiB (e.g. 16 slices of 1 GiB + 2 slices of 1B > 16 GiB).
         let m_16gib = RlibSplitManifestProto {

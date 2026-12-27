@@ -45,6 +45,7 @@ pub struct RustFlightCompleted {
     pub was_sharded: bool,
     pub executed_speed_score: f64,
     pub binary_delta: Option<crate::proto::BinaryDeltaDelivery>,
+    pub fast_rmeta_mismatch: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -570,6 +571,7 @@ mod tests {
             was_sharded: false,
             executed_speed_score: 1.5,
             binary_delta: None,
+            fast_rmeta_mismatch: false,
         }
     }
 
@@ -631,6 +633,7 @@ mod tests {
                 is_executable: false,
             }),
             json_artifact_line: b"{\"artifact\":\"libfoo.rmeta\"}".to_vec(),
+            is_speculative_fast_rmeta: false,
         });
 
         {

@@ -3,6 +3,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use anyhow::Context;
@@ -22,7 +23,8 @@ use crate::client::daemon::{
     ClusterCapabilities, PipelinedMetadataDelivery, RemoteDaemonOutcome,
 };
 use crate::client::dag::{
-    ArtifactKind, BuildRecipe, DagStore, DepEntry, NativeLibSpec, ShadowTaintRecord,
+    ArtifactKind, BuildRecipe, DAG_BUNDLE_VERSION, DagBundle, DagStore, DepEntry, NativeLibSpec,
+    RlibPair, RmetaPair, ShadowTaintRecord,
 };
 use crate::client::env::{
     ClippyEnvOptions, EnvDiscoveryOptions, collect_normalized_env_with_clippy_options,
@@ -394,6 +396,9 @@ pub(crate) fn host_equivalent_remap_args(
         {
             if let Some(to) = spec.strip_prefix("/__shardc__/ws=") {
                 let host_root = mapping.canonical_ws_root.as_deref().unwrap_or(&cwd_norm);
+                // Emit local cwd first so working_directory matches remote `/__shardc__/ws=<to>`,
+                // then host_root=<to> last-match-wins (deduplicated when host_root == cwd_norm).
+                push_pair(&mut main_out, &mut seen_main, &cwd_norm, to);
                 push_pair(&mut main_out, &mut seen_main, host_root, to);
             } else if let Some(to) = spec.strip_prefix("/__shardc__/src=") {
                 // Remap local cwd to <to> first so working_directory matches remote
@@ -499,20 +504,22 @@ pub(crate) fn handle_pipelined_metadata(
         tmp.into_temp_path().persist(&dest).ok()?;
     }
 
-    if let Err(err) = dag_store.record(&delivery.digest, direct_dep_entries) {
+    if let Err(err) = dag_store.record_bundle(
+        &delivery.digest,
+        &DagBundle {
+            v: DAG_BUNDLE_VERSION,
+            deps: direct_dep_entries.to_vec(),
+            native_libs: dag_native_libs.to_vec(),
+            rmeta_pair: None,
+            rlib_pair: None,
+            linked_glibc: None,
+        },
+    ) {
         tracing::warn!(
             error = %err,
             output = %rel_path.display(),
             digest = %delivery.digest,
-            "failed to record pipelined remote DAG entry"
-        );
-    }
-    if let Err(err) = dag_store.record_native_libs(&delivery.digest, dag_native_libs) {
-        tracing::warn!(
-            error = %err,
-            output = %rel_path.display(),
-            digest = %delivery.digest,
-            "failed to record pipelined remote DAG native_libs"
+            "failed to record pipelined remote DAG bundle"
         );
     }
     if let Some(recipe) = host_build_recipe
@@ -644,6 +651,126 @@ pub(crate) fn materialize_remote_outputs_with_cas_pins(
         None,
     )
     .map(|(out, _)| out)
+}
+
+const PARALLEL_MATERIALIZE_MIN_ENTRIES: usize = 8;
+const PARALLEL_MATERIALIZE_MAX_WORKERS: usize = 16;
+
+fn materialize_real_entry(
+    data: &[u8],
+    dest: &Path,
+    digest: &str,
+    size_bytes: u64,
+    is_executable: bool,
+) -> Result<MaterializedOutputInfo, MaterializeError> {
+    let dest_parent = dest
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("output path {} has no parent", dest.display()))?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dest_parent)
+        .map_err(|e| MaterializeError::Other(e.into()))?;
+    tmp.write_all(data)
+        .map_err(|e| MaterializeError::Other(e.into()))?;
+    tmp.as_file()
+        .flush()
+        .map_err(|e| MaterializeError::Other(e.into()))?;
+    let mode = if is_executable { 0o755 } else { 0o644 };
+    crate::platform::set_file_unix_mode(tmp.as_file(), mode)
+        .map_err(|e| MaterializeError::Other(e.into()))?;
+    let tmp_path = tmp.into_temp_path();
+    let mutated_by_postprocess =
+        maybe_codesign_staged_macho(&tmp_path, is_executable).map_err(MaterializeError::Other)?;
+    tmp_path
+        .persist(dest)
+        .map_err(|e| MaterializeError::Other(e.error.into()))?;
+    Ok(MaterializedOutputInfo {
+        dest_path: dest.to_path_buf(),
+        digest: digest.to_string(),
+        size_bytes,
+        is_executable,
+        mutated_by_postprocess,
+    })
+}
+
+fn materialize_cas_pinned_staged_entry(
+    src_path: &Path,
+    dest: &Path,
+    digest: &str,
+    size_bytes: u64,
+    is_executable: bool,
+) -> Result<MaterializedOutputInfo, MaterializeError> {
+    let mutated_by_postprocess = crate::client::materialize::reflink_or_copy_to_dest_atomic(
+        src_path,
+        dest,
+        is_executable,
+        None,
+    )
+    .map_err(MaterializeError::Other)?;
+    Ok(MaterializedOutputInfo {
+        dest_path: dest.to_path_buf(),
+        digest: digest.to_string(),
+        size_bytes,
+        is_executable,
+        mutated_by_postprocess,
+    })
+}
+
+fn materialize_non_pinned_staged_entry(
+    src_path: &Path,
+    dest: &Path,
+    digest: &str,
+    size_bytes: u64,
+    is_executable: bool,
+    staged_digest_uses: &mut HashMap<&str, usize>,
+) -> Result<MaterializedOutputInfo, MaterializeError> {
+    let rem = staged_digest_uses
+        .get_mut(digest)
+        .ok_or_else(|| anyhow::anyhow!("missing staged digest count for {digest}"))?;
+    let mutated_by_postprocess = if *rem > 1 {
+        *rem -= 1;
+        copy_staged_to_dest_atomic(src_path, dest, is_executable, false)
+            .map_err(MaterializeError::Other)?
+    } else {
+        let mode = if is_executable { 0o755 } else { 0o644 };
+        crate::platform::set_unix_mode(src_path, mode)
+            .map_err(|e| MaterializeError::Other(e.into()))?;
+        let mut mutated = maybe_codesign_staged_macho(src_path, is_executable)
+            .map_err(MaterializeError::Other)?;
+        match fs::rename(src_path, dest) {
+            Ok(()) => {}
+            Err(e) if crate::platform::is_cross_device_link_error(&e) => {
+                mutated |= copy_staged_to_dest_atomic(src_path, dest, is_executable, true)
+                    .map_err(MaterializeError::Other)?;
+            }
+            Err(e) => return Err(MaterializeError::Other(e.into())),
+        }
+        mutated
+    };
+    Ok(MaterializedOutputInfo {
+        dest_path: dest.to_path_buf(),
+        digest: digest.to_string(),
+        size_bytes,
+        is_executable,
+        mutated_by_postprocess,
+    })
+}
+
+fn materialize_exec_stub_entry(
+    dest: &Path,
+    meta: &ExecStubMetadata,
+    exec_stub_target: Option<ExecStubTarget<'_>>,
+) -> Result<(), MaterializeError> {
+    let target = exec_stub_target.expect("ExecStub content requires exec_stub_target");
+    match target {
+        ExecStubTarget::UnixShebang { shebang, .. } => {
+            write_exec_stub_atomic(dest, shebang, meta).map_err(MaterializeError::Other)
+        }
+        ExecStubTarget::WindowsPe {
+            trampoline,
+            target_hint,
+            ..
+        } => write_pe_exec_stub_atomic(dest, trampoline, meta, target_hint)
+            .map_err(MaterializeError::Other),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -856,18 +983,6 @@ fn materialize_remote_outputs_with_cas_pins_inner(
         return Err(MaterializeError::CanonicalSrcPathLeak);
     }
 
-    // A retry on another worker can end in different metadata than the first worker delivered early.
-    // Dependents may be compiled against that already, so it cannot be replaced here.
-    if let Some(pm) = pipelined_emitted
-        && staged
-            .iter()
-            .any(|entry| entry.rel_path == pm.rel_path && entry.digest != pm.digest)
-    {
-        return Err(MaterializeError::Other(anyhow::anyhow!(
-            "remote metadata differs from the metadata delivered earlier"
-        )));
-    }
-
     let _taint_lock = if let (Some(taint), Some(pm)) = (shadow_taint_record, pipelined_emitted) {
         let lock_key = crate::client::hydrate::shadow_taint_lock_key(
             taint,
@@ -912,8 +1027,12 @@ fn materialize_remote_outputs_with_cas_pins_inner(
         }
     }
 
-    let mut materialized_outputs: Vec<MaterializedOutputInfo> = Vec::with_capacity(staged.len());
-    for entry in &staged {
+    let mut active_entries: Vec<(usize, PathBuf)> = Vec::with_capacity(staged.len());
+    let mut seen_dests: HashSet<PathBuf> = HashSet::with_capacity(staged.len());
+    let mut has_duplicate_dest = false;
+    let mut parallel_eligible_count: usize = 0;
+
+    for (idx, entry) in staged.iter().enumerate() {
         if skip_tainted_rlib_rmeta_overwrite
             && matches!(entry.kind, ArtifactKind::Rlib | ArtifactKind::Rmeta)
         {
@@ -925,185 +1044,316 @@ fn materialize_remote_outputs_with_cas_pins_inner(
         {
             continue;
         }
+        if matches!(
+            entry.content,
+            StagedContent::Omitted | StagedContent::AlreadyOnDisk
+        ) {
+            continue;
+        }
         let dest = mapping.emit_root.join(&entry.rel_path);
-        match &entry.content {
-            StagedContent::Omitted | StagedContent::AlreadyOnDisk => continue,
-            StagedContent::Stub(meta) => {
-                write_stub_atomic(&dest, meta).map_err(MaterializeError::Other)?;
-            }
-            StagedContent::ExecStub(meta) => {
-                let target = exec_stub_target
-                    .expect("ExecStub content requires exec_stub_target");
-                match target {
-                    ExecStubTarget::UnixShebang { shebang, .. } => {
-                        write_exec_stub_atomic(&dest, shebang, meta)
-                            .map_err(MaterializeError::Other)?;
-                    }
-                    ExecStubTarget::WindowsPe {
-                        trampoline,
-                        target_hint,
-                        ..
-                    } => {
-                        write_pe_exec_stub_atomic(&dest, trampoline, meta, target_hint)
-                            .map_err(MaterializeError::Other)?;
-                    }
+        if !seen_dests.insert(lexical_normalize(&dest)) {
+            has_duplicate_dest = true;
+        }
+        let is_parallel_eligible = match &entry.content {
+            StagedContent::Real { .. } => true,
+            StagedContent::StagedFile { .. } => cas_pinned_digests.contains(entry.digest),
+            StagedContent::Stub(_)
+            | StagedContent::ExecStub(_)
+            | StagedContent::Omitted
+            | StagedContent::AlreadyOnDisk => false,
+        };
+        if is_parallel_eligible {
+            parallel_eligible_count += 1;
+        }
+        active_entries.push((idx, dest));
+    }
+
+    let mut materialized_outputs: Vec<MaterializedOutputInfo> = Vec::with_capacity(staged.len());
+    if parallel_eligible_count < PARALLEL_MATERIALIZE_MIN_ENTRIES || has_duplicate_dest {
+        for (idx, dest) in active_entries {
+            let entry = &staged[idx];
+            match &entry.content {
+                StagedContent::Omitted | StagedContent::AlreadyOnDisk => {}
+                StagedContent::Stub(meta) => {
+                    write_stub_atomic(&dest, meta).map_err(MaterializeError::Other)?;
+                }
+                StagedContent::ExecStub(meta) => {
+                    materialize_exec_stub_entry(&dest, meta, exec_stub_target)?;
+                }
+                StagedContent::Real {
+                    data,
+                    is_executable,
+                } => {
+                    let dest_parent = dest.parent().ok_or_else(|| {
+                        anyhow::anyhow!("output path {} has no parent", dest.display())
+                    })?;
+                    fs::create_dir_all(dest_parent)
+                        .map_err(|e| MaterializeError::Other(e.into()))?;
+                    materialized_outputs.push(materialize_real_entry(
+                        data,
+                        &dest,
+                        entry.digest,
+                        entry.size_bytes,
+                        *is_executable,
+                    )?);
+                }
+                StagedContent::StagedFile {
+                    path,
+                    is_executable,
+                } => {
+                    let dest_parent = dest.parent().ok_or_else(|| {
+                        anyhow::anyhow!("output path {} has no parent", dest.display())
+                    })?;
+                    fs::create_dir_all(dest_parent)
+                        .map_err(|e| MaterializeError::Other(e.into()))?;
+                    let info = if cas_pinned_digests.contains(entry.digest) {
+                        materialize_cas_pinned_staged_entry(
+                            path,
+                            &dest,
+                            entry.digest,
+                            entry.size_bytes,
+                            *is_executable,
+                        )?
+                    } else {
+                        materialize_non_pinned_staged_entry(
+                            path,
+                            &dest,
+                            entry.digest,
+                            entry.size_bytes,
+                            *is_executable,
+                            &mut staged_digest_uses,
+                        )?
+                    };
+                    materialized_outputs.push(info);
                 }
             }
-            StagedContent::Real {
-                data,
-                is_executable,
-            } => {
+        }
+    } else {
+        let mut seen_parents: HashSet<PathBuf> = HashSet::new();
+        for (idx, dest) in &active_entries {
+            if matches!(
+                staged[*idx].content,
+                StagedContent::Real { .. } | StagedContent::StagedFile { .. }
+            ) {
                 let dest_parent = dest.parent().ok_or_else(|| {
                     anyhow::anyhow!("output path {} has no parent", dest.display())
                 })?;
-                fs::create_dir_all(dest_parent).map_err(|e| MaterializeError::Other(e.into()))?;
-
-                let mut tmp = tempfile::NamedTempFile::new_in(dest_parent)
-                    .map_err(|e| MaterializeError::Other(e.into()))?;
-                tmp.write_all(data)
-                    .map_err(|e| MaterializeError::Other(e.into()))?;
-                tmp.as_file()
-                    .flush()
-                    .map_err(|e| MaterializeError::Other(e.into()))?;
-                let mode = if *is_executable { 0o755 } else { 0o644 };
-                crate::platform::set_file_unix_mode(tmp.as_file(), mode)
-                    .map_err(|e| MaterializeError::Other(e.into()))?;
-                let tmp_path = tmp.into_temp_path();
-                let mutated_by_postprocess = maybe_codesign_staged_macho(&tmp_path, *is_executable)
-                    .map_err(MaterializeError::Other)?;
-                tmp_path
-                    .persist(&dest)
-                    .map_err(|e| MaterializeError::Other(e.error.into()))?;
-                materialized_outputs.push(MaterializedOutputInfo {
-                    dest_path: dest,
-                    digest: entry.digest.to_string(),
-                    size_bytes: entry.size_bytes,
-                    is_executable: *is_executable,
-                    mutated_by_postprocess,
-                });
+                if seen_parents.insert(dest_parent.to_path_buf()) {
+                    fs::create_dir_all(dest_parent)
+                        .map_err(|e| MaterializeError::Other(e.into()))?;
+                }
             }
-            StagedContent::StagedFile {
-                path,
-                is_executable,
-            } => {
-                let dest_parent = dest.parent().ok_or_else(|| {
-                    anyhow::anyhow!("output path {} has no parent", dest.display())
-                })?;
-                fs::create_dir_all(dest_parent).map_err(|e| MaterializeError::Other(e.into()))?;
-                let mutated_by_postprocess = if cas_pinned_digests.contains(entry.digest) {
-                    crate::client::materialize::reflink_or_copy_to_dest_atomic(
+        }
+
+        let slots: Vec<std::sync::Mutex<Option<Result<MaterializedOutputInfo, MaterializeError>>>> =
+            (0..staged.len())
+                .map(|_| std::sync::Mutex::new(None))
+                .collect();
+        let mut parallel_jobs: Vec<(usize, PathBuf)> = Vec::with_capacity(parallel_eligible_count);
+
+        for (idx, dest) in active_entries {
+            let entry = &staged[idx];
+            match &entry.content {
+                StagedContent::Omitted | StagedContent::AlreadyOnDisk => {}
+                StagedContent::Stub(meta) => {
+                    write_stub_atomic(&dest, meta).map_err(MaterializeError::Other)?;
+                }
+                StagedContent::ExecStub(meta) => {
+                    materialize_exec_stub_entry(&dest, meta, exec_stub_target)?;
+                }
+                StagedContent::StagedFile {
+                    path,
+                    is_executable,
+                } if !cas_pinned_digests.contains(entry.digest) => {
+                    let info = materialize_non_pinned_staged_entry(
                         path,
                         &dest,
+                        entry.digest,
+                        entry.size_bytes,
                         *is_executable,
-                        None,
-                    )
-                    .map_err(MaterializeError::Other)?
-                } else {
-                    let rem = staged_digest_uses.get_mut(entry.digest).ok_or_else(|| {
-                        anyhow::anyhow!("missing staged digest count for {}", entry.digest)
-                    })?;
-                    if *rem > 1 {
-                        *rem -= 1;
-                        copy_staged_to_dest_atomic(path, &dest, *is_executable, false)
-                            .map_err(MaterializeError::Other)?
-                    } else {
-                        let mode = if *is_executable { 0o755 } else { 0o644 };
-                        crate::platform::set_unix_mode(path, mode)
-                            .map_err(|e| MaterializeError::Other(e.into()))?;
-                        let mut mutated = maybe_codesign_staged_macho(path, *is_executable)
-                            .map_err(MaterializeError::Other)?;
-                        match fs::rename(path, &dest) {
-                            Ok(()) => {}
-                            Err(e) if crate::platform::is_cross_device_link_error(&e) => {
-                                mutated |=
-                                    copy_staged_to_dest_atomic(path, &dest, *is_executable, true)
-                                        .map_err(MaterializeError::Other)?;
-                            }
-                            Err(e) => return Err(MaterializeError::Other(e.into())),
-                        }
-                        mutated
+                        &mut staged_digest_uses,
+                    )?;
+                    *slots[idx].lock().expect("materialization slot mutex poisoned") =
+                        Some(Ok(info));
+                }
+                StagedContent::Real { .. } | StagedContent::StagedFile { .. } => {
+                    parallel_jobs.push((idx, dest));
+                }
+            }
+        }
+
+        let worker_count = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, PARALLEL_MATERIALIZE_MAX_WORKERS)
+            .min(parallel_jobs.len());
+        let next = AtomicUsize::new(0);
+        let abort = AtomicBool::new(false);
+
+        std::thread::scope(|scope| {
+            for _ in 0..worker_count {
+                scope.spawn(|| loop {
+                    if abort.load(Ordering::Acquire) {
+                        break;
                     }
-                };
-                materialized_outputs.push(MaterializedOutputInfo {
-                    dest_path: dest,
-                    digest: entry.digest.to_string(),
-                    size_bytes: entry.size_bytes,
-                    is_executable: *is_executable,
-                    mutated_by_postprocess,
+                    let pos = next.fetch_add(1, Ordering::Relaxed);
+                    if pos >= parallel_jobs.len() {
+                        break;
+                    }
+                    let (idx, ref dest) = parallel_jobs[pos];
+                    let entry = &staged[idx];
+                    let res = match &entry.content {
+                        StagedContent::Real {
+                            data,
+                            is_executable,
+                        } => materialize_real_entry(
+                            data,
+                            dest,
+                            entry.digest,
+                            entry.size_bytes,
+                            *is_executable,
+                        ),
+                        StagedContent::StagedFile {
+                            path,
+                            is_executable,
+                        } => materialize_cas_pinned_staged_entry(
+                            path,
+                            dest,
+                            entry.digest,
+                            entry.size_bytes,
+                            *is_executable,
+                        ),
+                        _ => unreachable!("only Real and cas_pinned StagedFile enter parallel_jobs"),
+                    };
+                    if res.is_err() {
+                        abort.store(true, Ordering::Release);
+                    }
+                    *slots[idx].lock().expect("materialization slot mutex poisoned") = Some(res);
                 });
+            }
+        });
+
+        for slot in slots {
+            match slot
+                .into_inner()
+                .expect("materialization slot mutex poisoned")
+            {
+                None => {}
+                Some(Err(err)) => return Err(err),
+                Some(Ok(info)) => materialized_outputs.push(info),
             }
         }
     }
 
     // Best-effort DAG recording before returning stdout/stderr to Cargo.
-    let mut emitted = Vec::new();
+    let pair_key = |path: &Path| -> Option<(Option<PathBuf>, std::ffi::OsString)> {
+        let stem = path.file_stem()?;
+        path.file_name().and_then(|f| f.to_str())?;
+        Some((path.parent().map(Path::to_path_buf), stem.to_os_string()))
+    };
+    let mut rmeta_by_stem: HashMap<(Option<PathBuf>, std::ffi::OsString), RmetaPair> =
+        HashMap::new();
+    let mut rlib_by_stem: HashMap<(Option<PathBuf>, std::ffi::OsString), RlibPair> = HashMap::new();
+    if !skip_tainted_rlib_rmeta_overwrite {
+        for entry in &staged {
+            let Some(key) = pair_key(&entry.rel_path) else {
+                continue;
+            };
+            let Some(filename) = entry.rel_path.file_name().and_then(|f| f.to_str()) else {
+                continue;
+            };
+            match entry.kind {
+                ArtifactKind::Rmeta => {
+                    rmeta_by_stem.insert(
+                        key,
+                        RmetaPair {
+                            filename: filename.to_string(),
+                            digest: entry.digest.to_string(),
+                        },
+                    );
+                }
+                ArtifactKind::Rlib => {
+                    rlib_by_stem.insert(
+                        key,
+                        RlibPair {
+                            filename: filename.to_string(),
+                            digest: entry.digest.to_string(),
+                        },
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
     for entry in &staged {
         if skip_tainted_rlib_rmeta_overwrite
             && matches!(entry.kind, ArtifactKind::Rlib | ArtifactKind::Rmeta)
         {
             continue;
         }
+        let is_pipelined_match = pipelined_emitted
+            .is_some_and(|pm| entry.rel_path == pm.rel_path && entry.digest == pm.digest);
         if matches!(entry.kind, ArtifactKind::Rmeta | ArtifactKind::Rlib) {
-            emitted.push((
-                entry.rel_path.clone(),
-                entry.kind,
-                entry.digest.to_string(),
-            ));
-        }
-        if let Some(pm) = pipelined_emitted
-            && entry.rel_path == pm.rel_path
-            && entry.digest == pm.digest
-        {
+            let key = pair_key(&entry.rel_path);
+            let rmeta_pair = if entry.kind == ArtifactKind::Rlib {
+                key.as_ref().and_then(|k| rmeta_by_stem.get(k).cloned())
+            } else {
+                None
+            };
+            let rlib_pair = if entry.kind == ArtifactKind::Rmeta {
+                key.as_ref().and_then(|k| rlib_by_stem.get(k).cloned())
+            } else {
+                None
+            };
+            if is_pipelined_match && rlib_pair.is_none() {
+                continue;
+            }
+            if let Err(err) = dag_store.record_bundle(
+                entry.digest,
+                &DagBundle {
+                    v: DAG_BUNDLE_VERSION,
+                    deps: direct_dep_entries.to_vec(),
+                    native_libs: dag_native_libs.to_vec(),
+                    rmeta_pair,
+                    rlib_pair,
+                    linked_glibc: None,
+                },
+            ) {
+                tracing::warn!(
+                    error = %err,
+                    output = %entry.rel_path.display(),
+                    digest = %entry.digest,
+                    "failed to record remote DAG bundle"
+                );
+            }
+        } else if is_pipelined_match {
             continue;
-        }
-        if matches!(entry.kind, ArtifactKind::Rmeta | ArtifactKind::Rlib) {
-            if let Err(err) = dag_store.record(entry.digest, direct_dep_entries) {
-                tracing::warn!(
-                    error = %err,
-                    output = %entry.rel_path.display(),
-                    digest = %entry.digest,
-                    "failed to record remote DAG entry"
-                );
-            }
-            if let Err(err) = dag_store.record_native_libs(entry.digest, dag_native_libs) {
-                tracing::warn!(
-                    error = %err,
-                    output = %entry.rel_path.display(),
-                    digest = %entry.digest,
-                    "failed to record remote DAG native_libs"
-                );
-            }
         } else if is_proc_macro_crate && entry.kind.is_host_dylib() {
-            if let Err(err) = dag_store.record(entry.digest, &[]) {
+            let linked_glibc = if entry.kind == ArtifactKind::So {
+                result.linked_glibc.map(|g| (g.major, g.minor))
+            } else {
+                None
+            };
+            if let Err(err) = dag_store.record_bundle(
+                entry.digest,
+                &DagBundle {
+                    v: DAG_BUNDLE_VERSION,
+                    deps: Vec::new(),
+                    native_libs: Vec::new(),
+                    rmeta_pair: None,
+                    rlib_pair: None,
+                    linked_glibc,
+                },
+            ) {
                 tracing::warn!(
                     error = %err,
                     output = %entry.rel_path.display(),
                     digest = %entry.digest,
-                    "failed to record remote proc-macro DAG entry"
-                );
-            }
-            if let Err(err) = dag_store.record_native_libs(entry.digest, &[]) {
-                tracing::warn!(
-                    error = %err,
-                    output = %entry.rel_path.display(),
-                    digest = %entry.digest,
-                    "failed to record remote proc-macro DAG native_libs"
-                );
-            }
-            if entry.kind == ArtifactKind::So
-                && let Some(g) = result.linked_glibc
-                && let Err(err) = dag_store.record_linked_glibc(entry.digest, (g.major, g.minor))
-            {
-                tracing::warn!(
-                    error = %err,
-                    output = %entry.rel_path.display(),
-                    digest = %entry.digest,
-                    "failed to record remote proc-macro linked_glibc"
+                    "failed to record remote proc-macro DAG bundle"
                 );
             }
         }
     }
-    record_emitted_rmeta_pairs(dag_store, &emitted);
     if let Some(recipe) = host_build_recipe {
         for entry in &staged {
             if skip_tainted_rlib_rmeta_overwrite
@@ -1397,6 +1647,7 @@ pub(crate) enum FinalizeRemoteOutcome {
         output: WrapOutput,
         pipelined_learned_hints: PipelinedLearnedHints,
         materialized_outputs: Vec<MaterializedOutputInfo>,
+        fast_rmeta_mismatch: bool,
     },
     RetryWithoutTreeBundles,
     Fallback {
@@ -1453,6 +1704,7 @@ pub(crate) fn try_finalize_remote(
             cas_retained,
             stats,
             disk_skipped_rel_paths,
+            fast_rmeta_mismatch,
         }) => {
             if let Some(t) = trace.as_deref_mut() {
                 t.merge_remote_stats(&stats);
@@ -1469,33 +1721,49 @@ pub(crate) fn try_finalize_remote(
                     reject_canonical_out_path_leak && !pipelined_already_emitted;
                 let effective_exec_stub = if cas_retained { exec_stub_target } else { None };
                 let mut env_dep_mismatches: Vec<EnvDepMismatch> = Vec::new();
-                let mat_res = materialize_remote_outputs_with_cas_pins_inner(
-                    &result,
-                    &output_blobs,
-                    &staged_output_files,
-                    &cas_pinned_digests,
-                    &disk_skipped_rel_paths,
-                    mapping,
-                    client_env,
-                    dag_store,
-                    direct_dep_entries,
-                    pipelined_emitted,
-                    stream_stdio,
-                    emit_stubs,
-                    effective_exec_stub,
-                    is_proc_macro_crate,
-                    effective_reject_manifest,
-                    effective_reject_src_leak,
-                    effective_reject_out_leak,
-                    dag_native_libs,
-                    host_build_recipe,
-                    shadow_taint_record,
-                    if pipelined_already_emitted {
-                        Some(&mut env_dep_mismatches)
-                    } else {
-                        None
-                    },
-                );
+                // A retry on another worker can end in different metadata than the first worker delivered early.
+                // Dependents may be compiled against that already, so it cannot be replaced here. After a
+                // fast-rmeta mismatch it can: the crate fails and the whole build runs again.
+                let replaces_metadata = !fast_rmeta_mismatch
+                    && pipelined_emitted.is_some_and(|pm| {
+                        result.outputs.iter().any(|out| {
+                            out.digest != pm.digest
+                                && mapping.remap_emit_rel_path(Path::new(&out.rel_path)) == pm.rel_path
+                        })
+                    });
+                let mat_res = if replaces_metadata {
+                    Err(MaterializeError::Other(anyhow::anyhow!(
+                        "remote metadata differs from the metadata delivered earlier"
+                    )))
+                } else {
+                    materialize_remote_outputs_with_cas_pins_inner(
+                        &result,
+                        &output_blobs,
+                        &staged_output_files,
+                        &cas_pinned_digests,
+                        &disk_skipped_rel_paths,
+                        mapping,
+                        client_env,
+                        dag_store,
+                        direct_dep_entries,
+                        pipelined_emitted,
+                        stream_stdio,
+                        emit_stubs,
+                        effective_exec_stub,
+                        is_proc_macro_crate,
+                        effective_reject_manifest,
+                        effective_reject_src_leak,
+                        effective_reject_out_leak,
+                        dag_native_libs,
+                        host_build_recipe,
+                        shadow_taint_record,
+                        if pipelined_already_emitted {
+                            Some(&mut env_dep_mismatches)
+                        } else {
+                            None
+                        },
+                    )
+                };
                 let pipelined_learned_hints = if mat_res.is_ok() && pipelined_already_emitted {
                     let manifest_env_key = if reject_manifest_path_env_dep {
                         result.outputs.iter().find_map(|output| {
@@ -1563,6 +1831,8 @@ pub(crate) fn try_finalize_remote(
                             output: out,
                             pipelined_learned_hints,
                             materialized_outputs,
+                            fast_rmeta_mismatch: fast_rmeta_mismatch
+                                && pipelined_emitted.is_some(),
                         };
                     }
                     Err(MaterializeError::EnvDepMismatch(mismatch)) => {
@@ -1762,6 +2032,7 @@ pub(crate) fn try_finalize_remote(
                         },
                         pipelined_learned_hints: PipelinedLearnedHints::default(),
                         materialized_outputs: Vec::new(),
+                        fast_rmeta_mismatch: false,
                     };
                 }
             }
@@ -1835,6 +2106,7 @@ pub(crate) fn try_finalize_remote(
                 output: missing_stub_wrap_output(&missing_stubs, dag_store, stream_stdio),
                 pipelined_learned_hints: PipelinedLearnedHints::default(),
                 materialized_outputs: Vec::new(),
+                fast_rmeta_mismatch: false,
             };
         }
         Err(err) => {
@@ -2041,26 +2313,32 @@ pub(crate) fn ensure_split_debuginfo_mode(args: &mut Vec<String>, mode: &str) {
 
 /// Builds remote `normalized_args` in the required index order:
 /// 1. Rewrite `input_rs_arg_idx` to:
-///    - If `ws_layout_rel == Some("")`: `rel_rs_canonical.to_string()`
-///    - If `ws_layout_rel == Some(rel)` (non-empty): `format!("{rel}/{rel_rs_canonical}")`
+///    - If `ws_layout_rel == Some("")` and `input_rs_is_relative`: `rel_rs_canonical.to_string()`
+///    - If `ws_layout_rel == Some(rel)` (non-empty) and `input_rs_is_relative`: `format!("{rel}/{rel_rs_canonical}")`
+///    - If `ws_layout_rel == Some("")` and `!input_rs_is_relative`: `format!("{CANONICAL_PREFIX}/ws/{rel_rs_canonical}")`
+///    - If `ws_layout_rel == Some(rel)` (non-empty) and `!input_rs_is_relative`: `format!("{CANONICAL_PREFIX}/ws/{rel}/{rel_rs_canonical}")`
 ///    - If `ws_layout_rel == None`: `format!("{CANONICAL_PREFIX}/src/{rel_rs_canonical}")`
 /// 2. Prepend `remap_args` at index `0` (before user `--remap-path-prefix` flags).
 /// 3. Splice `extra_dep_args` before `--` (or at `0`).
 /// 4. When `forced_split_debuginfo` is `Some(mode)`, strip any `split-debuginfo` codegen
 ///    flags before `--` and insert `-C split-debuginfo=<mode>` immediately before `--` (or at end).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn finalize_remote_normalized_args(
     mut normalized_args: Vec<String>,
     input_rs_arg_idx: usize,
     rel_rs_canonical: &str,
     ws_layout_rel: Option<&str>,
+    input_rs_is_relative: bool,
     remap_args: &[String],
     extra_dep_args: &[String],
     forced_split_debuginfo: Option<&'static str>,
 ) -> Vec<String> {
-    normalized_args[input_rs_arg_idx] = match ws_layout_rel {
-        Some("") => rel_rs_canonical.to_string(),
-        Some(rel) => format!("{rel}/{rel_rs_canonical}"),
-        None => format!("{CANONICAL_PREFIX}/src/{rel_rs_canonical}"),
+    normalized_args[input_rs_arg_idx] = match (ws_layout_rel, input_rs_is_relative) {
+        (Some(""), true) => rel_rs_canonical.to_string(),
+        (Some(rel), true) => format!("{rel}/{rel_rs_canonical}"),
+        (Some(""), false) => format!("{CANONICAL_PREFIX}/ws/{rel_rs_canonical}"),
+        (Some(rel), false) => format!("{CANONICAL_PREFIX}/ws/{rel}/{rel_rs_canonical}"),
+        (None, _) => format!("{CANONICAL_PREFIX}/src/{rel_rs_canonical}"),
     };
     if !remap_args.is_empty() {
         normalized_args.splice(0..0, remap_args.iter().cloned());
@@ -2106,6 +2384,7 @@ pub(crate) struct DirectManifestEnvCtx<'a> {
     pub(crate) clippy_env_options: Option<ClippyEnvOptions<'a>>,
     pub(crate) ws_manifest: Option<&'a WorkspaceRootManifest>,
     pub(crate) ws_extra_files: &'a [WorkspaceExtraFile],
+    pub(crate) git_checkout_ws_layout: Option<(&'a Path, &'a str)>,
     pub(crate) transparent_thinlto_eligible_args: bool,
     pub(crate) stripped_linker_plugin_lto: bool,
     pub(crate) emit_remap_target: Option<&'a str>,
@@ -2223,19 +2502,27 @@ fn apply_direct_layout_and_env(
     has_ws_extra_files_worker: bool,
     has_real_ws_manifest_worker: bool,
 ) {
-    let ws_rel = if preserve_manifest_env_paths
+    let (ws_rel, effective_ws_root) = if preserve_manifest_env_paths
         || !has_workspace_layout_worker
         || manifest_env_ctx.has_user_src_remap
-        || !manifest_env_ctx.is_workspace_crate
     {
-        None
-    } else {
-        workspace_relative_subdir(
-            manifest_dir,
-            manifest_env_ctx.input_rs_is_relative,
-            &mapping.src_root,
+        (None, cwd)
+    } else if manifest_env_ctx.is_workspace_crate {
+        (
+            workspace_relative_subdir(
+                manifest_dir,
+                manifest_env_ctx.input_rs_is_relative,
+                &mapping.src_root,
+                cwd,
+            ),
             cwd,
         )
+    } else if has_ws_extra_files_worker
+        && let Some((checkout_root, rel)) = manifest_env_ctx.git_checkout_ws_layout
+    {
+        (Some(rel.to_string()), checkout_root)
+    } else {
+        (None, cwd)
     };
     let canon_mdir = canonical_manifest_dir_for_ws_rel(ws_rel.as_deref());
     req.normalized_env = collect_normalized_env_with_clippy_options(
@@ -2271,6 +2558,7 @@ fn apply_direct_layout_and_env(
         manifest_env_ctx.input_rs_arg_idx,
         manifest_env_ctx.rel_rs_canonical,
         ws_rel.as_deref(),
+        manifest_env_ctx.input_rs_is_relative,
         &remap_args,
         manifest_env_ctx.extra_dep_args,
         manifest_env_ctx.forced_split_debuginfo,
@@ -2370,7 +2658,7 @@ fn apply_direct_layout_and_env(
         }
     }
     mapping.canonical_manifest_dir = canon_mdir;
-    mapping.canonical_ws_root = ws_rel.map(|_| lexical_normalize(cwd));
+    mapping.canonical_ws_root = ws_rel.map(|_| lexical_normalize(effective_ws_root));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2430,6 +2718,8 @@ pub(crate) async fn try_remote_execute(
         || (!manifest_env_ctx.has_user_src_remap
             && manifest_env_ctx.is_workspace_crate
             && manifest_env_ctx.input_rs_is_relative)
+        || (!manifest_env_ctx.has_user_src_remap
+            && manifest_env_ctx.git_checkout_ws_layout.is_some())
     {
         match tokio::time::timeout(
             Duration::from_secs(5),
@@ -4086,7 +4376,8 @@ mod tests {
             emit_renames: Vec::new(),
         };
 
-        // 1. Workspace layout (`/__shardc__/ws=`) uses canonical_ws_root (or cwd fallback).
+        // 1. Workspace layout (`/__shardc__/ws=`) emits cwd before canonical_ws_root (deduplicated
+        //    when equal, or ordered cwd -> canonical_ws_root -> out_dir when distinct).
         let ws_mapping = make_mapping(src_dir.clone(), Some(ws_real.clone()), Some(out_dir.clone()));
         let ws_remote = vec![
             "--crate-name".to_string(),
@@ -4099,10 +4390,23 @@ mod tests {
             "/unrelated/prefix=/keep".to_string(),
         ];
         assert_eq!(
-            host_equivalent_remap_args(&ws_remote, &ws_mapping, tmp.path()),
+            host_equivalent_remap_args(&ws_remote, &ws_mapping, &ws_real),
             vec![
                 "--remap-path-prefix".to_string(),
                 format!("{}=", ws_real.display()),
+                "--remap-path-prefix".to_string(),
+                format!("{}=out", out_dir.display()),
+            ]
+        );
+        let distinct_ws_mapping =
+            make_mapping(reg_dir.clone(), Some(reg_dir.clone()), Some(out_dir.clone()));
+        assert_eq!(
+            host_equivalent_remap_args(&ws_remote, &distinct_ws_mapping, &ws_real),
+            vec![
+                "--remap-path-prefix".to_string(),
+                format!("{}=", ws_real.display()),
+                "--remap-path-prefix".to_string(),
+                format!("{}=", reg_dir.display()),
                 "--remap-path-prefix".to_string(),
                 format!("{}=out", out_dir.display()),
             ]
@@ -4214,7 +4518,7 @@ mod tests {
                         "/__shardc__/ws=".to_string(),
                     ],
                     &sym_mapping,
-                    tmp.path(),
+                    &ws_link,
                 ),
                 vec![
                     "--remap-path-prefix".to_string(),
@@ -4565,6 +4869,691 @@ mod tests {
         assert_eq!(
             fs::symlink_metadata(&a_path).unwrap().modified().unwrap(),
             a_meta_before.modified().unwrap()
+        );
+    }
+
+    #[test]
+    fn materialize_remote_outputs_parallel_cas_pinned_and_real_preserves_order_and_modes() {
+        #[cfg(unix)]
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        struct ExpectedOutput {
+            rel_path: String,
+            bytes: Vec<u8>,
+            digest: String,
+            is_executable: bool,
+            #[cfg(unix)]
+            cas_src: Option<(PathBuf, u32, u64)>,
+        }
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let src_root = dir.path().join("src");
+        let emit_root = dir.path().join("emit");
+        let cas_dir = dir.path().join("cas");
+        let stage_dir = dir.path().join("stage");
+        let dag_store = DagStore::new(dir.path().join("dag"));
+        fs::create_dir_all(&src_root).unwrap();
+        fs::create_dir_all(&emit_root).unwrap();
+        fs::create_dir_all(&cas_dir).unwrap();
+        fs::create_dir_all(&stage_dir).unwrap();
+
+        struct Fixture {
+            cas_dir: PathBuf,
+            outputs: Vec<OutputFile>,
+            expected: Vec<ExpectedOutput>,
+            output_blobs: HashMap<String, Vec<u8>>,
+            staged_output_files: HashMap<String, PathBuf>,
+            cas_pinned_digests: HashSet<String>,
+        }
+
+        impl Fixture {
+            fn add_cas_pinned(&mut self, idx: usize, subdir: &str, is_executable: bool) {
+                let rel_path = format!("{subdir}/pinned_{idx}.dwo");
+                let bytes = format!("cas-pinned-payload-{idx}-exec-{is_executable}").into_bytes();
+                let digest = blake3::hash(&bytes).to_hex().to_string();
+                let src_path = self.cas_dir.join(format!("cas_{idx}.blob"));
+                fs::write(&src_path, &bytes).unwrap();
+                #[cfg(unix)]
+                let cas_src = {
+                    let expected_src_mode = if is_executable { 0o555 } else { 0o444 };
+                    fs::set_permissions(&src_path, fs::Permissions::from_mode(expected_src_mode))
+                        .unwrap();
+                    let src_ino = fs::symlink_metadata(&src_path).unwrap().ino();
+                    Some((src_path.clone(), expected_src_mode, src_ino))
+                };
+
+                self.cas_pinned_digests.insert(digest.clone());
+                self.staged_output_files.insert(digest.clone(), src_path);
+                self.outputs.push(OutputFile {
+                    rel_path: rel_path.clone(),
+                    digest: digest.clone(),
+                    size_bytes: bytes.len() as u64,
+                    is_executable,
+                });
+                self.expected.push(ExpectedOutput {
+                    rel_path,
+                    bytes,
+                    digest,
+                    is_executable,
+                    #[cfg(unix)]
+                    cas_src,
+                });
+            }
+
+            fn add_real(&mut self, rel_path: &str, bytes: Vec<u8>, is_executable: bool) {
+                let digest = blake3::hash(&bytes).to_hex().to_string();
+                self.output_blobs.insert(digest.clone(), bytes.clone());
+                self.outputs.push(OutputFile {
+                    rel_path: rel_path.to_string(),
+                    digest: digest.clone(),
+                    size_bytes: bytes.len() as u64,
+                    is_executable,
+                });
+                self.expected.push(ExpectedOutput {
+                    rel_path: rel_path.to_string(),
+                    bytes,
+                    digest,
+                    is_executable,
+                    #[cfg(unix)]
+                    cas_src: None,
+                });
+            }
+        }
+
+        let mut fx = Fixture {
+            cas_dir,
+            outputs: Vec::new(),
+            expected: Vec::new(),
+            output_blobs: HashMap::new(),
+            staged_output_files: HashMap::new(),
+            cas_pinned_digests: HashSet::new(),
+        };
+
+        // Interleave 12 cas_pinned StagedFiles (including executables), 3 Real blobs (including a `.d` file),
+        // and 1 non-cas_pinned StagedFile across two subdirectories (`sub_a` and `sub_b`).
+        for i in 0..4 {
+            fx.add_cas_pinned(i, "sub_a", i % 2 == 0);
+        }
+        fx.add_real("sub_a/inline_exec", b"#!/bin/sh\necho real\n".to_vec(), true);
+        for i in 4..8 {
+            fx.add_cas_pinned(i, "sub_b", i % 3 == 0);
+        }
+        fx.add_real(
+            "sub_b/unit.d",
+            b"sub_b/unit.d: src/lib.rs\n".to_vec(),
+            false,
+        );
+
+        let non_pinned_bytes = b"non-pinned-renamed-staging-payload".to_vec();
+        let non_pinned_digest = blake3::hash(&non_pinned_bytes).to_hex().to_string();
+        let non_pinned_stage_path = stage_dir.join("non_pinned.tmp");
+        fs::write(&non_pinned_stage_path, &non_pinned_bytes).unwrap();
+        fx.staged_output_files
+            .insert(non_pinned_digest.clone(), non_pinned_stage_path.clone());
+        fx.outputs.push(OutputFile {
+            rel_path: "sub_a/renamed_bin".to_string(),
+            digest: non_pinned_digest.clone(),
+            size_bytes: non_pinned_bytes.len() as u64,
+            is_executable: true,
+        });
+        fx.expected.push(ExpectedOutput {
+            rel_path: "sub_a/renamed_bin".to_string(),
+            bytes: non_pinned_bytes,
+            digest: non_pinned_digest,
+            is_executable: true,
+            #[cfg(unix)]
+            cas_src: None,
+        });
+
+        for i in 8..12 {
+            fx.add_cas_pinned(i, if i % 2 == 0 { "sub_a" } else { "sub_b" }, i == 10);
+        }
+        fx.add_real("sub_b/inline_data.rlib", b"inline-rlib-bytes".to_vec(), false);
+
+        let Fixture {
+            outputs,
+            expected,
+            output_blobs,
+            staged_output_files,
+            cas_pinned_digests,
+            ..
+        } = fx;
+
+        assert_eq!(outputs.len(), 16);
+
+        let result = ActionResult {
+            exit_code: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            outputs,
+            linked_glibc: None,
+            orig_compile_ms: 0,
+            orig_worker_speed_score: 0.0,
+            embeds_canonical_src_path: false,
+            embeds_canonical_out_path: false,
+        };
+        let mapping = PathMapping {
+            src_root: src_root.clone(),
+            out_dir_root: None,
+            emit_root: emit_root.clone(),
+            dep_dirs: Vec::new(),
+            native_dirs: Vec::new(),
+            canonical_manifest_dir: None,
+            canonical_ws_root: None,
+            ws_manifest_host_path: None,
+            clippy_conf_root: None,
+            synthetic_clippy_conf_dir: None,
+            emit_renames: Vec::new(),
+        };
+
+        let (out, materialized) = materialize_remote_outputs_with_cas_pins_inner(
+            &result,
+            &output_blobs,
+            &staged_output_files,
+            &cas_pinned_digests,
+            &HashSet::new(),
+            &mapping,
+            &HashMap::new(),
+            &dag_store,
+            &[],
+            None,
+            false,
+            false,
+            None,
+            false,
+            false,
+            false,
+            false,
+            &[],
+            None,
+            None,
+            None,
+        )
+        .unwrap_or_else(|e| panic!("parallel materialization failed: {}", describe_materialize_err(&e)));
+
+        assert_eq!(out.exit_code, 0);
+        assert_eq!(materialized.len(), expected.len());
+        assert!(!non_pinned_stage_path.exists());
+
+        for (info, exp) in materialized.iter().zip(expected.iter()) {
+            assert_eq!(info.dest_path, emit_root.join(&exp.rel_path));
+            assert_eq!(info.digest, exp.digest);
+            assert_eq!(info.size_bytes, exp.bytes.len() as u64);
+            assert_eq!(info.is_executable, exp.is_executable);
+            assert_eq!(fs::read(&info.dest_path).unwrap(), exp.bytes);
+
+            #[cfg(unix)]
+            {
+                let dest_meta = fs::symlink_metadata(&info.dest_path).unwrap();
+                let expected_dest_mode = if exp.is_executable { 0o755 } else { 0o644 };
+                assert_eq!(dest_meta.permissions().mode() & 0o777, expected_dest_mode);
+                if let Some((ref cas_src, expected_src_mode, src_ino_before)) = exp.cas_src {
+                    let src_meta_after = fs::symlink_metadata(cas_src).unwrap();
+                    assert_eq!(src_meta_after.ino(), src_ino_before);
+                    assert_eq!(
+                        src_meta_after.permissions().mode() & 0o777,
+                        expected_src_mode
+                    );
+                    assert_ne!(dest_meta.ino(), src_ino_before);
+                }
+            }
+        }
+
+        // Duplicate destination paths (>= 8 eligible outputs) must safely fall back to
+        // sequential execution without racing.
+        let emit_root_dup = dir.path().join("emit_dup");
+        fs::create_dir_all(&emit_root_dup).unwrap();
+        let mut dup_outputs = Vec::new();
+        let mut dup_blobs = HashMap::new();
+        for i in 0..8 {
+            let bytes = format!("unique-dup-check-{i}").into_bytes();
+            let digest = blake3::hash(&bytes).to_hex().to_string();
+            dup_blobs.insert(digest.clone(), bytes.clone());
+            dup_outputs.push(OutputFile {
+                rel_path: format!("dup_sub/item_{i}.bin"),
+                digest,
+                size_bytes: bytes.len() as u64,
+                is_executable: false,
+            });
+        }
+        let first_dup_bytes = b"first-duplicate-dest-payload".to_vec();
+        let first_dup_digest = blake3::hash(&first_dup_bytes).to_hex().to_string();
+        dup_blobs.insert(first_dup_digest.clone(), first_dup_bytes.clone());
+        dup_outputs.push(OutputFile {
+            rel_path: "dup_sub/shared_dest.bin".to_string(),
+            digest: first_dup_digest,
+            size_bytes: first_dup_bytes.len() as u64,
+            is_executable: false,
+        });
+        let second_dup_bytes = b"second-duplicate-dest-payload".to_vec();
+        let second_dup_digest = blake3::hash(&second_dup_bytes).to_hex().to_string();
+        dup_blobs.insert(second_dup_digest.clone(), second_dup_bytes.clone());
+        dup_outputs.push(OutputFile {
+            rel_path: "dup_sub/shared_dest.bin".to_string(),
+            digest: second_dup_digest.clone(),
+            size_bytes: second_dup_bytes.len() as u64,
+            is_executable: true,
+        });
+        let dup_result = ActionResult {
+            exit_code: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            outputs: dup_outputs,
+            linked_glibc: None,
+            orig_compile_ms: 0,
+            orig_worker_speed_score: 0.0,
+            embeds_canonical_src_path: false,
+            embeds_canonical_out_path: false,
+        };
+        let dup_mapping = PathMapping {
+            src_root,
+            out_dir_root: None,
+            emit_root: emit_root_dup.clone(),
+            dep_dirs: Vec::new(),
+            native_dirs: Vec::new(),
+            canonical_manifest_dir: None,
+            canonical_ws_root: None,
+            ws_manifest_host_path: None,
+            clippy_conf_root: None,
+            synthetic_clippy_conf_dir: None,
+            emit_renames: Vec::new(),
+        };
+        let (_dup_out, dup_mat) = materialize_remote_outputs_with_cas_pins_inner(
+            &dup_result,
+            &dup_blobs,
+            &HashMap::new(),
+            &HashSet::new(),
+            &HashSet::new(),
+            &dup_mapping,
+            &HashMap::new(),
+            &dag_store,
+            &[],
+            None,
+            false,
+            false,
+            None,
+            false,
+            false,
+            false,
+            false,
+            &[],
+            None,
+            None,
+            None,
+        )
+        .unwrap_or_else(|e| panic!("duplicate-dest fallback failed: {}", describe_materialize_err(&e)));
+
+        assert_eq!(dup_mat.len(), 10);
+        assert_eq!(dup_mat[9].digest, second_dup_digest);
+        assert_eq!(
+            fs::read(emit_root_dup.join("dup_sub/shared_dest.bin")).unwrap(),
+            second_dup_bytes
+        );
+    }
+
+    #[test]
+    fn apply_direct_layout_and_env_supports_git_checkout_ws_extra_and_rewrites_depfile() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let checkout_root = tmp
+            .path()
+            .join("git/checkouts/geozero-0123456789abcdef/bda4d03");
+        let crate_dir = checkout_root.join("geozero");
+        let crate_src_dir = crate_dir.join("src");
+        let cwd = tmp.path().join("ws");
+        let emit_root = cwd.join("target/debug/deps");
+        fs::create_dir_all(&crate_src_dir).unwrap();
+        fs::create_dir_all(&cwd).unwrap();
+        fs::create_dir_all(&emit_root).unwrap();
+
+        let input_rs_abs = crate_src_dir.join("lib.rs");
+        fs::write(
+            &input_rs_abs,
+            "#![cfg_attr(feature = \"default\", doc = include_str!(\"../../README.md\"))]\n",
+        )
+        .unwrap();
+        let readme_path = checkout_root.join("README.md");
+        let readme_bytes = b"# geozero\n".to_vec();
+        fs::write(&readme_path, &readme_bytes).unwrap();
+        let readme_digest = blake3::hash(&readme_bytes).to_hex().to_string();
+
+        let ws_extra_files = vec![WorkspaceExtraFile {
+            ws_rel_path: "README.md".to_string(),
+            host_path: readme_path,
+            digest: readme_digest,
+            bytes: readme_bytes,
+        }];
+        let base_normalized_args = vec![
+            "--crate-name".to_string(),
+            "geozero".to_string(),
+            input_rs_abs.to_string_lossy().into_owned(),
+        ];
+        let manifest_env_ctx = DirectManifestEnvCtx {
+            real_manifest_mount_eligible: false,
+            real_manifest_mount_any_crate_eligible: false,
+            real_out_dir_mount_eligible: false,
+            proactive_manifest_env_key: None,
+            out_dir_env: None,
+            input_rs_abs: &input_rs_abs,
+            direct_extern_crates: &[],
+            base_normalized_args: &base_normalized_args,
+            input_rs_arg_idx: 2,
+            rel_rs_canonical: "src/lib.rs",
+            extra_dep_args: &[],
+            input_rs_is_relative: false,
+            is_workspace_crate: false,
+            has_user_src_remap: false,
+            forced_split_debuginfo: None,
+            clippy_env_options: None,
+            ws_manifest: None,
+            ws_extra_files: &ws_extra_files,
+            git_checkout_ws_layout: Some((&checkout_root, "geozero")),
+            transparent_thinlto_eligible_args: false,
+            stripped_linker_plugin_lto: false,
+            emit_remap_target: None,
+        };
+        let config = Config::default();
+        let mut client_env = HashMap::new();
+        client_env.insert(
+            "CARGO_MANIFEST_DIR".to_string(),
+            crate_dir.to_string_lossy().into_owned(),
+        );
+
+        let make_req = || ExecuteRequest {
+            protocol_version: crate::proto::PROTOCOL_VERSION,
+            input_manifest: vec![InputFile {
+                canonical_path: "src/src/lib.rs".to_string(),
+                digest: "src_digest".to_string(),
+                kind: crate::proto::InputKind::Regular as i32,
+                is_executable: false,
+                symlink_target: String::new(),
+            }],
+            source_bytes: 100,
+            ..Default::default()
+        };
+        let make_mapping = || PathMapping {
+            src_root: crate_dir.clone(),
+            out_dir_root: None,
+            emit_root: emit_root.clone(),
+            dep_dirs: Vec::new(),
+            native_dirs: Vec::new(),
+            canonical_manifest_dir: None,
+            canonical_ws_root: None,
+            ws_manifest_host_path: None,
+            clippy_conf_root: None,
+            synthetic_clippy_conf_dir: None,
+            emit_renames: Vec::new(),
+        };
+
+        // Case 1: Worker supports ws_extra_files & workspace layout and paths are canonicalized.
+        let mut req = make_req();
+        let mut mapping = make_mapping();
+        apply_direct_layout_and_env(
+            &mut req,
+            &mut mapping,
+            &config,
+            &manifest_env_ctx,
+            Some(&crate_dir),
+            &cwd,
+            &client_env,
+            false,
+            false,
+            true,
+            true,
+            true,
+            false,
+        );
+        assert!(
+            req.normalized_env
+                .iter()
+                .any(|v| v.key == "CARGO_MANIFEST_DIR" && v.value == "/__shardc__/ws/geozero")
+        );
+        let ws_extra_readme = format!("{}README.md", crate::action_key::WS_EXTRA_PREFIX);
+        assert!(
+            req.input_manifest
+                .iter()
+                .any(|f| f.canonical_path == ws_extra_readme)
+        );
+        assert_eq!(
+            req.normalized_args.last().map(String::as_str),
+            Some("/__shardc__/ws/geozero/src/lib.rs")
+        );
+        assert_eq!(
+            mapping.canonical_ws_root,
+            Some(lexical_normalize(&checkout_root))
+        );
+
+        let pairs = mapping.replacement_pairs();
+        let rules: Vec<(&[u8], &[u8])> = pairs
+            .iter()
+            .map(|(from, to)| (from.as_slice(), to.as_slice()))
+            .collect();
+        let raw_depfile = b"/__shardc__/emit/libgeozero.rlib: /__shardc__/ws/geozero/src/lib.rs /__shardc__/ws/geozero/src/../../README.md\n";
+        let rewritten_depfile =
+            crate::client::rewrite::rewrite_dep_info_paths(raw_depfile, &rules);
+        let expected_lib = checkout_root.join("geozero").join("src").join("lib.rs");
+        let expected_readme = checkout_root
+            .join("geozero")
+            .join("src")
+            .join("..")
+            .join("..")
+            .join("README.md");
+        let expected_emit = emit_root.join("libgeozero.rlib");
+        let expected_depfile = format!(
+            "{}: {} {}\n",
+            expected_emit.display(),
+            expected_lib.display(),
+            expected_readme.display()
+        );
+        assert_eq!(
+            String::from_utf8(rewritten_depfile).unwrap(),
+            expected_depfile
+        );
+
+        // Case 2: Worker lacks ws_extra_files support -> falls back to /__shardc__/src layout.
+        let mut req_no_worker = make_req();
+        let mut mapping_no_worker = make_mapping();
+        apply_direct_layout_and_env(
+            &mut req_no_worker,
+            &mut mapping_no_worker,
+            &config,
+            &manifest_env_ctx,
+            Some(&crate_dir),
+            &cwd,
+            &client_env,
+            false,
+            false,
+            true,
+            true,
+            false,
+            false,
+        );
+        assert!(
+            !req_no_worker
+                .input_manifest
+                .iter()
+                .any(|f| f.canonical_path == ws_extra_readme)
+        );
+        assert_eq!(mapping_no_worker.canonical_ws_root, None);
+        assert_eq!(
+            req_no_worker.normalized_args.last().map(String::as_str),
+            Some("/__shardc__/src/src/lib.rs")
+        );
+
+        // Case 3: preserve_manifest_env_paths == true -> falls back to /__shardc__/src layout.
+        let mut req_preserved = make_req();
+        let mut mapping_preserved = make_mapping();
+        apply_direct_layout_and_env(
+            &mut req_preserved,
+            &mut mapping_preserved,
+            &config,
+            &manifest_env_ctx,
+            Some(&crate_dir),
+            &cwd,
+            &client_env,
+            true,
+            false,
+            true,
+            true,
+            true,
+            false,
+        );
+        assert!(
+            !req_preserved
+                .input_manifest
+                .iter()
+                .any(|f| f.canonical_path == ws_extra_readme)
+        );
+        assert_eq!(mapping_preserved.canonical_ws_root, None);
+        assert_eq!(
+            req_preserved.normalized_args.last().map(String::as_str),
+            Some("/__shardc__/src/src/lib.rs")
+        );
+    }
+
+    #[test]
+    fn materialize_remote_outputs_records_bidirectional_pair_for_pipelined_rmeta_with_rlib() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let src_root = tmp.path().join("src");
+        let emit_root = tmp.path().join("emit");
+        let dag_root = tmp.path().join("dag");
+        fs::create_dir_all(&src_root).unwrap();
+        fs::create_dir_all(&emit_root).unwrap();
+
+        let dag_store = DagStore::new(dag_root);
+        let rmeta_bytes = b"pipelined-rmeta-bytes".to_vec();
+        let rmeta_digest = blake3::hash(&rmeta_bytes).to_hex().to_string();
+        let rlib_bytes = b"final-rlib-bytes".to_vec();
+        let rlib_digest = blake3::hash(&rlib_bytes).to_hex().to_string();
+
+        let direct_deps = vec![DepEntry {
+            filename: "libdep-111.rlib".to_string(),
+            digest: blake3::hash(b"dep-rlib").to_hex().to_string(),
+            artifact_kind: ArtifactKind::Rlib,
+        }];
+        let native_libs = vec![NativeLibSpec {
+            kind: crate::client::dag::NativeLibKind::Static,
+            name: "foo".to_string(),
+            verbatim: false,
+            bundle: true,
+        }];
+
+        let mapping = PathMapping {
+            src_root,
+            out_dir_root: None,
+            emit_root: emit_root.clone(),
+            dep_dirs: Vec::new(),
+            native_dirs: Vec::new(),
+            canonical_manifest_dir: None,
+            canonical_ws_root: None,
+            ws_manifest_host_path: None,
+            clippy_conf_root: None,
+            synthetic_clippy_conf_dir: None,
+            emit_renames: Vec::new(),
+        };
+
+        let json_line = serde_json::json!({
+            "$message_type": "artifact",
+            "emit": "metadata",
+            "artifact": "/__shardc__/emit/libfoo-123.rmeta",
+        });
+        let delivery = PipelinedMetadataDelivery {
+            rel_path: "libfoo-123.rmeta".to_string(),
+            digest: rmeta_digest.clone(),
+            size_bytes: rmeta_bytes.len() as u64,
+            is_stub: false,
+            data: rmeta_bytes.clone(),
+            json_artifact_line: serde_json::to_vec(&json_line).unwrap(),
+            is_speculative_fast_rmeta: false,
+        };
+        let pipelined_emitted = handle_pipelined_metadata(
+            delivery,
+            &mapping,
+            &dag_store,
+            &direct_deps,
+            &native_libs,
+            None,
+            None,
+            false,
+            Vec::new(),
+        )
+        .expect("pipelined metadata delivery should succeed");
+
+        // Early delivery recorded deps + native_libs via V2 DagBundle, with no rlib_pair yet.
+        assert_eq!(dag_store.load(&rmeta_digest).unwrap(), Some(direct_deps.clone()));
+        assert_eq!(
+            dag_store.load_native_libs(&rmeta_digest).unwrap(),
+            Some(native_libs.clone())
+        );
+        assert_eq!(dag_store.load_rlib_pair(&rmeta_digest).unwrap(), None);
+
+        let result = ActionResult {
+            exit_code: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            outputs: vec![
+                crate::proto::OutputFile {
+                    rel_path: "libfoo-123.rmeta".to_string(),
+                    digest: rmeta_digest.clone(),
+                    size_bytes: rmeta_bytes.len() as u64,
+                    is_executable: false,
+                },
+                crate::proto::OutputFile {
+                    rel_path: "libfoo-123.rlib".to_string(),
+                    digest: rlib_digest.clone(),
+                    size_bytes: rlib_bytes.len() as u64,
+                    is_executable: false,
+                },
+            ],
+            linked_glibc: None,
+            orig_compile_ms: 0,
+            orig_worker_speed_score: 0.0,
+            embeds_canonical_src_path: false,
+            embeds_canonical_out_path: false,
+        };
+        let mut output_blobs = HashMap::new();
+        output_blobs.insert(rmeta_digest.clone(), rmeta_bytes);
+        output_blobs.insert(rlib_digest.clone(), rlib_bytes);
+
+        let out = materialize_remote_outputs(
+            &result,
+            &output_blobs,
+            &HashMap::new(),
+            &mapping,
+            &HashMap::new(),
+            &dag_store,
+            &direct_deps,
+            Some(&pipelined_emitted),
+            false,
+            false,
+            false,
+            false,
+            false,
+            false,
+            &native_libs,
+            None,
+            None,
+        )
+        .unwrap_or_else(|_| panic!("materialize_remote_outputs should succeed"));
+        assert_eq!(out.exit_code, 0);
+
+        assert_eq!(
+            dag_store.load_rmeta_pair(&rlib_digest).unwrap(),
+            Some(RmetaPair {
+                filename: "libfoo-123.rmeta".to_string(),
+                digest: rmeta_digest.clone(),
+            })
+        );
+        assert_eq!(
+            dag_store.load_rlib_pair(&rmeta_digest).unwrap(),
+            Some(RlibPair {
+                filename: "libfoo-123.rlib".to_string(),
+                digest: rlib_digest.clone(),
+            })
+        );
+        assert_eq!(dag_store.load(&rlib_digest).unwrap(), Some(direct_deps));
+        assert_eq!(
+            dag_store.load_native_libs(&rlib_digest).unwrap(),
+            Some(native_libs)
         );
     }
 }

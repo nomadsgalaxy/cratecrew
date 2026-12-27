@@ -2639,6 +2639,7 @@ fn main() {
                 }),
                 real_ws_manifest_root: None,
                 post_link_bg_tx: None,
+                fast_rmeta: None,
             },
             cancel_rx,
             uploader.clone(),
@@ -2739,6 +2740,7 @@ fn main() {
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
                 binary_delta: None,
+                fast_rmeta_mismatch: false,
             })),
         })
         .await

@@ -3,6 +3,7 @@ use std::fs;
 use std::io::Read;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
 
 use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
@@ -64,6 +65,27 @@ pub struct RlibPair {
     pub digest: String,
 }
 
+pub const DAG_BUNDLE_VERSION: u32 = 2;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DagBundle {
+    pub v: u32,
+    pub deps: Vec<DepEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub native_libs: Vec<NativeLibSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rmeta_pair: Option<RmetaPair>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rlib_pair: Option<RlibPair>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_glibc: Option<(u32, u32)>,
+}
+
+enum LoadedDagFile {
+    V1Deps(Vec<DepEntry>),
+    V2Bundle(DagBundle),
+}
+
 fn is_valid_dep_filename(filename: &str) -> bool {
     !filename.is_empty()
         && filename != "."
@@ -99,7 +121,7 @@ fn resolve_or_insert_dir_idx(
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedDepFile {
     pub local_path: PathBuf,
     pub canonical_path: String,
@@ -219,7 +241,7 @@ pub fn filter_native_libs_for_dag_record(
     out
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedDeps {
     pub files: Vec<ResolvedDepFile>,
     pub direct_dep_entries: Vec<DepEntry>,
@@ -270,6 +292,54 @@ impl ResolvedDeps {
             });
         }
         max_ver.map(|(major, minor)| crate::proto::GlibcVersion { major, minor })
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ResolvedDepsWire {
+    pub files: Vec<ResolvedDepFile>,
+    pub direct_dep_entries: Vec<DepEntry>,
+    pub direct_extern_canonical: Vec<(PathBuf, String)>,
+    pub extra_dep_dirs: Vec<SearchDir>,
+    pub has_so_inputs: bool,
+    pub has_dylib_inputs: bool,
+    pub stub_bytes_to_hydrate: u64,
+    pub native_libs: Vec<NativeLibSpec>,
+    pub has_shadow_tainted_inputs: bool,
+    pub has_rebuilt_inputs: bool,
+}
+
+impl From<ResolvedDeps> for ResolvedDepsWire {
+    fn from(d: ResolvedDeps) -> Self {
+        Self {
+            files: d.files,
+            direct_dep_entries: d.direct_dep_entries,
+            direct_extern_canonical: d.direct_extern_canonical.into_iter().collect(),
+            extra_dep_dirs: d.extra_dep_dirs,
+            has_so_inputs: d.has_so_inputs,
+            has_dylib_inputs: d.has_dylib_inputs,
+            stub_bytes_to_hydrate: d.stub_bytes_to_hydrate,
+            native_libs: d.native_libs,
+            has_shadow_tainted_inputs: d.has_shadow_tainted_inputs,
+            has_rebuilt_inputs: d.has_rebuilt_inputs,
+        }
+    }
+}
+
+impl From<ResolvedDepsWire> for ResolvedDeps {
+    fn from(w: ResolvedDepsWire) -> Self {
+        Self {
+            files: w.files,
+            direct_dep_entries: w.direct_dep_entries,
+            direct_extern_canonical: w.direct_extern_canonical.into_iter().collect(),
+            extra_dep_dirs: w.extra_dep_dirs,
+            has_so_inputs: w.has_so_inputs,
+            has_dylib_inputs: w.has_dylib_inputs,
+            stub_bytes_to_hydrate: w.stub_bytes_to_hydrate,
+            native_libs: w.native_libs,
+            has_shadow_tainted_inputs: w.has_shadow_tainted_inputs,
+            has_rebuilt_inputs: w.has_rebuilt_inputs,
+        }
     }
 }
 
@@ -698,15 +768,19 @@ fn find_matching_dep_in_dirs_memo(
     found
 }
 
-fn find_matching_dep_in_dirs_sync(
+fn find_matching_dep_in_dirs_sync<F>(
     info_memo: &mut HashMap<PathBuf, DepFileInfo>,
     dir_lookup: &mut DirFileLookup<'_>,
     filename: &str,
     expected_digest: &str,
-) -> Option<(usize, PathBuf, DepFileInfo)> {
+    inspect_file: &F,
+) -> Option<(usize, PathBuf, DepFileInfo)>
+where
+    F: Fn(&Path) -> Option<DepFileInfo>,
+{
     let mut found = None;
     dir_lookup.for_each_candidate(filename, |dir_idx, candidate| {
-        if let Some(info) = DagStore::inspect_dep_file_memo(info_memo, candidate)
+        if let Some(info) = DagStore::inspect_dep_file_memo(info_memo, candidate, inspect_file)
             && info.digest == expected_digest
         {
             found = Some((dir_idx, candidate.to_path_buf(), info));
@@ -717,14 +791,108 @@ fn find_matching_dep_in_dirs_sync(
     found
 }
 
+#[derive(Debug, Default)]
+pub struct DagReadCache {
+    deps: RwLock<HashMap<(PathBuf, String), Vec<DepEntry>>>,
+    rmeta_pairs: RwLock<HashMap<(PathBuf, String), RmetaPair>>,
+    rlib_pairs: RwLock<HashMap<(PathBuf, String), RlibPair>>,
+    linked_glibc: RwLock<HashMap<(PathBuf, String), (u32, u32)>>,
+    native_libs: RwLock<HashMap<(PathBuf, String), Vec<NativeLibSpec>>>,
+    shadow_tainted: RwLock<HashSet<(PathBuf, String)>>,
+}
+
+impl DagReadCache {
+    const MAX_ENTRIES: usize = 65_536;
+
+    fn get_map<V: Clone>(
+        lock: &RwLock<HashMap<(PathBuf, String), V>>,
+        root: &Path,
+        digest: &str,
+    ) -> Option<V> {
+        let key = (root.to_path_buf(), digest.to_string());
+        lock.read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned()
+    }
+
+    fn insert_map<V>(
+        lock: &RwLock<HashMap<(PathBuf, String), V>>,
+        root: &Path,
+        digest: &str,
+        val: V,
+    ) {
+        let key = (root.to_path_buf(), digest.to_string());
+        let mut guard = lock.write().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= Self::MAX_ENTRIES && !guard.contains_key(&key) {
+            guard.clear();
+        }
+        guard.insert(key, val);
+    }
+
+    fn remove_map<V>(
+        lock: &RwLock<HashMap<(PathBuf, String), V>>,
+        root: &Path,
+        digest: &str,
+    ) {
+        let key = (root.to_path_buf(), digest.to_string());
+        lock.write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
+    }
+
+    fn contains_set(
+        lock: &RwLock<HashSet<(PathBuf, String)>>,
+        root: &Path,
+        digest: &str,
+    ) -> bool {
+        let key = (root.to_path_buf(), digest.to_string());
+        lock.read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&key)
+    }
+
+    fn insert_set(lock: &RwLock<HashSet<(PathBuf, String)>>, root: &Path, digest: &str) {
+        let key = (root.to_path_buf(), digest.to_string());
+        let mut guard = lock.write().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= Self::MAX_ENTRIES && !guard.contains(&key) {
+            guard.clear();
+        }
+        guard.insert(key);
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DagStore {
     root: PathBuf,
+    cache: Option<Arc<DagReadCache>>,
+    skip_bidirectional_pair_writes: bool,
 }
 
 impl DagStore {
     pub fn new(root: PathBuf) -> Self {
-        Self { root }
+        Self {
+            root,
+            cache: None,
+            skip_bidirectional_pair_writes: false,
+        }
+    }
+
+    pub fn with_read_cache(root: PathBuf, cache: Arc<DagReadCache>) -> Self {
+        Self {
+            root,
+            cache: Some(cache),
+            skip_bidirectional_pair_writes: false,
+        }
+    }
+
+    pub fn with_skip_bidirectional_pair_writes(mut self, skip: bool) -> Self {
+        self.skip_bidirectional_pair_writes = skip;
+        self
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
     }
 
     fn entry_path(&self, output_digest: &str) -> anyhow::Result<PathBuf> {
@@ -772,17 +940,178 @@ impl DagStore {
         Ok(())
     }
 
+    fn validate_bundle_pairs(bundle: &DagBundle) -> anyhow::Result<()> {
+        if let Some(ref pair) = bundle.rmeta_pair {
+            CasStore::validate_digest(&pair.digest)?;
+            anyhow::ensure!(
+                is_valid_rmeta_filename(&pair.filename),
+                "invalid rmeta pair filename: {:?}",
+                pair.filename
+            );
+        }
+        if let Some(ref pair) = bundle.rlib_pair {
+            CasStore::validate_digest(&pair.digest)?;
+            anyhow::ensure!(
+                is_valid_rlib_filename(&pair.filename),
+                "invalid rlib pair filename: {:?}",
+                pair.filename
+            );
+        }
+        Ok(())
+    }
+
+    fn load_entry_file(&self, output_digest: &str) -> anyhow::Result<Option<LoadedDagFile>> {
+        let path = self.entry_path(output_digest)?;
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let first_non_ws = bytes.iter().copied().find(|b| !b.is_ascii_whitespace());
+        match first_non_ws {
+            Some(b'[') => {
+                let deps: Vec<DepEntry> = serde_json::from_slice(&bytes)?;
+                Ok(Some(LoadedDagFile::V1Deps(deps)))
+            }
+            Some(b'{') => {
+                let bundle: DagBundle = serde_json::from_slice(&bytes)?;
+                if bundle.v != DAG_BUNDLE_VERSION {
+                    return Ok(None);
+                }
+                Ok(Some(LoadedDagFile::V2Bundle(bundle)))
+            }
+            _ => {
+                let deps: Vec<DepEntry> = serde_json::from_slice(&bytes)?;
+                Ok(Some(LoadedDagFile::V1Deps(deps)))
+            }
+        }
+    }
+
+    /// Atomically persists a coalesced V2 `DagBundle` to `<output_digest>.json`.
+    pub fn record_bundle(&self, output_digest: &str, bundle: &DagBundle) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            bundle.v == DAG_BUNDLE_VERSION,
+            "unexpected DagBundle version: {}",
+            bundle.v
+        );
+        let stripped;
+        let to_write = if self.skip_bidirectional_pair_writes
+            && (bundle.rmeta_pair.is_some() || bundle.rlib_pair.is_some())
+        {
+            stripped = DagBundle {
+                rmeta_pair: None,
+                rlib_pair: None,
+                ..bundle.clone()
+            };
+            &stripped
+        } else {
+            bundle
+        };
+        Self::validate_bundle_pairs(to_write)?;
+        let final_path = self.entry_path(output_digest)?;
+        Self::write_json_atomic(&final_path, to_write)
+    }
+
     pub fn record(&self, output_digest: &str, deps: &[DepEntry]) -> anyhow::Result<()> {
         let final_path = self.entry_path(output_digest)?;
+        if let Ok(Some(LoadedDagFile::V2Bundle(mut b))) = self.load_entry_file(output_digest) {
+            b.deps = deps.to_vec();
+            return Self::write_json_atomic(&final_path, &b);
+        }
         Self::write_json_atomic(&final_path, &deps)
     }
 
     pub fn load(&self, output_digest: &str) -> anyhow::Result<Option<Vec<DepEntry>>> {
-        let path = self.entry_path(output_digest)?;
-        match fs::read(&path) {
-            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e.into()),
+        if let Some(ref cache) = self.cache
+            && let Some(cached) = DagReadCache::get_map(&cache.deps, &self.root, output_digest)
+        {
+            return Ok(Some(cached));
+        }
+        self.load_from_disk(output_digest, false)
+    }
+
+    /// Reads `<output_digest>.json` directly from disk, bypassing `DagReadCache`,
+    /// and refreshes `cache.deps` if present.
+    ///
+    /// Needed because a deterministic `.rmeta` (or `.rlib`) digest can be produced
+    /// across builds whose upstream proc-macro `.so` or dependency digests differ
+    /// (e.g. `SHARDC_NO_CACHE=1` Run 1A followed by cloud-AC-hit Run 1D in the same
+    /// daemon), making `DagReadCache.deps` stale until refreshed.
+    pub fn load_uncached(&self, output_digest: &str) -> anyhow::Result<Option<Vec<DepEntry>>> {
+        self.load_from_disk(output_digest, true)
+    }
+
+    fn load_from_disk(
+        &self,
+        output_digest: &str,
+        refresh_stale: bool,
+    ) -> anyhow::Result<Option<Vec<DepEntry>>> {
+        match self.load_entry_file(output_digest)? {
+            None => Ok(None),
+            Some(LoadedDagFile::V1Deps(deps)) => {
+                if let Some(ref cache) = self.cache {
+                    DagReadCache::insert_map(
+                        &cache.deps,
+                        &self.root,
+                        output_digest,
+                        deps.clone(),
+                    );
+                }
+                Ok(Some(deps))
+            }
+            Some(LoadedDagFile::V2Bundle(b)) => {
+                if let Some(ref cache) = self.cache {
+                    DagReadCache::insert_map(
+                        &cache.deps,
+                        &self.root,
+                        output_digest,
+                        b.deps.clone(),
+                    );
+                    DagReadCache::insert_map(
+                        &cache.native_libs,
+                        &self.root,
+                        output_digest,
+                        b.native_libs,
+                    );
+                    if let Some(pair) = b.rmeta_pair.filter(|p| {
+                        CasStore::validate_digest(&p.digest).is_ok()
+                            && is_valid_rmeta_filename(&p.filename)
+                    }) {
+                        DagReadCache::insert_map(
+                            &cache.rmeta_pairs,
+                            &self.root,
+                            output_digest,
+                            pair,
+                        );
+                    } else if refresh_stale {
+                        DagReadCache::remove_map(&cache.rmeta_pairs, &self.root, output_digest);
+                    }
+                    if let Some(pair) = b.rlib_pair.filter(|p| {
+                        CasStore::validate_digest(&p.digest).is_ok()
+                            && is_valid_rlib_filename(&p.filename)
+                    }) {
+                        DagReadCache::insert_map(
+                            &cache.rlib_pairs,
+                            &self.root,
+                            output_digest,
+                            pair,
+                        );
+                    } else if refresh_stale {
+                        DagReadCache::remove_map(&cache.rlib_pairs, &self.root, output_digest);
+                    }
+                    if let Some(ver) = b.linked_glibc {
+                        DagReadCache::insert_map(
+                            &cache.linked_glibc,
+                            &self.root,
+                            output_digest,
+                            ver,
+                        );
+                    } else if refresh_stale {
+                        DagReadCache::remove_map(&cache.linked_glibc, &self.root, output_digest);
+                    }
+                }
+                Ok(Some(b.deps))
+            }
         }
     }
 
@@ -813,10 +1142,35 @@ impl DagStore {
             filename: rmeta_filename.to_string(),
             digest: rmeta_digest.to_string(),
         };
+        if let Ok(Some(LoadedDagFile::V2Bundle(mut b))) = self.load_entry_file(rlib_digest) {
+            let entry_path = self.entry_path(rlib_digest)?;
+            b.rmeta_pair = Some(pair);
+            return Self::write_json_atomic(&entry_path, &b);
+        }
         Self::write_json_atomic(&final_path, &pair)
     }
 
     pub fn load_rmeta_pair(&self, rlib_digest: &str) -> anyhow::Result<Option<RmetaPair>> {
+        if let Some(ref cache) = self.cache
+            && let Some(cached) = DagReadCache::get_map(&cache.rmeta_pairs, &self.root, rlib_digest)
+        {
+            return Ok(Some(cached));
+        }
+        if let Some(LoadedDagFile::V2Bundle(b)) = self.load_entry_file(rlib_digest)?
+            && let Some(pair) = b.rmeta_pair
+            && CasStore::validate_digest(&pair.digest).is_ok()
+            && is_valid_rmeta_filename(&pair.filename)
+        {
+            if let Some(ref cache) = self.cache {
+                DagReadCache::insert_map(
+                    &cache.rmeta_pairs,
+                    &self.root,
+                    rlib_digest,
+                    pair.clone(),
+                );
+            }
+            return Ok(Some(pair));
+        }
         let path = self.rmeta_pair_path(rlib_digest)?;
         let bytes = match fs::read(&path) {
             Ok(bytes) => bytes,
@@ -828,6 +1182,14 @@ impl DagStore {
             || !is_valid_rmeta_filename(&pair.filename)
         {
             return Ok(None);
+        }
+        if let Some(ref cache) = self.cache {
+            DagReadCache::insert_map(
+                &cache.rmeta_pairs,
+                &self.root,
+                rlib_digest,
+                pair.clone(),
+            );
         }
         Ok(Some(pair))
     }
@@ -859,21 +1221,76 @@ impl DagStore {
             filename: rlib_filename.to_string(),
             digest: rlib_digest.to_string(),
         };
+        if let Ok(Some(LoadedDagFile::V2Bundle(mut b))) = self.load_entry_file(rmeta_digest) {
+            let entry_path = self.entry_path(rmeta_digest)?;
+            b.rlib_pair = Some(pair);
+            return Self::write_json_atomic(&entry_path, &b);
+        }
         Self::write_json_atomic(&final_path, &pair)
     }
 
     pub fn load_rlib_pair(&self, rmeta_digest: &str) -> anyhow::Result<Option<RlibPair>> {
+        if let Some(ref cache) = self.cache
+            && let Some(cached) = DagReadCache::get_map(&cache.rlib_pairs, &self.root, rmeta_digest)
+        {
+            return Ok(Some(cached));
+        }
+        self.load_rlib_pair_uncached(rmeta_digest)
+    }
+
+    /// Reads `<rmeta_digest>.json` (V2 bundle) or `<rmeta_digest>.rlib.json` directly from disk,
+    /// bypassing `DagReadCache`, and updates the cache with the latest mapping if present.
+    ///
+    /// Needed because a deterministic `.rmeta` digest can be paired with a newer `.rlib`
+    /// digest across builds (e.g., `SHARDC_NO_CACHE=1` or speculative `fast-rmeta` Phase A
+    /// followed by Phase B overwriting `<rmeta_digest>.rlib.json`) while the daemon's
+    /// `DagReadCache` still holds the previous build's `RlibPair`.
+    pub fn load_rlib_pair_uncached(&self, rmeta_digest: &str) -> anyhow::Result<Option<RlibPair>> {
+        let mut saw_v2_bundle = false;
+        if let Some(LoadedDagFile::V2Bundle(b)) = self.load_entry_file(rmeta_digest)? {
+            saw_v2_bundle = true;
+            if let Some(pair) = b.rlib_pair
+                && CasStore::validate_digest(&pair.digest).is_ok()
+                && is_valid_rlib_filename(&pair.filename)
+            {
+                if let Some(ref cache) = self.cache {
+                    DagReadCache::insert_map(
+                        &cache.rlib_pairs,
+                        &self.root,
+                        rmeta_digest,
+                        pair.clone(),
+                    );
+                }
+                return Ok(Some(pair));
+            }
+        }
         let path = self.rlib_pair_path(rmeta_digest)?;
         let bytes = match fs::read(&path) {
             Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if saw_v2_bundle && let Some(ref cache) = self.cache {
+                    DagReadCache::remove_map(&cache.rlib_pairs, &self.root, rmeta_digest);
+                }
+                return Ok(None);
+            }
             Err(e) => return Err(e.into()),
         };
         let pair: RlibPair = serde_json::from_slice(&bytes)?;
         if CasStore::validate_digest(&pair.digest).is_err()
             || !is_valid_rlib_filename(&pair.filename)
         {
+            if saw_v2_bundle && let Some(ref cache) = self.cache {
+                DagReadCache::remove_map(&cache.rlib_pairs, &self.root, rmeta_digest);
+            }
             return Ok(None);
+        }
+        if let Some(ref cache) = self.cache {
+            DagReadCache::insert_map(
+                &cache.rlib_pairs,
+                &self.root,
+                rmeta_digest,
+                pair.clone(),
+            );
         }
         Ok(Some(pair))
     }
@@ -889,11 +1306,17 @@ impl DagStore {
             .join(format!("{digest}.glibc.json")))
     }
 
-    /// Atomically persists `<digest>.glibc.json` recording the glibc version `(major, minor)`
-    /// against which a `.so` artifact (`digest`) was linked (`G_built`).
+    /// Atomically persists `<digest>.glibc.json` (or updates an existing V2 `<digest>.json`)
+    /// recording the glibc version `(major, minor)` against which a `.so` artifact (`digest`)
+    /// was linked (`G_built`).
     /// Automatically covered by `prune_expired_dag_files` (which sweeps all `*.json` files).
     pub fn record_linked_glibc(&self, digest: &str, glibc: (u32, u32)) -> anyhow::Result<()> {
         let final_path = self.linked_glibc_path(digest)?;
+        if let Ok(Some(LoadedDagFile::V2Bundle(mut b))) = self.load_entry_file(digest) {
+            let entry_path = self.entry_path(digest)?;
+            b.linked_glibc = Some(glibc);
+            return Self::write_json_atomic(&entry_path, &b);
+        }
         let record = LinkedGlibcRecord {
             major: glibc.0,
             minor: glibc.1,
@@ -903,6 +1326,19 @@ impl DagStore {
 
     /// Loads the persisted `(major, minor)` glibc version for `digest`, or `Ok(None)` if absent.
     pub fn load_linked_glibc(&self, digest: &str) -> anyhow::Result<Option<(u32, u32)>> {
+        if let Some(ref cache) = self.cache
+            && let Some(cached) = DagReadCache::get_map(&cache.linked_glibc, &self.root, digest)
+        {
+            return Ok(Some(cached));
+        }
+        if let Some(LoadedDagFile::V2Bundle(b)) = self.load_entry_file(digest)?
+            && let Some(ver) = b.linked_glibc
+        {
+            if let Some(ref cache) = self.cache {
+                DagReadCache::insert_map(&cache.linked_glibc, &self.root, digest, ver);
+            }
+            return Ok(Some(ver));
+        }
         let path = self.linked_glibc_path(digest)?;
         let bytes = match fs::read(&path) {
             Ok(bytes) => bytes,
@@ -910,7 +1346,11 @@ impl DagStore {
             Err(e) => return Err(e.into()),
         };
         let record: LinkedGlibcRecord = serde_json::from_slice(&bytes)?;
-        Ok(Some((record.major, record.minor)))
+        let ver = (record.major, record.minor);
+        if let Some(ref cache) = self.cache {
+            DagReadCache::insert_map(&cache.linked_glibc, &self.root, digest, ver);
+        }
+        Ok(Some(ver))
     }
 
     fn native_libs_path(&self, digest: &str) -> anyhow::Result<PathBuf> {
@@ -924,7 +1364,8 @@ impl DagStore {
             .join(format!("{digest}.libs.json")))
     }
 
-    /// Atomically persists `<output_digest>.libs.json` recording path-independent `-l` specs.
+    /// Atomically persists `<output_digest>.libs.json` (or updates an existing V2 `<output_digest>.json`)
+    /// recording path-independent `-l` specs.
     /// Automatically covered by `prune_expired_dag_files` (which sweeps all `*.json` files).
     pub fn record_native_libs(
         &self,
@@ -932,11 +1373,32 @@ impl DagStore {
         libs: &[NativeLibSpec],
     ) -> anyhow::Result<()> {
         let final_path = self.native_libs_path(output_digest)?;
+        if let Ok(Some(LoadedDagFile::V2Bundle(mut b))) = self.load_entry_file(output_digest) {
+            let entry_path = self.entry_path(output_digest)?;
+            b.native_libs = libs.to_vec();
+            return Self::write_json_atomic(&entry_path, &b);
+        }
         Self::write_json_atomic(&final_path, &libs)
     }
 
     /// Loads persisted `-l` specs for `digest`, or `Ok(None)` if absent.
     pub fn load_native_libs(&self, digest: &str) -> anyhow::Result<Option<Vec<NativeLibSpec>>> {
+        if let Some(ref cache) = self.cache
+            && let Some(cached) = DagReadCache::get_map(&cache.native_libs, &self.root, digest)
+        {
+            return Ok(Some(cached));
+        }
+        if let Some(LoadedDagFile::V2Bundle(b)) = self.load_entry_file(digest)? {
+            if let Some(ref cache) = self.cache {
+                DagReadCache::insert_map(
+                    &cache.native_libs,
+                    &self.root,
+                    digest,
+                    b.native_libs.clone(),
+                );
+            }
+            return Ok(Some(b.native_libs));
+        }
         let path = self.native_libs_path(digest)?;
         let bytes = match fs::read(&path) {
             Ok(bytes) => bytes,
@@ -944,6 +1406,9 @@ impl DagStore {
             Err(e) => return Err(e.into()),
         };
         let libs: Vec<NativeLibSpec> = serde_json::from_slice(&bytes)?;
+        if let Some(ref cache) = self.cache {
+            DagReadCache::insert_map(&cache.native_libs, &self.root, digest, libs.clone());
+        }
         Ok(Some(libs))
     }
 
@@ -1127,16 +1592,26 @@ impl DagStore {
     /// Fast check returning `true` iff `<digest>.taint.json` exists and parses with
     /// `version == SHADOW_TAINT_RECORD_VERSION` (returns `false` on invalid digest / missing / corrupt).
     pub fn is_shadow_tainted(&self, artifact_digest: &str) -> bool {
+        if let Some(ref cache) = self.cache
+            && DagReadCache::contains_set(&cache.shadow_tainted, &self.root, artifact_digest)
+        {
+            return true;
+        }
         let Ok(path) = self.shadow_taint_path(artifact_digest) else {
             return false;
         };
         if !path.is_file() {
             return false;
         }
-        self.load_shadow_taint(artifact_digest)
+        let tainted = self
+            .load_shadow_taint(artifact_digest)
             .ok()
             .flatten()
-            .is_some()
+            .is_some();
+        if tainted && let Some(ref cache) = self.cache {
+            DagReadCache::insert_set(&cache.shadow_tainted, &self.root, artifact_digest);
+        }
+        tainted
     }
 
     /// Returns `<dag_root>/<ab>/<cd>/<digest>.rebuild.lock` (validating `artifact_digest`),
@@ -1159,6 +1634,9 @@ impl DagStore {
         rmeta_filename: &str,
         rmeta_digest: &str,
     ) -> anyhow::Result<()> {
+        if self.skip_bidirectional_pair_writes {
+            return Ok(());
+        }
         CasStore::validate_digest(rlib_digest)?;
         CasStore::validate_digest(rmeta_digest)?;
         anyhow::ensure!(
@@ -1194,14 +1672,18 @@ impl DagStore {
         Ok(hasher.finalize().to_hex().to_string())
     }
 
-    fn inspect_dep_file_memo(
+    fn inspect_dep_file_memo<F>(
         memo: &mut HashMap<PathBuf, DepFileInfo>,
         path: &Path,
-    ) -> Option<DepFileInfo> {
+        inspect_file: &F,
+    ) -> Option<DepFileInfo>
+    where
+        F: Fn(&Path) -> Option<DepFileInfo>,
+    {
         if let Some(info) = memo.get(path) {
             return Some(info.clone());
         }
-        let info = crate::client::cache::inspect_dep_file_uncached(path).ok()?;
+        let info = inspect_file(path)?;
         memo.insert(path.to_path_buf(), info.clone());
         Some(info)
     }
@@ -1220,6 +1702,26 @@ impl DagStore {
         dep_search_dirs: &[SearchDir],
         prefer_rmeta: bool,
     ) -> Option<ResolvedDeps> {
+        let direct_extern_paths: Vec<PathBuf> =
+            direct_externs.iter().map(|e| e.path.clone()).collect();
+        self.resolve_transitive_closure_in_process(
+            &direct_extern_paths,
+            dep_search_dirs,
+            prefer_rmeta,
+            |p| crate::client::cache::inspect_dep_file_uncached(p).ok(),
+        )
+    }
+
+    pub fn resolve_transitive_closure_in_process<F>(
+        &self,
+        direct_extern_paths: &[PathBuf],
+        dep_search_dirs: &[SearchDir],
+        prefer_rmeta: bool,
+        inspect_file: F,
+    ) -> Option<ResolvedDeps>
+    where
+        F: Fn(&Path) -> Option<DepFileInfo>,
+    {
         let mut info_memo: HashMap<PathBuf, DepFileInfo> = HashMap::new();
         let mut visited_digests: HashSet<String> = HashSet::new();
         let mut queue: VecDeque<String> = VecDeque::new();
@@ -1232,17 +1734,17 @@ impl DagStore {
         let mut seen_direct_entries: HashSet<(String, String)> = HashSet::new();
         let mut direct_extern_canonical: HashMap<PathBuf, String> = HashMap::new();
 
-        for ext in direct_externs {
-            let filename = ext.path.file_name()?.to_str()?.to_string();
+        for ext_path in direct_extern_paths {
+            let filename = ext_path.file_name()?.to_str()?.to_string();
             if filename.is_empty() || filename.contains('\0') {
                 return None;
             }
-            let parent = ext.path.parent()?.to_path_buf();
+            let parent = ext_path.parent()?.to_path_buf();
             let dir_idx = resolve_or_insert_dir_idx(&mut dir_list, &mut extra_dep_dirs, &parent);
 
-            let orig_info = Self::inspect_dep_file_memo(&mut info_memo, &ext.path)?;
+            let orig_info = Self::inspect_dep_file_memo(&mut info_memo, ext_path, &inspect_file)?;
             record_hydrate_stub_size(&mut hydrate_stub_sizes, &orig_info);
-            let orig_kind = ArtifactKind::from_path(&ext.path);
+            let orig_kind = ArtifactKind::from_path(ext_path);
 
             if seen_direct_entries.insert((filename.clone(), orig_info.digest.clone())) {
                 direct_dep_entries.push(DepEntry {
@@ -1257,7 +1759,8 @@ impl DagStore {
                 && let Some(pair) = self.valid_rmeta_pair_for_rlib(&orig_info.digest)
             {
                 let rmeta_path = parent.join(&pair.filename);
-                if let Some(rmeta_info) = Self::inspect_dep_file_memo(&mut info_memo, &rmeta_path)
+                if let Some(rmeta_info) =
+                    Self::inspect_dep_file_memo(&mut info_memo, &rmeta_path, &inspect_file)
                     && rmeta_info.digest == pair.digest
                 {
                     Some((pair.filename, rmeta_path, rmeta_info))
@@ -1277,9 +1780,11 @@ impl DagStore {
                         && let Some(rmeta_pair) = self.load_rmeta_pair(&orig_info.digest).ok().flatten()
                     {
                         let companion_path = parent.join(&rmeta_pair.filename);
-                        if let Some(rmeta_info) =
-                            Self::inspect_dep_file_memo(&mut info_memo, &companion_path)
-                            && rmeta_info.digest == rmeta_pair.digest
+                        if let Some(rmeta_info) = Self::inspect_dep_file_memo(
+                            &mut info_memo,
+                            &companion_path,
+                            &inspect_file,
+                        ) && rmeta_info.digest == rmeta_pair.digest
                         {
                             record_hydrate_stub_size(&mut hydrate_stub_sizes, &rmeta_info);
                             accum.push(
@@ -1291,11 +1796,11 @@ impl DagStore {
                             );
                         }
                     }
-                    (filename, ext.path.clone(), orig_info, orig_kind)
+                    (filename, ext_path.clone(), orig_info, orig_kind)
                 };
 
             direct_extern_canonical.insert(
-                ext.path.clone(),
+                ext_path.clone(),
                 format!("{CANONICAL_PREFIX}/deps/{dir_idx}/{used_filename}"),
             );
 
@@ -1316,173 +1821,67 @@ impl DagStore {
         let mut seen_edges: HashSet<(String, String, ArtifactKind)> = HashSet::new();
 
         while let Some(digest) = queue.pop_front() {
-            let entries = self.load(&digest).ok()??;
-            for entry in entries {
-                if !is_valid_dep_filename(&entry.filename) {
-                    return None;
-                }
-                if !seen_edges.insert((
-                    entry.digest.clone(),
-                    entry.filename.clone(),
-                    entry.artifact_kind,
-                )) {
-                    continue;
-                }
-
-                if prefer_rmeta {
-                    if entry.artifact_kind == ArtifactKind::Rlib
-                        && let Some(pair) = self.valid_rmeta_pair_for_rlib(&entry.digest)
-                        && let Some((dir_idx, matched_path, info)) = find_matching_dep_in_dirs_sync(
-                            &mut info_memo,
-                            &mut dir_lookup,
-                            &pair.filename,
-                            &pair.digest,
-                        )
-                    {
-                        record_hydrate_stub_size(&mut hydrate_stub_sizes, &info);
-                        accum.push(
-                            self,
-                            matched_path,
-                            format!("deps/{dir_idx}/{}", pair.filename),
-                            &info,
-                            ArtifactKind::Rmeta,
-                        );
-                        if visited_digests.insert(pair.digest.clone()) {
-                            queue.push_back(pair.digest);
-                        }
+            let mut entries = self.load(&digest).ok()??;
+            let mut refreshed_entries = false;
+            'retry_digest: loop {
+                let mut need_refresh = false;
+                for entry in &entries {
+                    if !is_valid_dep_filename(&entry.filename) {
+                        return None;
+                    }
+                    let edge_key = (
+                        entry.digest.clone(),
+                        entry.filename.clone(),
+                        entry.artifact_kind,
+                    );
+                    if seen_edges.contains(&edge_key) {
                         continue;
                     }
 
-                    let (dir_idx, matched_path, info) = find_matching_dep_in_dirs_sync(
-                        &mut info_memo,
-                        &mut dir_lookup,
-                        &entry.filename,
-                        &entry.digest,
-                    )
-                    .or_else(|| {
-                        accum.find_rebuilt_dep_in_dirs(&info_memo, &dir_list, &entry.filename)
-                    })?;
-                    record_hydrate_stub_size(&mut hydrate_stub_sizes, &info);
-                    accum.push(
-                        self,
-                        matched_path,
-                        format!("deps/{dir_idx}/{}", entry.filename),
-                        &info,
-                        entry.artifact_kind,
-                    );
-                    if visited_digests.insert(info.digest.clone()) {
-                        queue.push_back(info.digest);
-                    }
-                    continue;
-                }
-
-                match entry.artifact_kind {
-                    ArtifactKind::Rmeta => {
-                        let rlib_pair = self.load_rlib_pair(&entry.digest).ok().flatten()?;
-                        let (dir_idx, rlib_path, rlib_info) = find_matching_dep_in_dirs_sync(
-                            &mut info_memo,
-                            &mut dir_lookup,
-                            &rlib_pair.filename,
-                            &rlib_pair.digest,
-                        )
-                        .or_else(|| {
-                            accum.find_rebuilt_dep_in_dirs(
-                                &info_memo,
-                                &dir_list,
-                                &rlib_pair.filename,
-                            )
-                        })?;
-                        record_hydrate_stub_size(&mut hydrate_stub_sizes, &rlib_info);
-                        accum.push(
-                            self,
-                            rlib_path.clone(),
-                            format!("deps/{dir_idx}/{}", rlib_pair.filename),
-                            &rlib_info,
-                            ArtifactKind::Rlib,
-                        );
-
-                        if let Some(dir_path) = rlib_path.parent() {
-                            let companion_path = dir_path.join(&entry.filename);
-                            if let Some(companion_info) =
-                                Self::inspect_dep_file_memo(&mut info_memo, &companion_path)
-                                && (companion_info.digest == entry.digest
-                                    || rlib_info.digest != rlib_pair.digest)
-                            {
-                                record_hydrate_stub_size(&mut hydrate_stub_sizes, &companion_info);
-                                accum.push(
-                                    self,
-                                    companion_path,
-                                    format!("deps/{dir_idx}/{}", entry.filename),
-                                    &companion_info,
-                                    ArtifactKind::Rmeta,
-                                );
-                            }
-                        }
-
-                        let next_digest = if self.load(&rlib_info.digest).ok().flatten().is_some() {
-                            rlib_info.digest
-                        } else {
-                            entry.digest
-                        };
-                        if visited_digests.insert(next_digest.clone()) {
-                            queue.push_back(next_digest);
-                        }
-                    }
-                    ArtifactKind::Rlib => {
-                        let (dir_idx, matched_path, info) = find_matching_dep_in_dirs_sync(
-                            &mut info_memo,
-                            &mut dir_lookup,
-                            &entry.filename,
-                            &entry.digest,
-                        )
-                        .or_else(|| {
-                            accum.find_rebuilt_dep_in_dirs(&info_memo, &dir_list, &entry.filename)
-                        })?;
-                        record_hydrate_stub_size(&mut hydrate_stub_sizes, &info);
-                        accum.push(
-                            self,
-                            matched_path.clone(),
-                            format!("deps/{dir_idx}/{}", entry.filename),
-                            &info,
-                            ArtifactKind::Rlib,
-                        );
-
-                        if let Some(rmeta_pair) = self.load_rmeta_pair(&entry.digest).ok().flatten()
-                            && let Some(dir_path) = matched_path.parent()
+                    if prefer_rmeta {
+                        if entry.artifact_kind == ArtifactKind::Rlib
+                            && let Some(pair) = self.valid_rmeta_pair_for_rlib(&entry.digest)
+                            && let Some((dir_idx, matched_path, info)) =
+                                find_matching_dep_in_dirs_sync(
+                                    &mut info_memo,
+                                    &mut dir_lookup,
+                                    &pair.filename,
+                                    &pair.digest,
+                                    &inspect_file,
+                                )
                         {
-                            let companion_path = dir_path.join(&rmeta_pair.filename);
-                            if let Some(rmeta_info) =
-                                Self::inspect_dep_file_memo(&mut info_memo, &companion_path)
-                                && rmeta_info.digest == rmeta_pair.digest
-                            {
-                                record_hydrate_stub_size(&mut hydrate_stub_sizes, &rmeta_info);
-                                accum.push(
-                                    self,
-                                    companion_path,
-                                    format!("deps/{dir_idx}/{}", rmeta_pair.filename),
-                                    &rmeta_info,
-                                    ArtifactKind::Rmeta,
-                                );
+                            seen_edges.insert(edge_key);
+                            record_hydrate_stub_size(&mut hydrate_stub_sizes, &info);
+                            accum.push(
+                                self,
+                                matched_path,
+                                format!("deps/{dir_idx}/{}", pair.filename),
+                                &info,
+                                ArtifactKind::Rmeta,
+                            );
+                            if visited_digests.insert(pair.digest.clone()) {
+                                queue.push_back(pair.digest);
                             }
+                            continue;
                         }
 
-                        if visited_digests.insert(info.digest.clone()) {
-                            queue.push_back(info.digest);
-                        }
-                    }
-                    ArtifactKind::So
-                    | ArtifactKind::Dylib
-                    | ArtifactKind::Dll
-                    | ArtifactKind::Other => {
-                        let (dir_idx, matched_path, info) = find_matching_dep_in_dirs_sync(
+                        let Some((dir_idx, matched_path, info)) = find_matching_dep_in_dirs_sync(
                             &mut info_memo,
                             &mut dir_lookup,
                             &entry.filename,
                             &entry.digest,
+                            &inspect_file,
                         )
                         .or_else(|| {
+                            if !refreshed_entries {
+                                return None;
+                            }
                             accum.find_rebuilt_dep_in_dirs(&info_memo, &dir_list, &entry.filename)
-                        })?;
+                        }) else {
+                            need_refresh = true;
+                            break;
+                        };
+                        seen_edges.insert(edge_key);
                         record_hydrate_stub_size(&mut hydrate_stub_sizes, &info);
                         accum.push(
                             self,
@@ -1494,8 +1893,193 @@ impl DagStore {
                         if visited_digests.insert(info.digest.clone()) {
                             queue.push_back(info.digest);
                         }
+                        continue;
+                    }
+
+                    match entry.artifact_kind {
+                        ArtifactKind::Rmeta => {
+                            let Some(mut rlib_pair) = self.load_rlib_pair(&entry.digest).ok().flatten() else {
+                                need_refresh = true;
+                                break;
+                            };
+                            let Some((dir_idx, rlib_path, rlib_info)) = find_matching_dep_in_dirs_sync(
+                                &mut info_memo,
+                                &mut dir_lookup,
+                                &rlib_pair.filename,
+                                &rlib_pair.digest,
+                                &inspect_file,
+                            )
+                            .or_else(|| {
+                                let refreshed =
+                                    self.load_rlib_pair_uncached(&entry.digest).ok().flatten()?;
+                                if refreshed == rlib_pair {
+                                    return None;
+                                }
+                                rlib_pair = refreshed;
+                                find_matching_dep_in_dirs_sync(
+                                    &mut info_memo,
+                                    &mut dir_lookup,
+                                    &rlib_pair.filename,
+                                    &rlib_pair.digest,
+                                    &inspect_file,
+                                )
+                            })
+                            .or_else(|| {
+                                if !refreshed_entries {
+                                    return None;
+                                }
+                                accum.find_rebuilt_dep_in_dirs(&info_memo, &dir_list, &rlib_pair.filename)
+                            }) else {
+                                need_refresh = true;
+                                break;
+                            };
+                            seen_edges.insert(edge_key);
+                            record_hydrate_stub_size(&mut hydrate_stub_sizes, &rlib_info);
+                            accum.push(
+                                self,
+                                rlib_path.clone(),
+                                format!("deps/{dir_idx}/{}", rlib_pair.filename),
+                                &rlib_info,
+                                ArtifactKind::Rlib,
+                            );
+
+                            if let Some(dir_path) = rlib_path.parent() {
+                                let companion_path = dir_path.join(&entry.filename);
+                                if let Some(companion_info) = Self::inspect_dep_file_memo(
+                                    &mut info_memo,
+                                    &companion_path,
+                                    &inspect_file,
+                                ) && (companion_info.digest == entry.digest
+                                    || rlib_info.digest != rlib_pair.digest)
+                                {
+                                    record_hydrate_stub_size(
+                                        &mut hydrate_stub_sizes,
+                                        &companion_info,
+                                    );
+                                    accum.push(
+                                        self,
+                                        companion_path,
+                                        format!("deps/{dir_idx}/{}", entry.filename),
+                                        &companion_info,
+                                        ArtifactKind::Rmeta,
+                                    );
+                                }
+                            }
+
+                            let next_digest =
+                                if self.load(&rlib_info.digest).ok().flatten().is_some() {
+                                    rlib_info.digest
+                                } else {
+                                    entry.digest.clone()
+                                };
+                            if visited_digests.insert(next_digest.clone()) {
+                                queue.push_back(next_digest);
+                            }
+                        }
+                        ArtifactKind::Rlib => {
+                            let Some((dir_idx, matched_path, info)) =
+                                find_matching_dep_in_dirs_sync(
+                                    &mut info_memo,
+                                    &mut dir_lookup,
+                                    &entry.filename,
+                                    &entry.digest,
+                                    &inspect_file,
+                                )
+                                .or_else(|| {
+                                    if !refreshed_entries {
+                                        return None;
+                                    }
+                                    accum.find_rebuilt_dep_in_dirs(&info_memo, &dir_list, &entry.filename)
+                                })
+                            else {
+                                need_refresh = true;
+                                break;
+                            };
+                            seen_edges.insert(edge_key);
+                            record_hydrate_stub_size(&mut hydrate_stub_sizes, &info);
+                            accum.push(
+                                self,
+                                matched_path.clone(),
+                                format!("deps/{dir_idx}/{}", entry.filename),
+                                &info,
+                                ArtifactKind::Rlib,
+                            );
+
+                            if let Some(rmeta_pair) =
+                                self.load_rmeta_pair(&entry.digest).ok().flatten()
+                                && let Some(dir_path) = matched_path.parent()
+                            {
+                                let companion_path = dir_path.join(&rmeta_pair.filename);
+                                if let Some(rmeta_info) = Self::inspect_dep_file_memo(
+                                    &mut info_memo,
+                                    &companion_path,
+                                    &inspect_file,
+                                ) && rmeta_info.digest == rmeta_pair.digest
+                                {
+                                    record_hydrate_stub_size(&mut hydrate_stub_sizes, &rmeta_info);
+                                    accum.push(
+                                        self,
+                                        companion_path,
+                                        format!("deps/{dir_idx}/{}", rmeta_pair.filename),
+                                        &rmeta_info,
+                                        ArtifactKind::Rmeta,
+                                    );
+                                }
+                            }
+
+                            if visited_digests.insert(info.digest.clone()) {
+                                queue.push_back(info.digest);
+                            }
+                        }
+                        ArtifactKind::So
+                        | ArtifactKind::Dylib
+                        | ArtifactKind::Dll
+                        | ArtifactKind::Other => {
+                            let Some((dir_idx, matched_path, info)) =
+                                find_matching_dep_in_dirs_sync(
+                                    &mut info_memo,
+                                    &mut dir_lookup,
+                                    &entry.filename,
+                                    &entry.digest,
+                                    &inspect_file,
+                                )
+                                .or_else(|| {
+                                    if !refreshed_entries {
+                                        return None;
+                                    }
+                                    accum.find_rebuilt_dep_in_dirs(&info_memo, &dir_list, &entry.filename)
+                                })
+                            else {
+                                need_refresh = true;
+                                break;
+                            };
+                            seen_edges.insert(edge_key);
+                            record_hydrate_stub_size(&mut hydrate_stub_sizes, &info);
+                            accum.push(
+                                self,
+                                matched_path,
+                                format!("deps/{dir_idx}/{}", entry.filename),
+                                &info,
+                                entry.artifact_kind,
+                            );
+                            if visited_digests.insert(info.digest.clone()) {
+                                queue.push_back(info.digest);
+                            }
+                        }
                     }
                 }
+                if need_refresh {
+                    if !refreshed_entries {
+                        refreshed_entries = true;
+                        if let Some(fresh) = self.load_uncached(&digest).ok().flatten() {
+                            entries = fresh;
+                        }
+                        // The second pass also takes a file whose bytes aren't the recorded ones.
+                        continue 'retry_digest;
+                    }
+                    return None;
+                }
+                break;
             }
         }
 
@@ -4633,5 +5217,646 @@ mod tests {
         // 3. Unrecorded local .so with non-ELF bytes fails closed to fallback 2.43.
         let res_non_elf = resolve_for_so("libpm_nonelf-333.so", b"not an elf", "user_nonelf");
         assert_eq!(res_non_elf.min_worker_glibc(fallback), fallback);
+    }
+
+    #[test]
+    fn dag_read_cache_caches_positive_and_never_caches_negative() {
+        let tmp = TempDir::new().unwrap();
+        let dag_root = tmp.path().join("dag");
+        let cache = Arc::new(DagReadCache::default());
+        let writer = DagStore::new(dag_root.clone());
+        let reader = DagStore::with_read_cache(dag_root.clone(), Arc::clone(&cache));
+
+        let digest_a = blake3::hash(b"artifact-a").to_hex().to_string();
+        let digest_b = blake3::hash(b"artifact-b").to_hex().to_string();
+        let digest_rmeta = blake3::hash(b"artifact-rmeta").to_hex().to_string();
+        let digest_so = blake3::hash(b"artifact-so").to_hex().to_string();
+        let digest_taint = blake3::hash(b"artifact-taint").to_hex().to_string();
+
+        // 1. Before files exist: negative reads return None/false.
+        assert_eq!(reader.load(&digest_a).unwrap(), None);
+        assert_eq!(reader.load_native_libs(&digest_a).unwrap(), None);
+        assert_eq!(reader.load_rmeta_pair(&digest_a).unwrap(), None);
+        assert_eq!(reader.load_rlib_pair(&digest_rmeta).unwrap(), None);
+        assert_eq!(reader.load_linked_glibc(&digest_so).unwrap(), None);
+        assert!(!reader.is_shadow_tainted(&digest_taint));
+
+        // 2. Write files to disk via uncached writer.
+        let expected_deps = vec![DepEntry {
+            filename: "libb-111.rlib".to_string(),
+            digest: digest_b.clone(),
+            artifact_kind: ArtifactKind::Rlib,
+        }];
+        writer.record(&digest_a, &expected_deps).unwrap();
+
+        let expected_libs = vec![NativeLibSpec {
+            kind: NativeLibKind::Dylib,
+            name: "z".to_string(),
+            verbatim: false,
+            bundle: true,
+        }];
+        writer.record_native_libs(&digest_a, &expected_libs).unwrap();
+        writer
+            .record_bidirectional_pair("liba-111.rlib", &digest_a, "liba-111.rmeta", &digest_rmeta)
+            .unwrap();
+        writer.record_linked_glibc(&digest_so, (2, 34)).unwrap();
+        writer
+            .record_shadow_taint(
+                &digest_taint,
+                &ShadowTaintRecord {
+                    version: SHADOW_TAINT_RECORD_VERSION,
+                    crate_name: "tainted_crate".to_string(),
+                    rustc_path: PathBuf::from("/usr/bin/rustc"),
+                    raw_args: vec!["--crate-type=lib".to_string()],
+                    cwd: PathBuf::from("/tmp/work"),
+                    emit_root: PathBuf::from("/tmp/work/target/deps"),
+                    client_env: vec![],
+                },
+            )
+            .unwrap();
+
+        // 3. Negative results were NOT cached: reader sees newly written files.
+        assert_eq!(reader.load(&digest_a).unwrap(), Some(expected_deps.clone()));
+        assert_eq!(
+            reader.load_native_libs(&digest_a).unwrap(),
+            Some(expected_libs.clone())
+        );
+        assert_eq!(
+            reader.load_rmeta_pair(&digest_a).unwrap(),
+            Some(RmetaPair {
+                filename: "liba-111.rmeta".to_string(),
+                digest: digest_rmeta.clone(),
+            })
+        );
+        assert_eq!(
+            reader.load_rlib_pair(&digest_rmeta).unwrap(),
+            Some(RlibPair {
+                filename: "liba-111.rlib".to_string(),
+                digest: digest_a.clone(),
+            })
+        );
+        assert_eq!(reader.load_linked_glibc(&digest_so).unwrap(), Some((2, 34)));
+        assert!(reader.is_shadow_tainted(&digest_taint));
+
+        // 4. Remove files from disk; positive results remain cached.
+        fs::remove_dir_all(&dag_root).unwrap();
+        assert_eq!(reader.load(&digest_a).unwrap(), Some(expected_deps));
+        assert_eq!(reader.load_native_libs(&digest_a).unwrap(), Some(expected_libs));
+        assert_eq!(
+            reader.load_rmeta_pair(&digest_a).unwrap(),
+            Some(RmetaPair {
+                filename: "liba-111.rmeta".to_string(),
+                digest: digest_rmeta.clone(),
+            })
+        );
+        assert_eq!(
+            reader.load_rlib_pair(&digest_rmeta).unwrap(),
+            Some(RlibPair {
+                filename: "liba-111.rlib".to_string(),
+                digest: digest_a,
+            })
+        );
+        assert_eq!(reader.load_linked_glibc(&digest_so).unwrap(), Some((2, 34)));
+        assert!(reader.is_shadow_tainted(&digest_taint));
+    }
+
+    #[test]
+    fn dag_read_cache_refreshes_stale_rlib_pair_on_disk_mismatch() {
+        let tmp = TempDir::new().unwrap();
+        let dag_root = tmp.path().join("dag");
+        let deps_dir = tmp.path().join("deps");
+        fs::create_dir_all(&deps_dir).unwrap();
+
+        let cache = Arc::new(DagReadCache::default());
+        let writer = DagStore::new(dag_root.clone());
+        let reader = DagStore::with_read_cache(dag_root.clone(), Arc::clone(&cache));
+
+        // Build 1: crate A has deterministic .rmeta + old .rlib digest.
+        let rmeta_a = deps_dir.join("liba-111.rmeta");
+        let rlib_a = deps_dir.join("liba-111.rlib");
+        fs::write(&rmeta_a, b"deterministic-rmeta-a").unwrap();
+        fs::write(&rlib_a, b"old-rlib-a-v1").unwrap();
+        let digest_rmeta_a = blake3::hash(b"deterministic-rmeta-a").to_hex().to_string();
+        let digest_rlib_a_v1 = blake3::hash(b"old-rlib-a-v1").to_hex().to_string();
+        writer.record(&digest_rmeta_a, &[]).unwrap();
+        writer.record(&digest_rlib_a_v1, &[]).unwrap();
+        writer
+            .record_bidirectional_pair("liba-111.rlib", &digest_rlib_a_v1, "liba-111.rmeta", &digest_rmeta_a)
+            .unwrap();
+
+        // Warm reader's DagReadCache with the v1 rlib_pair (simulating a daemon read
+        // during fast-rmeta Phase A before Phase B overwrites .rlib.json).
+        assert_eq!(
+            reader.load_rlib_pair(&digest_rmeta_a).unwrap().unwrap().digest,
+            digest_rlib_a_v1
+        );
+
+        // Build 2: crate A's Phase B finishes with a new .rlib digest for the same .rmeta.
+        fs::write(&rlib_a, b"new-rlib-a-v2").unwrap();
+        let digest_rlib_a_v2 = blake3::hash(b"new-rlib-a-v2").to_hex().to_string();
+        writer.record(&digest_rlib_a_v2, &[]).unwrap();
+        writer
+            .record_bidirectional_pair("liba-111.rlib", &digest_rlib_a_v2, "liba-111.rmeta", &digest_rmeta_a)
+            .unwrap();
+
+        // Crate B depends on liba-111.rmeta; bin C links against B (prefer_rmeta = false).
+        let rlib_b = deps_dir.join("libb-222.rlib");
+        fs::write(&rlib_b, b"rlib-b").unwrap();
+        let digest_rlib_b = blake3::hash(b"rlib-b").to_hex().to_string();
+        writer
+            .record(
+                &digest_rlib_b,
+                &[DepEntry {
+                    filename: "liba-111.rmeta".to_string(),
+                    digest: digest_rmeta_a.clone(),
+                    artifact_kind: ArtifactKind::Rmeta,
+                }],
+            )
+            .unwrap();
+
+        let search_dirs = vec![SearchDir {
+            path: deps_dir.clone(),
+            idx: 0,
+        }];
+        let resolved = reader
+            .resolve_transitive_closure_in_process(
+                &[rlib_b],
+                &search_dirs,
+                false,
+                |p| crate::client::cache::inspect_dep_file_uncached(p).ok(),
+            )
+            .expect("stale cached rlib_pair must refresh from disk and succeed");
+
+        assert!(
+            resolved.files.iter().any(|f| f.digest == digest_rlib_a_v2),
+            "expected refreshed v2 rlib digest in resolved closure"
+        );
+        assert_eq!(
+            reader.load_rlib_pair(&digest_rmeta_a).unwrap().unwrap().digest,
+            digest_rlib_a_v2
+        );
+    }
+
+    #[test]
+    fn dag_read_cache_refreshes_stale_deps_on_disk_mismatch() {
+        let tmp = TempDir::new().unwrap();
+        let dag_root = tmp.path().join("dag");
+        let deps_dir = tmp.path().join("deps");
+        fs::create_dir_all(&deps_dir).unwrap();
+
+        let cache = Arc::new(DagReadCache::default());
+        let writer = DagStore::new(dag_root.clone());
+        let reader = DagStore::with_read_cache(dag_root.clone(), Arc::clone(&cache));
+
+        // Build 1 (Run 1A): deterministic libinclude_flate.rmeta depends on proc-macro .so v1.
+        let pm_so = deps_dir.join("libpm-111.so");
+        let flate_rmeta = deps_dir.join("libflate-222.rmeta");
+        fs::write(&pm_so, b"proc-macro-so-v1").unwrap();
+        fs::write(&flate_rmeta, b"deterministic-flate-rmeta").unwrap();
+        let digest_pm_v1 = blake3::hash(b"proc-macro-so-v1").to_hex().to_string();
+        let digest_flate = blake3::hash(b"deterministic-flate-rmeta").to_hex().to_string();
+        writer.record(&digest_pm_v1, &[]).unwrap();
+        writer
+            .record(
+                &digest_flate,
+                &[DepEntry {
+                    filename: "libpm-111.so".to_string(),
+                    digest: digest_pm_v1.clone(),
+                    artifact_kind: ArtifactKind::So,
+                }],
+            )
+            .unwrap();
+
+        // Warm daemon DagReadCache.deps with Run 1A's deps for flate.rmeta.
+        assert_eq!(reader.load(&digest_flate).unwrap().unwrap()[0].digest, digest_pm_v1);
+
+        // Build 2 (Run 1D): cloud AC hit gives proc-macro .so v2 and overwrites flate.rmeta.json.
+        fs::write(&pm_so, b"proc-macro-so-v2").unwrap();
+        let digest_pm_v2 = blake3::hash(b"proc-macro-so-v2").to_hex().to_string();
+        writer.record(&digest_pm_v2, &[]).unwrap();
+        writer
+            .record(
+                &digest_flate,
+                &[DepEntry {
+                    filename: "libpm-111.so".to_string(),
+                    digest: digest_pm_v2.clone(),
+                    artifact_kind: ArtifactKind::So,
+                }],
+            )
+            .unwrap();
+
+        // Downstream lib (prefer_rmeta = true) resolves flate.rmeta cleanly by refreshing deps.
+        let search_dirs = vec![SearchDir {
+            path: deps_dir.clone(),
+            idx: 0,
+        }];
+        let resolved = reader
+            .resolve_transitive_closure_in_process(
+                &[flate_rmeta],
+                &search_dirs,
+                true,
+                |p| crate::client::cache::inspect_dep_file_uncached(p).ok(),
+            )
+            .expect("stale cached deps must refresh from disk on mismatch");
+
+        assert!(
+            resolved.files.iter().any(|f| f.digest == digest_pm_v2),
+            "expected refreshed v2 proc-macro digest in resolved closure"
+        );
+        assert_eq!(reader.load(&digest_flate).unwrap().unwrap()[0].digest, digest_pm_v2);
+    }
+
+    #[test]
+    fn resolved_deps_wire_roundtrip_preserves_all_fields() {
+        let mut direct_extern_canonical = HashMap::new();
+        direct_extern_canonical.insert(
+            PathBuf::from("/proj/target/debug/deps/libfoo-111.rlib"),
+            format!("{CANONICAL_PREFIX}/deps/0/libfoo-111.rlib"),
+        );
+        direct_extern_canonical.insert(
+            PathBuf::from("/proj/target/debug/deps/libbar-222.so"),
+            format!("{CANONICAL_PREFIX}/deps/1/libbar-222.so"),
+        );
+
+        let original = ResolvedDeps {
+            files: vec![
+                ResolvedDepFile {
+                    local_path: PathBuf::from("/proj/target/debug/deps/libfoo-111.rlib"),
+                    canonical_path: "deps/0/libfoo-111.rlib".to_string(),
+                    digest: blake3::hash(b"foo").to_hex().to_string(),
+                    size_bytes: 4096,
+                    is_executable: false,
+                    is_so: false,
+                    is_stub: true,
+                    linked_glibc: None,
+                },
+                ResolvedDepFile {
+                    local_path: PathBuf::from("/proj/target/debug/deps/libbar-222.so"),
+                    canonical_path: "deps/1/libbar-222.so".to_string(),
+                    digest: blake3::hash(b"bar").to_hex().to_string(),
+                    size_bytes: 8192,
+                    is_executable: true,
+                    is_so: true,
+                    is_stub: false,
+                    linked_glibc: Some((2, 35)),
+                },
+            ],
+            direct_dep_entries: vec![DepEntry {
+                filename: "libfoo-111.rlib".to_string(),
+                digest: blake3::hash(b"foo").to_hex().to_string(),
+                artifact_kind: ArtifactKind::Rlib,
+            }],
+            direct_extern_canonical,
+            extra_dep_dirs: vec![SearchDir {
+                path: PathBuf::from("/proj/target/debug/deps/extra"),
+                idx: 2,
+            }],
+            has_so_inputs: true,
+            has_dylib_inputs: true,
+            stub_bytes_to_hydrate: 4096,
+            native_libs: vec![NativeLibSpec {
+                kind: NativeLibKind::Static,
+                name: "ssl".to_string(),
+                verbatim: false,
+                bundle: false,
+            }],
+            has_shadow_tainted_inputs: true,
+            has_rebuilt_inputs: true,
+        };
+
+        let wire = ResolvedDepsWire::from(original.clone());
+        let json = serde_json::to_string(&wire).unwrap();
+        let decoded_wire: ResolvedDepsWire = serde_json::from_str(&json).unwrap();
+        let roundtripped = ResolvedDeps::from(decoded_wire);
+
+        assert_eq!(roundtripped, original);
+    }
+
+    #[test]
+    fn v2_bundle_roundtrip_populates_all_fields_and_empty_native_libs_is_some() {
+        let tmp = TempDir::new().unwrap();
+        let dag_root = tmp.path().join("dag");
+        let cache = Arc::new(DagReadCache::default());
+        let dag = DagStore::with_read_cache(dag_root.clone(), cache.clone());
+
+        let out_digest = blake3::hash(b"out").to_hex().to_string();
+        let dep_digest = blake3::hash(b"dep").to_hex().to_string();
+        let rmeta_digest = blake3::hash(b"rmeta").to_hex().to_string();
+        let rlib_digest = blake3::hash(b"rlib").to_hex().to_string();
+
+        let bundle = DagBundle {
+            v: DAG_BUNDLE_VERSION,
+            deps: vec![DepEntry {
+                filename: "libdep-111.rlib".to_string(),
+                digest: dep_digest,
+                artifact_kind: ArtifactKind::Rlib,
+            }],
+            native_libs: Vec::new(),
+            rmeta_pair: Some(RmetaPair {
+                filename: "libout-222.rmeta".to_string(),
+                digest: rmeta_digest.clone(),
+            }),
+            rlib_pair: Some(RlibPair {
+                filename: "libout-222.rlib".to_string(),
+                digest: rlib_digest.clone(),
+            }),
+            linked_glibc: Some((2, 35)),
+        };
+
+        dag.record_bundle(&out_digest, &bundle).unwrap();
+
+        let entry_path = dag.entry_path(&out_digest).unwrap();
+        assert!(entry_path.is_file());
+        assert!(!dag.native_libs_path(&out_digest).unwrap().exists());
+        assert!(!dag.rmeta_pair_path(&out_digest).unwrap().exists());
+        assert!(!dag.rlib_pair_path(&out_digest).unwrap().exists());
+        assert!(!dag.linked_glibc_path(&out_digest).unwrap().exists());
+
+        // Single disk read via load() populates all DagReadCache maps.
+        assert_eq!(dag.load(&out_digest).unwrap().as_ref(), Some(&bundle.deps));
+        assert_eq!(
+            DagReadCache::get_map(&cache.deps, &dag_root, &out_digest).as_ref(),
+            Some(&bundle.deps)
+        );
+        assert_eq!(
+            DagReadCache::get_map(&cache.native_libs, &dag_root, &out_digest),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            DagReadCache::get_map(&cache.rmeta_pairs, &dag_root, &out_digest),
+            bundle.rmeta_pair
+        );
+        assert_eq!(
+            DagReadCache::get_map(&cache.rlib_pairs, &dag_root, &out_digest),
+            bundle.rlib_pair
+        );
+        assert_eq!(
+            DagReadCache::get_map(&cache.linked_glibc, &dag_root, &out_digest),
+            Some((2, 35))
+        );
+
+        // Remove the file on disk and verify all load* methods serve from DagReadCache.
+        fs::remove_file(&entry_path).unwrap();
+        assert_eq!(dag.load_native_libs(&out_digest).unwrap(), Some(Vec::new()));
+        assert_eq!(dag.load_rmeta_pair(&out_digest).unwrap(), bundle.rmeta_pair);
+        assert_eq!(dag.load_rlib_pair(&out_digest).unwrap(), bundle.rlib_pair);
+        assert_eq!(dag.load_linked_glibc(&out_digest).unwrap(), Some((2, 35)));
+    }
+
+    #[test]
+    fn v2_bundle_respects_skip_bidirectional_pair_writes() {
+        let tmp = TempDir::new().unwrap();
+        let dag = DagStore::new(tmp.path().join("dag")).with_skip_bidirectional_pair_writes(true);
+
+        let out_digest = blake3::hash(b"skip-pairs").to_hex().to_string();
+        let dep_digest = blake3::hash(b"dep").to_hex().to_string();
+        let rmeta_digest = blake3::hash(b"rmeta").to_hex().to_string();
+        let rlib_digest = blake3::hash(b"rlib").to_hex().to_string();
+
+        let bundle = DagBundle {
+            v: DAG_BUNDLE_VERSION,
+            deps: vec![DepEntry {
+                filename: "libdep-111.rlib".to_string(),
+                digest: dep_digest,
+                artifact_kind: ArtifactKind::Rlib,
+            }],
+            native_libs: vec![NativeLibSpec {
+                kind: NativeLibKind::Dylib,
+                name: "z".to_string(),
+                verbatim: false,
+                bundle: true,
+            }],
+            rmeta_pair: Some(RmetaPair {
+                filename: "libout-222.rmeta".to_string(),
+                digest: rmeta_digest,
+            }),
+            rlib_pair: Some(RlibPair {
+                filename: "libout-222.rlib".to_string(),
+                digest: rlib_digest,
+            }),
+            linked_glibc: Some((2, 31)),
+        };
+
+        dag.record_bundle(&out_digest, &bundle).unwrap();
+
+        assert_eq!(dag.load(&out_digest).unwrap().as_ref(), Some(&bundle.deps));
+        assert_eq!(
+            dag.load_native_libs(&out_digest).unwrap().as_ref(),
+            Some(&bundle.native_libs)
+        );
+        assert_eq!(dag.load_linked_glibc(&out_digest).unwrap(), Some((2, 31)));
+        assert_eq!(dag.load_rmeta_pair(&out_digest).unwrap(), None);
+        assert_eq!(dag.load_rlib_pair(&out_digest).unwrap(), None);
+    }
+
+    #[test]
+    fn v2_bundle_refresh_on_mismatch_updates_stale_rlib_pair_and_deps() {
+        let tmp = TempDir::new().unwrap();
+        let cache = Arc::new(DagReadCache::default());
+        let dag = DagStore::with_read_cache(tmp.path().join("dag"), cache);
+
+        let rmeta_digest = blake3::hash(b"rmeta-v1").to_hex().to_string();
+        let dep_v1 = blake3::hash(b"dep-v1").to_hex().to_string();
+        let dep_v2 = blake3::hash(b"dep-v2").to_hex().to_string();
+        let rlib_v1 = blake3::hash(b"rlib-v1").to_hex().to_string();
+        let rlib_v2 = blake3::hash(b"rlib-v2").to_hex().to_string();
+
+        let bundle_v1 = DagBundle {
+            v: DAG_BUNDLE_VERSION,
+            deps: vec![DepEntry {
+                filename: "libdep-111.rlib".to_string(),
+                digest: dep_v1,
+                artifact_kind: ArtifactKind::Rlib,
+            }],
+            native_libs: Vec::new(),
+            rmeta_pair: None,
+            rlib_pair: Some(RlibPair {
+                filename: "libfoo-111.rlib".to_string(),
+                digest: rlib_v1.clone(),
+            }),
+            linked_glibc: None,
+        };
+        dag.record_bundle(&rmeta_digest, &bundle_v1).unwrap();
+
+        // Warm DagReadCache with v1.
+        assert_eq!(
+            dag.load(&rmeta_digest).unwrap().as_ref(),
+            Some(&bundle_v1.deps)
+        );
+        assert_eq!(
+            dag.load_rlib_pair(&rmeta_digest).unwrap(),
+            bundle_v1.rlib_pair
+        );
+
+        // Overwrite <digest>.json with v2 (new deps and new rlib_pair).
+        let bundle_v2 = DagBundle {
+            v: DAG_BUNDLE_VERSION,
+            deps: vec![DepEntry {
+                filename: "libdep-222.rlib".to_string(),
+                digest: dep_v2,
+                artifact_kind: ArtifactKind::Rlib,
+            }],
+            native_libs: Vec::new(),
+            rmeta_pair: None,
+            rlib_pair: Some(RlibPair {
+                filename: "libfoo-222.rlib".to_string(),
+                digest: rlib_v2.clone(),
+            }),
+            linked_glibc: None,
+        };
+        dag.record_bundle(&rmeta_digest, &bundle_v2).unwrap();
+
+        // Cached reads still see v1 until uncached refresh is triggered.
+        assert_eq!(
+            dag.load(&rmeta_digest).unwrap().as_ref(),
+            Some(&bundle_v1.deps)
+        );
+        assert_eq!(
+            dag.load_rlib_pair(&rmeta_digest).unwrap(),
+            bundle_v1.rlib_pair
+        );
+
+        // Uncached refresh returns v2 and updates DagReadCache.
+        assert_eq!(
+            dag.load_uncached(&rmeta_digest).unwrap().as_ref(),
+            Some(&bundle_v2.deps)
+        );
+        assert_eq!(
+            dag.load_rlib_pair_uncached(&rmeta_digest).unwrap(),
+            bundle_v2.rlib_pair
+        );
+        assert_eq!(
+            dag.load(&rmeta_digest).unwrap().as_ref(),
+            Some(&bundle_v2.deps)
+        );
+        assert_eq!(
+            dag.load_rlib_pair(&rmeta_digest).unwrap(),
+            bundle_v2.rlib_pair
+        );
+    }
+
+    #[test]
+    fn v1_legacy_files_still_load_cleanly() {
+        let tmp = TempDir::new().unwrap();
+        let cache = Arc::new(DagReadCache::default());
+        let dag = DagStore::with_read_cache(tmp.path().join("dag"), cache);
+
+        let digest = blake3::hash(b"legacy-v1").to_hex().to_string();
+        let dep_digest = blake3::hash(b"legacy-dep").to_hex().to_string();
+        let rmeta_digest = blake3::hash(b"legacy-rmeta").to_hex().to_string();
+        let rlib_digest = blake3::hash(b"legacy-rlib").to_hex().to_string();
+
+        let deps = vec![DepEntry {
+            filename: "liblegacy-111.rlib".to_string(),
+            digest: dep_digest,
+            artifact_kind: ArtifactKind::Rlib,
+        }];
+        let libs = vec![NativeLibSpec {
+            kind: NativeLibKind::Static,
+            name: "ssl".to_string(),
+            verbatim: false,
+            bundle: false,
+        }];
+
+        dag.record(&digest, &deps).unwrap();
+        dag.record_native_libs(&digest, &libs).unwrap();
+        dag.record_rmeta_pair(&digest, "liblegacy-222.rmeta", &rmeta_digest)
+            .unwrap();
+        dag.record_rlib_pair(&digest, "liblegacy-222.rlib", &rlib_digest)
+            .unwrap();
+        dag.record_linked_glibc(&digest, (2, 34)).unwrap();
+
+        assert!(dag.entry_path(&digest).unwrap().is_file());
+        assert!(dag.native_libs_path(&digest).unwrap().is_file());
+        assert!(dag.rmeta_pair_path(&digest).unwrap().is_file());
+        assert!(dag.rlib_pair_path(&digest).unwrap().is_file());
+        assert!(dag.linked_glibc_path(&digest).unwrap().is_file());
+
+        assert_eq!(dag.load(&digest).unwrap(), Some(deps));
+        assert_eq!(dag.load_native_libs(&digest).unwrap(), Some(libs));
+        assert_eq!(
+            dag.load_rmeta_pair(&digest).unwrap(),
+            Some(RmetaPair {
+                filename: "liblegacy-222.rmeta".to_string(),
+                digest: rmeta_digest,
+            })
+        );
+        assert_eq!(
+            dag.load_rlib_pair(&digest).unwrap(),
+            Some(RlibPair {
+                filename: "liblegacy-222.rlib".to_string(),
+                digest: rlib_digest,
+            })
+        );
+        assert_eq!(dag.load_linked_glibc(&digest).unwrap(), Some((2, 34)));
+    }
+
+    #[test]
+    fn v2_standalone_record_methods_update_bundle_in_place() {
+        let tmp = TempDir::new().unwrap();
+        let dag = DagStore::new(tmp.path().join("dag"));
+
+        let digest = blake3::hash(b"v2-inplace").to_hex().to_string();
+        let dep1 = blake3::hash(b"dep1").to_hex().to_string();
+        let dep2 = blake3::hash(b"dep2").to_hex().to_string();
+        let rmeta_digest = blake3::hash(b"rmeta").to_hex().to_string();
+        let rlib_digest = blake3::hash(b"rlib").to_hex().to_string();
+
+        let initial = DagBundle {
+            v: DAG_BUNDLE_VERSION,
+            deps: vec![DepEntry {
+                filename: "libdep1.rlib".to_string(),
+                digest: dep1,
+                artifact_kind: ArtifactKind::Rlib,
+            }],
+            native_libs: Vec::new(),
+            rmeta_pair: None,
+            rlib_pair: None,
+            linked_glibc: None,
+        };
+        dag.record_bundle(&digest, &initial).unwrap();
+
+        let new_deps = vec![DepEntry {
+            filename: "libdep2.rlib".to_string(),
+            digest: dep2,
+            artifact_kind: ArtifactKind::Rlib,
+        }];
+        let new_libs = vec![NativeLibSpec {
+            kind: NativeLibKind::Dylib,
+            name: "m".to_string(),
+            verbatim: false,
+            bundle: true,
+        }];
+
+        dag.record(&digest, &new_deps).unwrap();
+        dag.record_native_libs(&digest, &new_libs).unwrap();
+        dag.record_rmeta_pair(&digest, "libout.rmeta", &rmeta_digest)
+            .unwrap();
+        dag.record_rlib_pair(&digest, "libout.rlib", &rlib_digest)
+            .unwrap();
+        dag.record_linked_glibc(&digest, (2, 36)).unwrap();
+
+        assert!(!dag.native_libs_path(&digest).unwrap().exists());
+        assert!(!dag.rmeta_pair_path(&digest).unwrap().exists());
+        assert!(!dag.rlib_pair_path(&digest).unwrap().exists());
+        assert!(!dag.linked_glibc_path(&digest).unwrap().exists());
+
+        assert_eq!(dag.load(&digest).unwrap(), Some(new_deps));
+        assert_eq!(dag.load_native_libs(&digest).unwrap(), Some(new_libs));
+        assert_eq!(
+            dag.load_rmeta_pair(&digest).unwrap(),
+            Some(RmetaPair {
+                filename: "libout.rmeta".to_string(),
+                digest: rmeta_digest,
+            })
+        );
+        assert_eq!(
+            dag.load_rlib_pair(&digest).unwrap(),
+            Some(RlibPair {
+                filename: "libout.rlib".to_string(),
+                digest: rlib_digest,
+            })
+        );
+        assert_eq!(dag.load_linked_glibc(&digest).unwrap(), Some((2, 36)));
     }
 }

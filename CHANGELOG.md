@@ -11,6 +11,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `allow_client_action_cache_writes = false` on the coordinator refuses those uploads.
 - With `cache_excluded_crates = true`, a library whose sources and `OUT_DIR` are over `max_source_bytes` is cached too, whether or not it's in `exclude_crates`. It still compiles on your machine and never goes to a worker.
 
+### Changed
+- Merged the original's main branch up to `e01d682`. A build now carries on locally when the coordinator can't be reached, instead of every crate waiting for it, and the client keeps its connection to the daemon open.
+- From the same merge, the client can start a crate's metadata before its build script has finished. It's on by default, and `speculative_build_scripts = false` turns it off.
+
 ## [2026.12.0] - 2026-12-25
 
 This is the first release of cratecrew, a source-available fork of [shardc](https://github.com/cetra-ai/shardc). It isn't affiliated with or endorsed by the original project. It's based on shardc 1.2.0 plus the changes on its main branch up to `0fe690b`. The license is unchanged: see [LICENSE.md](https://github.com/nomadsgalaxy/cratecrew/blob/main/LICENSE.md).

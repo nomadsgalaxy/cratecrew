@@ -63,6 +63,9 @@ use crate::proto::build_script_cache_service_server::BuildScriptCacheServiceServ
 use crate::proto::build_telemetry_service_server::{
     BuildTelemetryService, BuildTelemetryServiceServer,
 };
+use crate::proto::cas_multipart_service_server::{
+    CasMultipartService, CasMultipartServiceServer,
+};
 use crate::proto::cas_service_server::{CasService, CasServiceServer};
 use crate::proto::client_dtlto_service_server::ClientDtltoServiceServer;
 use crate::proto::dtlto_service_server::{DtltoService, DtltoServiceServer};
@@ -72,52 +75,52 @@ use crate::proto::prewarm_service_server::{PrewarmService, PrewarmServiceServer}
 use crate::proto::usage_service_server::{UsageService, UsageServiceServer};
 use crate::proto::worker_service_server::{WorkerService, WorkerServiceServer};
 use crate::proto::{
-    ActionResult, ActiveJobAdminInfo, AdminEventProto, AssignCJob, AssignJob,
-    BatchDownloadBlobEvent, BatchDownloadBlobsRequest, BatchUploadBlobsResponse, BitcodeCguResult,
-    BitcodeCguTask, BitcodeShardSpec, BlobChunk, BuildSourceProto, BuildStatusProto,
-    CHUNK_SIZE_BYTES, CObjectResult, ClusterStatus, ConfirmPresignedUploadsRequest,
+    AbortPresignedMultipartUploadRequest, AbortPresignedMultipartUploadResponse, ActionResult,
+    ActiveJobAdminInfo, AdminEventProto, AssignCJob, AssignJob, BatchDownloadBlobEvent,
+    BatchDownloadBlobsRequest, BatchUploadBlobsResponse, BitcodeCguResult, BitcodeCguTask,
+    BitcodeShardSpec, BlobChunk, BuildSourceProto, BuildStatusProto, CHUNK_SIZE_BYTES,
+    CObjectResult, ClusterStatus, CompletePresignedMultipartUploadRequest,
+    CompletePresignedMultipartUploadResponse, ConfirmPresignedUploadsRequest,
     ConfirmPresignedUploadsResponse, ConfirmRlibSplitUploadRequest,
     ConfirmRlibSplitUploadResponse, CoordinatorToWorker, CratesIoHint, CreateTokenRequest,
     CreateTokenResponse, DeliverShardObjects, DirectBlobHint, DownloadBlobRequest,
     DrainWorkerRequest, DrainWorkerResponse, DrainWorkerSignal, DriverKind, DtltoLeaderParkAck,
     DtltoLeaderResumeGrant, DtltoOutputArtifactKind, DtltoTransientChunk,
-    DtltoTransientUploadResponse, ExecuteCRequest,
-    ExecuteCResponse, ExecuteEvent, ExecuteRequest, ExecuteShardsEvent, ExecuteShardsRequest,
-    FindMissingBlobsRequest, FindMissingBlobsResponse, GetActionResultRequest,
-    GetActionResultResponse, GetAdminOverviewRequest, GetAdminOverviewResponse, GetBuildRequest,
-    GetBuildResponse, GetCObjectResultRequest, GetCObjectResultResponse, GetClusterStatusRequest,
-    GetPresignedDownloadUrlsRequest, GetPresignedDownloadUrlsResponse, GetPrewarmStatsRequest,
-    GetPrewarmStatsResponse, GetUsageRequest, GetUsageResponse, GlibcVersion,
-    HTTP2_CONN_WINDOW_BYTES, HTTP2_STREAM_WINDOW_BYTES, HeartbeatAck, InlineBlob, InputFile,
-    InputKind, InstallToolchain, JobSlotsGrant, LeasePrewarmSpecsRequest,
-    LeasePrewarmSpecsResponse, LinkFallbackEvent, LinkMode, ListAdminEventsRequest,
-    ListAdminEventsResponse, ListBuildsRequest, ListBuildsResponse, ListTokensRequest,
-    ListTokensResponse, ListWorkersRequest, ListWorkersResponse, LookupRlibSplitCacheRequest,
-    LookupRlibSplitCacheResponse,
+    DtltoTransientUploadResponse, ExecuteCRequest, ExecuteCResponse, ExecuteEvent, ExecuteRequest,
+    ExecuteShardsEvent, ExecuteShardsRequest, FindMissingBlobsRequest, FindMissingBlobsResponse,
+    GetActionResultRequest, GetActionResultResponse, GetAdminOverviewRequest,
+    GetAdminOverviewResponse, GetBuildRequest, GetBuildResponse, GetCObjectResultRequest,
+    GetCObjectResultResponse, GetClusterStatusRequest, GetPresignedDownloadUrlsRequest,
+    GetPresignedDownloadUrlsResponse, GetPrewarmStatsRequest, GetPrewarmStatsResponse,
+    GetUsageRequest, GetUsageResponse, GlibcVersion, HTTP2_CONN_WINDOW_BYTES,
+    HTTP2_STREAM_WINDOW_BYTES, HeartbeatAck, InlineBlob, InputFile, InputKind, InstallToolchain,
+    JobSlotsGrant, LeasePrewarmSpecsRequest, LeasePrewarmSpecsResponse, LinkFallbackEvent,
+    LinkMode, ListAdminEventsRequest, ListAdminEventsResponse, ListBuildsRequest,
+    ListBuildsResponse, ListTokensRequest, ListTokensResponse, ListWorkersRequest,
+    ListWorkersResponse, LookupRlibSplitCacheRequest, LookupRlibSplitCacheResponse,
     MAX_COORDINATOR_INLINE_INPUT_FILE_BYTES, MAX_COORDINATOR_INLINE_INPUT_TOTAL_BYTES,
     MAX_GRPC_MESSAGE_BYTES, MAX_INLINE_C_PREPROCESSED_RAW_BYTES,
     MAX_INLINE_C_PREPROCESSED_WIRE_BYTES, MAX_INLINE_INPUT_BLOBS, MAX_INLINE_INPUT_FILE_BYTES,
     MAX_INLINE_INPUT_TOTAL_BYTES, MAX_INLINE_OUTPUT_BLOBS, MAX_INLINE_OUTPUT_FILE_BYTES,
     MAX_INLINE_OUTPUT_TOTAL_BYTES, MAX_VERIFY_AND_PIN_DIGESTS, MissingBlobsEvent, OutputFile,
-    PROTOCOL_VERSION, PipelinedMetadataEvent, PoolQueueDepth,
-    PrepareActionRequest, PrepareActionResponse, PresignedBlobUrl, PrewarmReportOutcomeProto,
+    PROTOCOL_VERSION, PipelinedMetadataEvent, PoolQueueDepth, PrepareActionRequest,
+    PrepareActionResponse, PresignedBlobUrl, PresignedMultipartPartUrl, PrewarmReportOutcomeProto,
     PurgeTenantCacheRequest, PurgeTenantCacheResponse, PutCObjectResultRequest,
-    PutCObjectResultResponse, ReleaseSessionLeaseRequest,
-    ReleaseSessionLeaseResponse, RenewSessionLeaseRequest, RenewSessionLeaseResponse,
-    ReportBuildRequest, ReportBuildResponse, ReportPrewarmResultRequest,
-    ReportPrewarmResultResponse, RequestDtltoOutputUploadUrlRequest,
-    RequestDtltoOutputUploadUrlResponse, RequestPresignedUploadUrlsRequest,
+    PutCObjectResultResponse, ReleaseSessionLeaseRequest, ReleaseSessionLeaseResponse,
+    RenewSessionLeaseRequest, RenewSessionLeaseResponse, ReportBuildRequest, ReportBuildResponse,
+    ReportPrewarmResultRequest, ReportPrewarmResultResponse, RequestDtltoOutputUploadUrlRequest,
+    RequestDtltoOutputUploadUrlResponse, RequestPresignedMultipartUploadRequest,
+    RequestPresignedMultipartUploadResponse, RequestPresignedUploadUrlsRequest,
     RequestPresignedUploadUrlsResponse, RequestRlibSplitUploadPlanRequest,
     RequestRlibSplitUploadPlanResponse, RlibSplitPlannedSlice, RlibSplitSliceDisposition,
-    RlibSplitSliceDownload, ConfirmDtltoOutputUploadRequest,
-    ConfirmDtltoOutputUploadResponse, RevokeTokenRequest, RevokeTokenResponse,
-    RotateTokenRequest, RotateTokenResponse, SetTenantSuspendedRequest, SetTenantSuspendedResponse,
-    ShardCguArtifact, ShardObjectsEvent, ShardRole, ShardSpec, ShardsAccepted,
-    TenantAdminSummary, TokenRole, ThinLtoRequestBlobs, UpdateTenantQuotasRequest, UpdateTenantQuotasResponse,
-    UploadBlobLiveAck, UploadBlobLiveStage, UploadBlobResponse, UsageBucketProto,
-    VerifyAndPinJobDwoOutputsRequest, VerifyAndPinJobDwoOutputsResponse,
-    VerifyAndPinOutputsRequest, VerifyAndPinOutputsResponse, WhoAmIRequest,
-    WhoAmIResponse, WorkerAdminInfo, WorkerRegistered, WorkerToCoordinator,
+    RlibSplitSliceDownload, ConfirmDtltoOutputUploadRequest, ConfirmDtltoOutputUploadResponse,
+    RevokeTokenRequest, RevokeTokenResponse, RotateTokenRequest, RotateTokenResponse,
+    SetTenantSuspendedRequest, SetTenantSuspendedResponse, ShardCguArtifact, ShardObjectsEvent,
+    ShardRole, ShardSpec, ShardsAccepted, TenantAdminSummary, TokenRole, ThinLtoRequestBlobs,
+    UpdateTenantQuotasRequest, UpdateTenantQuotasResponse, UploadBlobLiveAck, UploadBlobLiveStage,
+    UploadBlobResponse, UsageBucketProto, VerifyAndPinJobDwoOutputsRequest,
+    VerifyAndPinJobDwoOutputsResponse, VerifyAndPinOutputsRequest, VerifyAndPinOutputsResponse,
+    WhoAmIRequest, WhoAmIResponse, WorkerAdminInfo, WorkerRegistered, WorkerToCoordinator,
     batch_download_blob_event, coordinator_to_worker, execute_event, execute_shards_event,
     worker_to_coordinator,
 };
@@ -1022,6 +1025,24 @@ fn spawn_s3_delete_guards(state: &Arc<CoordinatorState>, s3_guards: Vec<S3Inflig
     });
 }
 
+fn compute_linked_binary_group(req: &ExecuteRequest) -> String {
+    let crate_name = extract_crate_name_from_execute_request(req);
+    if crate_name.is_empty() || req.target_triple.is_empty() {
+        return String::new();
+    }
+    if crate_name.starts_with("build_script_")
+        && let Some(pkg) = req
+            .normalized_env
+            .iter()
+            .find(|e| e.key == "CARGO_PKG_NAME")
+            .map(|e| e.value.as_str())
+            .filter(|v| !v.is_empty())
+    {
+        return format!("{crate_name}:{pkg}@{}", req.target_triple);
+    }
+    format!("{crate_name}@{}", req.target_triple)
+}
+
 fn store_linked_binary_action_cache_entry(
     state: &Arc<CoordinatorState>,
     caller_namespace: &str,
@@ -1029,12 +1050,7 @@ fn store_linked_binary_action_cache_entry(
     req: &ExecuteRequest,
     result: &ActionResult,
 ) -> bool {
-    let crate_name = extract_crate_name_from_execute_request(req);
-    let binary_group = if !crate_name.is_empty() && !req.target_triple.is_empty() {
-        format!("{crate_name}@{}", req.target_triple)
-    } else {
-        String::new()
-    };
+    let binary_group = compute_linked_binary_group(req);
     match state.action_cache.put_in_linked_binary(
         caller_namespace,
         action_key,
@@ -1381,6 +1397,7 @@ async fn send_execute_event_with_blobs(
         binary_delta: None,
         assigned_parallel_frontend_threads: 0,
         assigned_cpu_slots: 0,
+        fast_rmeta_mismatch: false,
     }))
     .await
     .is_ok()
@@ -1424,6 +1441,7 @@ async fn send_completed_event(
     binary_delta: Option<crate::proto::BinaryDeltaDelivery>,
     assigned_parallel_frontend_threads: u32,
     assigned_cpu_slots: u32,
+    fast_rmeta_mismatch: bool,
 ) -> bool {
     tx.send(Ok(ExecuteEvent {
         event: Some(execute_event::Event::Completed(result)),
@@ -1439,6 +1457,7 @@ async fn send_completed_event(
         binary_delta,
         assigned_parallel_frontend_threads,
         assigned_cpu_slots,
+        fast_rmeta_mismatch,
     }))
     .await
     .is_ok()
@@ -1464,6 +1483,7 @@ async fn send_accepted_event(
         binary_delta: None,
         assigned_parallel_frontend_threads: 0,
         assigned_cpu_slots: 0,
+        fast_rmeta_mismatch: false,
     }))
     .await
     .is_ok()
@@ -2918,6 +2938,327 @@ impl CasService for CasServiceImpl {
             confirmed_digests,
             missing_digests,
         }))
+    }
+}
+
+#[tonic::async_trait]
+impl CasMultipartService for CasServiceImpl {
+    async fn request_presigned_multipart_upload(
+        &self,
+        request: Request<RequestPresignedMultipartUploadRequest>,
+    ) -> Result<Response<RequestPresignedMultipartUploadResponse>, Status> {
+        const MIN_MULTIPART_PART_BYTES: u64 = 5 * 1024 * 1024;
+        const MAX_MULTIPART_PART_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+
+        let principal = extract_principal(&request)?;
+        require_roles(
+            &principal,
+            &[AuthRole::Legacy, AuthRole::Worker],
+            "CasMultipartService/RequestPresignedMultipartUpload",
+        )?;
+        let Some(ref s3) = self.state.s3_cas else {
+            return Err(Status::unimplemented("S3 CAS not configured"));
+        };
+        let caller_key = match &principal {
+            AuthPrincipal::Worker { token_id, .. } => token_id.as_str(),
+            AuthPrincipal::Legacy => "__legacy__",
+            _ => return Err(Status::permission_denied("unauthorized caller")),
+        };
+
+        let req = request.into_inner();
+        CasStore::validate_digest(&req.digest).map_err(cas_err_to_status)?;
+        if req.raw_size_bytes == 0 {
+            return Err(Status::invalid_argument("raw_size_bytes must be > 0"));
+        }
+        if req.compressed_size_bytes == 0 {
+            return Err(Status::invalid_argument(
+                "compressed_size_bytes must be > 0",
+            ));
+        }
+        if !(MIN_MULTIPART_PART_BYTES..=MAX_MULTIPART_PART_BYTES).contains(&req.part_size_bytes) {
+            return Err(Status::invalid_argument(format!(
+                "part_size_bytes ({}) must be in {MIN_MULTIPART_PART_BYTES}..={MAX_MULTIPART_PART_BYTES}",
+                req.part_size_bytes
+            )));
+        }
+
+        let part_count_u64 = req.compressed_size_bytes.div_ceil(req.part_size_bytes);
+        if !(1..=10_000).contains(&part_count_u64) {
+            return Err(Status::invalid_argument(format!(
+                "multipart part count ({part_count_u64}) must be in 1..=10000"
+            )));
+        }
+        let part_count = part_count_u64 as u32;
+
+        if self.state.is_s3_spill_in_flight(&req.digest) {
+            return Err(Status::aborted("S3 spill in flight for digest"));
+        }
+        if let Some(meta) = s3.get_meta(&req.digest) {
+            let is_public = self
+                .state
+                .cas_visibility
+                .as_ref()
+                .is_some_and(|v| v.is_public(&req.digest));
+            if meta.raw_size_bytes == req.raw_size_bytes
+                && (!self.state.is_multi_tenant() || is_public)
+            {
+                return Ok(Response::new(RequestPresignedMultipartUploadResponse {
+                    already_present: true,
+                    upload_id: String::new(),
+                    part_urls: Vec::new(),
+                }));
+            }
+            return Err(Status::failed_precondition(
+                "blob exists with private or mismatched metadata",
+            ));
+        }
+
+        let upload_id = s3.create_multipart_upload(&req.digest).await.map_err(|e| {
+            let msg = format!(
+                "failed to create S3 multipart upload for {}: {e}",
+                req.digest
+            );
+            self.state.admin_events.record(
+                AdminEventSeverity::Error,
+                AdminEventCategory::CasError,
+                None,
+                None,
+                None,
+                &msg,
+            );
+            Status::internal(msg)
+        })?;
+
+        let mut part_urls = Vec::with_capacity(part_count as usize);
+        for idx in 0..part_count_u64 {
+            let part_number = (idx + 1) as u32;
+            let offset = idx * req.part_size_bytes;
+            let part_len = (req.compressed_size_bytes - offset).min(req.part_size_bytes);
+            match s3.presign_upload_part(&req.digest, &upload_id, part_number, Some(part_len)) {
+                Ok(presigned) => {
+                    part_urls.push(PresignedMultipartPartUrl {
+                        part_number,
+                        url: presigned.url,
+                    });
+                }
+                Err(e) => {
+                    let _ = s3.abort_multipart_upload(&req.digest, &upload_id).await;
+                    let msg = format!(
+                        "failed to presign S3 multipart upload part {part_number} for {}: {e}",
+                        req.digest
+                    );
+                    self.state.admin_events.record(
+                        AdminEventSeverity::Error,
+                        AdminEventCategory::CasError,
+                        None,
+                        None,
+                        None,
+                        &msg,
+                    );
+                    return Err(Status::internal(msg));
+                }
+            }
+        }
+
+        let ticket_ttl = Duration::from_secs(s3.presign_ttl_secs().saturating_add(60));
+        if !self.state.record_pending_presigned_multipart_upload(
+            caller_key,
+            &req.digest,
+            &upload_id,
+            req.raw_size_bytes,
+            req.compressed_size_bytes,
+            part_count,
+            ticket_ttl,
+        ) {
+            let _ = s3.abort_multipart_upload(&req.digest, &upload_id).await;
+            return Err(Status::resource_exhausted(
+                "pending multipart uploads at capacity",
+            ));
+        }
+
+        Ok(Response::new(RequestPresignedMultipartUploadResponse {
+            already_present: false,
+            upload_id,
+            part_urls,
+        }))
+    }
+
+    async fn complete_presigned_multipart_upload(
+        &self,
+        request: Request<CompletePresignedMultipartUploadRequest>,
+    ) -> Result<Response<CompletePresignedMultipartUploadResponse>, Status> {
+        let principal = extract_principal(&request)?;
+        require_roles(
+            &principal,
+            &[AuthRole::Legacy, AuthRole::Worker],
+            "CasMultipartService/CompletePresignedMultipartUpload",
+        )?;
+        let Some(ref s3) = self.state.s3_cas else {
+            return Err(Status::unimplemented("S3 CAS not configured"));
+        };
+        let caller_key = match &principal {
+            AuthPrincipal::Worker { token_id, .. } => token_id.as_str(),
+            AuthPrincipal::Legacy => "__legacy__",
+            _ => return Err(Status::permission_denied("unauthorized caller")),
+        };
+
+        let req = request.into_inner();
+        CasStore::validate_digest(&req.digest).map_err(cas_err_to_status)?;
+        if req.upload_id.is_empty() {
+            return Err(Status::invalid_argument("upload_id must not be empty"));
+        }
+
+        let Some(ticket) = self.state.take_pending_presigned_multipart_upload(
+            caller_key,
+            &req.digest,
+            &req.upload_id,
+        ) else {
+            return Err(Status::failed_precondition(
+                "missing or expired multipart upload ticket",
+            ));
+        };
+
+        if req.raw_size_bytes != ticket.raw_size_bytes
+            || req.compressed_size_bytes != ticket.compressed_size_bytes
+        {
+            let _ = s3.abort_multipart_upload(&req.digest, &req.upload_id).await;
+            return Err(Status::invalid_argument(
+                "size mismatch with multipart upload ticket",
+            ));
+        }
+        if req.parts.len() != ticket.part_count as usize {
+            let _ = s3.abort_multipart_upload(&req.digest, &req.upload_id).await;
+            return Err(Status::invalid_argument(format!(
+                "expected {} multipart parts, got {}",
+                ticket.part_count,
+                req.parts.len()
+            )));
+        }
+
+        let mut seen_parts = HashSet::with_capacity(req.parts.len());
+        let mut parts: Vec<(u32, String)> = Vec::with_capacity(req.parts.len());
+        for p in req.parts {
+            if !(1..=ticket.part_count).contains(&p.part_number) || !seen_parts.insert(p.part_number)
+            {
+                let _ = s3.abort_multipart_upload(&req.digest, &req.upload_id).await;
+                return Err(Status::invalid_argument(format!(
+                    "invalid or duplicate multipart part_number {}",
+                    p.part_number
+                )));
+            }
+            let trimmed_etag = p.etag.trim();
+            if trimmed_etag.is_empty() || !trimmed_etag.is_ascii() {
+                let _ = s3.abort_multipart_upload(&req.digest, &req.upload_id).await;
+                return Err(Status::invalid_argument(format!(
+                    "invalid ETag for multipart part {}",
+                    p.part_number
+                )));
+            }
+            parts.push((p.part_number, trimmed_etag.to_string()));
+        }
+
+        if self.state.is_s3_spill_in_flight(&req.digest) {
+            let _ = s3.abort_multipart_upload(&req.digest, &req.upload_id).await;
+            return Err(Status::aborted("S3 spill in flight for digest"));
+        }
+
+        if let Err(e) = s3
+            .complete_multipart_upload(&req.digest, &req.upload_id, &parts)
+            .await
+        {
+            let _ = s3.abort_multipart_upload(&req.digest, &req.upload_id).await;
+            let msg = format!(
+                "failed to complete S3 multipart upload for {}: {e}",
+                req.digest
+            );
+            self.state.admin_events.record(
+                AdminEventSeverity::Error,
+                AdminEventCategory::CasError,
+                None,
+                None,
+                None,
+                &msg,
+            );
+            return Err(Status::internal(msg));
+        }
+
+        let s3_c = Arc::clone(s3);
+        let digest_owned = req.digest.clone();
+        tokio::task::spawn_blocking(move || {
+            s3_c.record_uploaded(
+                &digest_owned,
+                ticket.raw_size_bytes,
+                ticket.compressed_size_bytes,
+            )
+        })
+        .await
+        .map_err(|e| {
+            Status::internal(format!(
+                "CompletePresignedMultipartUpload S3 index task failed: {e}"
+            ))
+        })?
+        .map_err(|e| {
+            let msg = format!(
+                "failed to record S3 multipart upload metadata for {}: {e}",
+                req.digest
+            );
+            self.state.admin_events.record(
+                AdminEventSeverity::Error,
+                AdminEventCategory::CasError,
+                None,
+                None,
+                None,
+                &msg,
+            );
+            Status::internal(msg)
+        })?;
+
+        if let AuthPrincipal::Worker { token_id, .. } = &principal {
+            self.state
+                .record_worker_uploaded_digest(token_id, &req.digest);
+        }
+        self.state
+            .remove_pending_presigned_upload_if_present(caller_key, &req.digest);
+
+        Ok(Response::new(CompletePresignedMultipartUploadResponse {
+            confirmed: true,
+        }))
+    }
+
+    async fn abort_presigned_multipart_upload(
+        &self,
+        request: Request<AbortPresignedMultipartUploadRequest>,
+    ) -> Result<Response<AbortPresignedMultipartUploadResponse>, Status> {
+        let principal = extract_principal(&request)?;
+        require_roles(
+            &principal,
+            &[AuthRole::Legacy, AuthRole::Worker],
+            "CasMultipartService/AbortPresignedMultipartUpload",
+        )?;
+        let Some(ref s3) = self.state.s3_cas else {
+            return Err(Status::unimplemented("S3 CAS not configured"));
+        };
+        let caller_key = match &principal {
+            AuthPrincipal::Worker { token_id, .. } => token_id.as_str(),
+            AuthPrincipal::Legacy => "__legacy__",
+            _ => return Err(Status::permission_denied("unauthorized caller")),
+        };
+
+        let req = request.into_inner();
+        CasStore::validate_digest(&req.digest).map_err(cas_err_to_status)?;
+        if req.upload_id.is_empty() {
+            return Err(Status::invalid_argument("upload_id must not be empty"));
+        }
+
+        if self
+            .state
+            .take_pending_presigned_multipart_upload(caller_key, &req.digest, &req.upload_id)
+            .is_some()
+        {
+            let _ = s3.abort_multipart_upload(&req.digest, &req.upload_id).await;
+        }
+
+        Ok(Response::new(AbortPresignedMultipartUploadResponse {}))
     }
 }
 
@@ -6445,6 +6786,7 @@ async fn handle_w0_terminal_event(
             dtlto_telemetry: _,
             binary_delta: _,
             dwo_output_lease: _,
+            fast_rmeta_mismatch: _,
         }) => {
             cancel_remaining_shards(state, None, pending_remote_shards, "assembler completed")
                 .await;
@@ -6467,6 +6809,7 @@ async fn handle_w0_terminal_event(
                     None,
                     0,
                     0,
+                    false,
                 )
                 .await;
                 return ShardedAttemptOutcome::Done;
@@ -6636,6 +6979,7 @@ async fn handle_w0_terminal_event(
                 None,
                 0,
                 0,
+                false,
             )
             .await;
             ShardedAttemptOutcome::Done
@@ -6897,6 +7241,7 @@ async fn forward_pipelined_metadata(
         execute_event::Event::PipelinedMetadata(PipelinedMetadataEvent {
             metadata: Some(meta),
             json_artifact_line: pm.json_artifact_line,
+            is_speculative_fast_rmeta: pm.defer_slot_release,
         }),
         out_inline,
     )
@@ -7373,6 +7718,7 @@ async fn run_bitcode_sharded_attempt(
                         dtlto_telemetry: _,
                         mut binary_delta,
                         dwo_output_lease,
+                        fast_rmeta_mismatch: _,
                     }) => {
                         let ice_under_parallel_frontend =
                             result.exit_code == 101 && shard0_parallel_frontend_threads >= 2;
@@ -7457,6 +7803,7 @@ async fn run_bitcode_sharded_attempt(
                                 None,
                                 shard0_parallel_frontend_threads,
                                 shard0_cpu_slots,
+                                false,
                             )
                             .await;
                             return ShardedAttemptOutcome::Done;
@@ -7750,6 +8097,7 @@ async fn run_bitcode_sharded_attempt(
                             binary_delta,
                             shard0_parallel_frontend_threads,
                             shard0_cpu_slots,
+                            false,
                         )
                         .await;
                         drop(dwo_output_lease);
@@ -8260,6 +8608,7 @@ async fn run_sharded_attempt(
                                     None,
                                     0,
                                     0,
+                                    false,
                                 )
                                 .await;
                                 return ShardedAttemptOutcome::Done;
@@ -8547,6 +8896,7 @@ async fn drive_rust_singleflight_follower(
                             follower_delta,
                             0,
                             0,
+                            comp.fast_rmeta_mismatch && sent_pipelined,
                         )
                         .await;
                     } else {
@@ -8564,6 +8914,7 @@ async fn drive_rust_singleflight_follower(
                             None,
                             0,
                             0,
+                            false,
                         )
                         .await;
                     }
@@ -8592,6 +8943,7 @@ async fn drive_rust_singleflight_follower(
         }
         if !sent_pipelined
             && let Some(pm) = snap.pipelined
+            && !(pm.is_speculative_fast_rmeta && req.disable_fast_rmeta)
         {
             sent_pipelined = true;
             let out_inline = if let Some(meta) = pm.metadata.as_ref() {
@@ -8731,6 +9083,7 @@ async fn drive_rust_singleflight_broker(
                                 was_sharded: ee.was_sharded,
                                 executed_speed_score: ee.executed_speed_score,
                                 binary_delta: ee.binary_delta.clone(),
+                                fast_rmeta_mismatch: ee.fast_rmeta_mismatch,
                             }));
                         } else {
                             l.finish(RustFlightTerminal::Fallback);
@@ -8822,6 +9175,7 @@ async fn run_execute_task(
                     None,
                     0,
                     0,
+                    false,
                 )
                 .await;
                 return;
@@ -9369,6 +9723,7 @@ async fn run_execute_dispatch_body(
                                 None,
                                 0,
                                 0,
+                                false,
                             )
                             .await;
                             return;
@@ -9431,6 +9786,7 @@ async fn run_execute_dispatch_body(
                                         None,
                                         0,
                                         0,
+                                        false,
                                     )
                                     .await;
                                     return;
@@ -9476,6 +9832,7 @@ async fn run_execute_dispatch_body(
                                     None,
                                     0,
                                     0,
+                                    false,
                                 )
                                 .await;
                                 return;
@@ -9543,6 +9900,7 @@ async fn run_execute_dispatch_body(
                             None,
                             0,
                             0,
+                            false,
                         )
                         .await;
                         return;
@@ -9769,6 +10127,7 @@ async fn run_execute_dispatch_body(
                     dtlto_telemetry,
                     mut binary_delta,
                     dwo_output_lease,
+                    fast_rmeta_mismatch,
                 }) => {
                     if result.exit_code == 0 {
                         let is_linked_bin = request_is_linked_binary(&req);
@@ -10124,6 +10483,7 @@ async fn run_execute_dispatch_body(
                                     binary_delta,
                                     assigned_parallel_frontend_threads,
                                     assigned_cpu_slots,
+                                    fast_rmeta_mismatch,
                                 )
                                 .await;
                                 drop(dwo_output_lease);
@@ -10225,6 +10585,7 @@ async fn run_execute_dispatch_body(
                             None,
                             assigned_parallel_frontend_threads,
                             assigned_cpu_slots,
+                            false,
                         )
                         .await;
                         return;
@@ -10839,6 +11200,7 @@ impl WorkerService for WorkerServiceImpl {
                                             dtlto_telemetry: done.dtlto_telemetry,
                                             binary_delta: done.binary_delta,
                                             dwo_output_lease: JobDwoOutputLease::default(),
+                                            fast_rmeta_mismatch: done.fast_rmeta_mismatch,
                                         },
                                         None => {
                                             let reason = "worker sent JobCompleted without result"
@@ -13916,6 +14278,15 @@ where
         transport.auth_interceptor.clone(),
     );
 
+    let cas_multipart_svc = tonic::service::interceptor::InterceptedService::new(
+        CasMultipartServiceServer::new(CasServiceImpl {
+            state: Arc::clone(&state),
+        })
+        .max_decoding_message_size(MAX_GRPC_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_GRPC_MESSAGE_BYTES),
+        transport.auth_interceptor.clone(),
+    );
+
     let exec_svc = tonic::service::interceptor::InterceptedService::new(
         ExecutionServiceServer::new(ExecutionServiceImpl {
             state: Arc::clone(&state),
@@ -14036,6 +14407,7 @@ where
     };
     let serve_res = builder
         .add_service(cas_svc)
+        .add_service(cas_multipart_svc)
         .add_service(exec_svc)
         .add_service(worker_svc)
         .add_service(identity_svc)
@@ -14184,6 +14556,7 @@ mod tests {
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         }
     }
 
@@ -14226,6 +14599,7 @@ mod tests {
             real_ws_manifest_root: String::new(),
             thinlto_mode: 0,
             delta_base_digest: String::new(),
+            disable_fast_rmeta: false,
         }
     }
 
@@ -14685,6 +15059,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -14889,6 +15264,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -15201,6 +15577,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -15741,6 +16118,7 @@ mod tests {
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
                 binary_delta: None,
+                fast_rmeta_mismatch: false,
             })),
         })
         .await
@@ -15837,6 +16215,7 @@ mod tests {
                         rmeta_digest.clone(),
                         rmeta_bytes.clone(),
                     )),
+                    defer_slot_release: false,
                 },
             )),
         })
@@ -15908,6 +16287,7 @@ mod tests {
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
                 binary_delta: None,
+                fast_rmeta_mismatch: false,
             })),
         })
         .await
@@ -16000,6 +16380,7 @@ mod tests {
                         rmeta_digest.clone(),
                         rmeta_bytes.clone(),
                     )),
+                    defer_slot_release: false,
                 },
             )),
         })
@@ -16088,6 +16469,7 @@ mod tests {
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
                 binary_delta: None,
+                fast_rmeta_mismatch: false,
             })),
         })
         .await
@@ -16316,6 +16698,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -16851,6 +17234,7 @@ mod tests {
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
         let (linux_tx, mut linux_rx) = connect_mock_worker_opts(
             coord.channel.clone(),
@@ -16937,6 +17321,7 @@ mod tests {
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
         let (mac_tx, mut mac_rx) = connect_mock_worker_opts(
             coord.channel.clone(),
@@ -16999,6 +17384,7 @@ mod tests {
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
         linux_tx
             .send(WorkerToCoordinator {
@@ -19084,6 +19470,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -19177,6 +19564,7 @@ mod tests {
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
                 binary_delta: None,
+                fast_rmeta_mismatch: false,
             })),
         })
         .await
@@ -19550,6 +19938,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -19626,6 +20015,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -20599,6 +20989,7 @@ mod tests {
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
         let arm_tc = ToolchainInfo {
             rustc_release: "1.99.0".to_string(),
@@ -20619,6 +21010,7 @@ mod tests {
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
 
         let (x86_tx, mut x86_rx) = connect_mock_worker_opts(
@@ -20901,6 +21293,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -21129,6 +21522,7 @@ mod tests {
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
                 binary_delta: None,
+                fast_rmeta_mismatch: false,
             })),
         })
         .await
@@ -21256,6 +21650,7 @@ mod tests {
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
         let arm_tc = ToolchainInfo {
             rustc_release: "1.99.0".to_string(),
@@ -21276,6 +21671,7 @@ mod tests {
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
         let glibc = Some(GlibcVersion {
             major: 2,
@@ -21572,6 +21968,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -21810,6 +22207,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -21874,6 +22272,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -21963,6 +22362,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -22045,6 +22445,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -22333,6 +22734,7 @@ mod tests {
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
                 binary_delta: None,
+                fast_rmeta_mismatch: false,
             })),
         })
         .await
@@ -22367,6 +22769,7 @@ mod tests {
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
                 binary_delta: None,
+                fast_rmeta_mismatch: false,
             })),
         })
         .await
@@ -22423,6 +22826,7 @@ mod tests {
                     }),
                     json_artifact_line: Vec::new(),
                     inline_blob: Some(encode_inline_blob(rmeta_digest, rmeta_bytes)),
+                    defer_slot_release: false,
                 },
             )),
         })
@@ -22460,6 +22864,7 @@ mod tests {
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
                 binary_delta: None,
+                fast_rmeta_mismatch: false,
             })),
         })
         .await
@@ -22573,6 +22978,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -22622,6 +23028,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -24631,6 +25038,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -24710,6 +25118,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -24892,6 +25301,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -24952,6 +25362,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -25637,6 +26048,7 @@ mod tests {
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
                 binary_delta: None,
+                fast_rmeta_mismatch: false,
             })),
         })
         .await
@@ -25693,6 +26105,7 @@ mod tests {
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
                 binary_delta: None,
+                fast_rmeta_mismatch: false,
             })),
         })
         .await
@@ -27011,6 +27424,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -27053,6 +27467,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -30496,6 +30911,7 @@ mod tests {
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
                 binary_delta: None,
+                fast_rmeta_mismatch: false,
             })),
         })
         .await
@@ -30533,6 +30949,7 @@ mod tests {
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
                 binary_delta: None,
+                fast_rmeta_mismatch: false,
             })),
         })
         .await
@@ -30573,6 +30990,7 @@ mod tests {
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
                 binary_delta: None,
+                fast_rmeta_mismatch: false,
             })),
         })
         .await
@@ -30667,6 +31085,7 @@ mod tests {
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
                 binary_delta: None,
+                fast_rmeta_mismatch: false,
             })),
         })
         .await
@@ -30787,6 +31206,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -30888,6 +31308,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -31102,6 +31523,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -31139,6 +31561,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -31268,6 +31691,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -31541,6 +31965,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -31573,6 +31998,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -32557,6 +32983,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -33277,6 +33704,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -33372,6 +33800,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -33503,6 +33932,7 @@ mod tests {
                 dtlto_telemetry: None,
                 dtlto_fallback: true,
                 binary_delta: None,
+                fast_rmeta_mismatch: false,
             })),
         })
         .await
@@ -34066,6 +34496,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -34345,6 +34776,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -35564,6 +35996,7 @@ mod tests {
                         rmeta_digest.clone(),
                         rmeta_bytes.clone(),
                     )),
+                    defer_slot_release: false,
                 },
             )),
         })
@@ -35623,6 +36056,7 @@ mod tests {
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
                 binary_delta: None,
+                fast_rmeta_mismatch: false,
             })),
         })
         .await
@@ -35681,6 +36115,7 @@ mod tests {
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
         let arm_tc = ToolchainInfo {
             rustc_release: "1.99.0".to_string(),
@@ -35701,6 +36136,7 @@ mod tests {
             rustdoc_supported: false,
             supports_bundled_rust_lld: false,
             supports_dtlto_leader: false,
+            supports_fast_rmeta: false,
         };
 
         let (x86_tx, mut x86_rx) = connect_mock_worker_opts(
@@ -35782,6 +36218,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -36190,6 +36627,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -36386,6 +36824,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -36410,6 +36849,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -36463,6 +36903,7 @@ mod tests {
                             "https://evil.example/spoof".to_string(),
                         )),
                     }),
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -36520,6 +36961,7 @@ mod tests {
                         encode_ms: 2,
                         payload: Some(Payload::InlineBytes(inline_delta_bytes.clone())),
                     }),
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -36617,6 +37059,7 @@ mod tests {
                         encode_ms: 4,
                         payload: Some(Payload::TransientUploaded(true)),
                     }),
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -36645,6 +37088,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -36670,6 +37114,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -36776,6 +37221,7 @@ mod tests {
                     encode_ms: 1,
                     payload: Some(Payload::InlineBytes(delta_bytes)),
                 }),
+                fast_rmeta_mismatch: false,
             })),
         })
         .await
@@ -36801,6 +37247,175 @@ mod tests {
         assert!(
             ev_f3.binary_delta.is_none(),
             "follower 3 (base A, omit=true) must NOT receive binary_delta"
+        );
+
+        // Worker must have received only the single leader AssignJob.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), w_rx.message())
+                .await
+                .is_err(),
+            "expected no extra AssignJob for coalesced followers"
+        );
+    }
+
+    #[tokio::test]
+    async fn singleflight_suppresses_speculative_rmeta_for_opt_out_follower_and_propagates_mismatch_to_speculative_follower() {
+        let coord = spawn_test_coordinator().await;
+        let mut exec_leader = exec_client(coord.channel.clone());
+        let mut exec_spec = exec_client(coord.channel.clone());
+        let mut exec_opt_out = exec_client(coord.channel.clone());
+
+        let (w_tx, mut w_rx) = connect_mock_worker_opts(
+            coord.channel.clone(),
+            "w-sf-rmeta",
+            4,
+            10.0,
+            false,
+            vec![sample_toolchain()],
+            None,
+        )
+        .await;
+
+        let leader_req = sample_execute_request(Vec::new(), None);
+        let spec_req = leader_req.clone();
+        let mut opt_out_req = leader_req.clone();
+        opt_out_req.disable_fast_rmeta = true;
+
+        let mut leader_stream = exec_leader.execute(leader_req).await.unwrap().into_inner();
+        let assign = recv_assign_job(&mut w_rx).await;
+
+        let mut spec_stream = exec_spec.execute(spec_req).await.unwrap().into_inner();
+        let mut opt_out_stream = exec_opt_out.execute(opt_out_req).await.unwrap().into_inner();
+
+        let wait_start = tokio::time::Instant::now();
+        while coord.state.in_flight_compiles.metrics().waiters < 2 {
+            assert!(
+                wait_start.elapsed() < Duration::from_secs(3),
+                "timed out waiting for 2 singleflight followers, got {:?}",
+                coord.state.in_flight_compiles.metrics()
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let fast_rmeta_bytes = b"speculative-fast-rmeta-bytes".to_vec();
+        let fast_rmeta_digest = blake3::hash(&fast_rmeta_bytes).to_hex().to_string();
+        let json_line = b"{\"$message_type\":\"artifact\",\"artifact\":\"/__shardc__/emit/libfoo.rmeta\",\"emit\":\"metadata\"}\n".to_vec();
+
+        w_tx.send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::JobPipelinedMetadata(
+                JobPipelinedMetadata {
+                    job_id: assign.job_id.clone(),
+                    metadata: Some(OutputFile {
+                        rel_path: "libfoo.rmeta".to_string(),
+                        digest: fast_rmeta_digest.clone(),
+                        size_bytes: fast_rmeta_bytes.len() as u64,
+                        is_executable: false,
+                    }),
+                    json_artifact_line: json_line,
+                    inline_blob: Some(encode_inline_blob(
+                        fast_rmeta_digest,
+                        fast_rmeta_bytes,
+                    )),
+                    defer_slot_release: true,
+                },
+            )),
+        })
+        .await
+        .unwrap();
+
+        let mut leader_got_spec_pm = false;
+        while let Some(ev) = tokio::time::timeout(Duration::from_secs(2), leader_stream.message())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            match ev.event {
+                Some(execute_event::Event::AcceptedJobId(_)) => continue,
+                Some(execute_event::Event::PipelinedMetadata(pm)) => {
+                    assert!(pm.is_speculative_fast_rmeta);
+                    leader_got_spec_pm = true;
+                    break;
+                }
+                other => panic!("leader expected PipelinedMetadata, got {other:?}"),
+            }
+        }
+        assert!(leader_got_spec_pm);
+
+        let mut spec_got_pm = false;
+        while let Some(ev) = tokio::time::timeout(Duration::from_secs(2), spec_stream.message())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            match ev.event {
+                Some(execute_event::Event::AcceptedJobId(_)) => continue,
+                Some(execute_event::Event::PipelinedMetadata(pm)) => {
+                    assert!(pm.is_speculative_fast_rmeta);
+                    spec_got_pm = true;
+                    break;
+                }
+                other => panic!("speculative follower expected PipelinedMetadata, got {other:?}"),
+            }
+        }
+        assert!(spec_got_pm);
+
+        // Opt-out follower may receive AcceptedJobId, then must NOT receive speculative PipelinedMetadata.
+        loop {
+            match tokio::time::timeout(Duration::from_millis(80), opt_out_stream.message()).await {
+                Ok(Ok(Some(ev))) => match ev.event {
+                    Some(execute_event::Event::AcceptedJobId(_)) => continue,
+                    Some(execute_event::Event::PipelinedMetadata(_)) => {
+                        panic!("opt-out follower (disable_fast_rmeta=true) must NOT receive speculative PipelinedMetadata")
+                    }
+                    other => panic!("unexpected event for opt-out follower before completion: {other:?}"),
+                },
+                Ok(Ok(None)) => panic!("opt-out follower stream closed unexpectedly"),
+                Ok(Err(e)) => panic!("opt-out follower stream error: {e}"),
+                Err(_) => break,
+            }
+        }
+
+        let stock_rmeta_bytes = b"canonical-stock-rmeta-bytes".to_vec();
+        let stock_rmeta_digest = blake3::hash(&stock_rmeta_bytes).to_hex().to_string();
+        w_tx.send(WorkerToCoordinator {
+            msg: Some(worker_to_coordinator::Msg::JobCompleted(JobCompleted {
+                job_id: assign.job_id,
+                result: Some(ActionResult {
+                    exit_code: 0,
+                    outputs: vec![OutputFile {
+                        rel_path: "libfoo.rmeta".to_string(),
+                        digest: stock_rmeta_digest.clone(),
+                        size_bytes: stock_rmeta_bytes.len() as u64,
+                        is_executable: false,
+                    }],
+                    ..Default::default()
+                }),
+                duration_ms: 25,
+                inline_outputs: vec![encode_inline_blob(stock_rmeta_digest, stock_rmeta_bytes)],
+                dtlto_telemetry: None,
+                dtlto_fallback: false,
+                binary_delta: None,
+                fast_rmeta_mismatch: true,
+            })),
+        })
+        .await
+        .unwrap();
+
+        let ev_leader = recv_execute_completed_event(&mut leader_stream).await;
+        let ev_spec = recv_execute_completed_event(&mut spec_stream).await;
+        let ev_opt_out = recv_execute_completed_event(&mut opt_out_stream).await;
+
+        assert!(
+            ev_leader.fast_rmeta_mismatch,
+            "leader must receive fast_rmeta_mismatch=true"
+        );
+        assert!(
+            ev_spec.fast_rmeta_mismatch,
+            "speculative follower that received speculative .rmeta must receive fast_rmeta_mismatch=true"
+        );
+        assert!(
+            !ev_opt_out.fast_rmeta_mismatch,
+            "opt-out follower that never received speculative .rmeta must receive fast_rmeta_mismatch=false"
         );
 
         // Worker must have received only the single leader AssignJob.
@@ -37942,6 +38557,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -38174,6 +38790,7 @@ mod tests {
                     dtlto_telemetry: None,
                     dtlto_fallback: false,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -38564,6 +39181,7 @@ mod tests {
                 dtlto_telemetry: None,
                 dtlto_fallback: false,
                 binary_delta: None,
+                fast_rmeta_mismatch: false,
             })),
         })
         .await
@@ -38809,6 +39427,7 @@ mod tests {
                     dtlto_fallback: false,
                     dtlto_telemetry: None,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -38954,6 +39573,7 @@ mod tests {
                     dtlto_fallback: false,
                     dtlto_telemetry: None,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -39187,6 +39807,7 @@ mod tests {
                     dtlto_fallback: false,
                     dtlto_telemetry: None,
                     binary_delta: None,
+                    fast_rmeta_mismatch: false,
                 })),
             })
             .await
@@ -40098,5 +40719,445 @@ mod tests {
             .unwrap()
             .into_inner();
         assert!(!plan_after_purge.accepted);
+    }
+
+    #[tokio::test]
+    async fn coordinator_presigned_multipart_upload_rpc_validation_and_complete() {
+        use crate::proto::cas_multipart_service_client::CasMultipartServiceClient;
+        use crate::proto::{
+            AbortPresignedMultipartUploadRequest, CompletePresignedMultipartUploadRequest,
+            CompletedMultipartPart, RequestPresignedMultipartUploadRequest,
+        };
+        use crate::transport::BearerAuthInterceptor;
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tonic::service::interceptor::InterceptedService;
+
+        // 1. S3 disabled -> Unimplemented
+        let coord_no_s3 = spawn_test_coordinator().await;
+        let mut mp_no_s3 = CasMultipartServiceClient::new(coord_no_s3.channel.clone());
+        let d_no_s3 = blake3::hash(b"no-s3-mp").to_hex().to_string();
+        let err_no_s3 = mp_no_s3
+            .request_presigned_multipart_upload(RequestPresignedMultipartUploadRequest {
+                digest: d_no_s3,
+                raw_size_bytes: 16 * 1024 * 1024,
+                compressed_size_bytes: 8 * 1024 * 1024,
+                part_size_bytes: 5 * 1024 * 1024,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err_no_s3.code(), tonic::Code::Unimplemented);
+
+        // 2. Mock S3 server tracking CreateMultipartUpload / CompleteMultipartUpload / AbortMultipartUpload
+        let active_uploads: Arc<Mutex<HashMap<String, String>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let completed_uploads: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let aborted_uploads: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let next_up = Arc::new(AtomicU64::new(1));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let active_srv = Arc::clone(&active_uploads);
+        let completed_srv = Arc::clone(&completed_uploads);
+        let aborted_srv = Arc::clone(&aborted_uploads);
+        let next_up_srv = Arc::clone(&next_up);
+        let srv_handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let active = Arc::clone(&active_srv);
+                let completed = Arc::clone(&completed_srv);
+                let aborted = Arc::clone(&aborted_srv);
+                let next_id = Arc::clone(&next_up_srv);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end = loop {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let header_text = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let mut lines = header_text.split("\r\n");
+                    let req_line = lines.next().unwrap_or("");
+                    let mut parts = req_line.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let path = parts.next().unwrap_or("");
+                    let (base_path, query) = path.split_once('?').unwrap_or((path, ""));
+                    let mut content_length = 0usize;
+                    for line in lines {
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_length = v.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    while buf.len() < header_end + content_length {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let upload_id_param = query
+                        .split('&')
+                        .filter_map(|kv| kv.split_once('='))
+                        .find(|(k, _)| *k == "uploadId")
+                        .map(|(_, v)| v.to_string());
+
+                    match method {
+                        "POST" if query.contains("uploads=") => {
+                            let id = format!("coord-up-{}", next_id.fetch_add(1, Ordering::SeqCst));
+                            active.lock().unwrap().insert(id.clone(), base_path.to_string());
+                            let xml = format!(
+                                "<InitiateMultipartUploadResult><UploadId>{id}</UploadId></InitiateMultipartUploadResult>"
+                            );
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                xml.len(),
+                                xml
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        }
+                        "POST" if upload_id_param.is_some() => {
+                            let id = upload_id_param.unwrap();
+                            let ok = active.lock().unwrap().remove(&id).is_some();
+                            if ok {
+                                completed.lock().unwrap().push(id);
+                                let xml = "<CompleteMultipartUploadResult/>";
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    xml.len(),
+                                    xml
+                                );
+                                let _ = sock.write_all(resp.as_bytes()).await;
+                            } else {
+                                let _ = sock
+                                    .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                    .await;
+                            }
+                        }
+                        "DELETE" if upload_id_param.is_some() => {
+                            let id = upload_id_param.unwrap();
+                            active.lock().unwrap().remove(&id);
+                            aborted.lock().unwrap().push(id);
+                            let _ = sock
+                                .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                                .await;
+                        }
+                        _ => {
+                            let _ = sock
+                                .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                .await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let coord = spawn_test_coordinator_with_config(|cfg| {
+            cfg.coordinator.multi_tenant = true;
+            cfg.coordinator.require_sandboxed_workers = Some(false);
+            cfg.coordinator.s3_bucket = Some("test-bucket".to_string());
+            cfg.coordinator.s3_region = "us-east-1".to_string();
+            cfg.coordinator.s3_endpoint_url = Some(format!("http://{addr}"));
+            cfg.coordinator.s3_tier_threshold_bytes = 1024;
+            cfg.coordinator.s3_access_key_id = Some("AKIAIOSFODNN7EXAMPLE".to_string());
+            cfg.coordinator.s3_secret_access_key = Some(
+                crate::transport::AuthTokenSecret::new(
+                    "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".to_string(),
+                )
+                .unwrap(),
+            );
+        })
+        .await;
+
+        let store = coord.state.auth_store.as_ref().unwrap();
+        let worker1_tok = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Worker,
+                tenant_id: None,
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "worker-1".to_string(),
+            })
+            .unwrap();
+        let worker2_tok = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Worker,
+                tenant_id: None,
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "worker-2".to_string(),
+            })
+            .unwrap();
+        let client_tok = store
+            .create_token(CreateTokenParams {
+                role: AuthRole::Tenant,
+                tenant_id: Some("tenant-a".to_string()),
+                allowed_pools: vec!["default".to_string()],
+                worker_id_prefix: None,
+                quotas: None,
+                expires_at_unix_secs: None,
+                label: "client-a".to_string(),
+            })
+            .unwrap();
+
+        let mut mp_w1 = CasMultipartServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            BearerAuthInterceptor::from_optional_token(Some(&worker1_tok.plaintext_token)).unwrap(),
+        ));
+        let mut mp_w2 = CasMultipartServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            BearerAuthInterceptor::from_optional_token(Some(&worker2_tok.plaintext_token)).unwrap(),
+        ));
+        let mut mp_client = CasMultipartServiceClient::new(InterceptedService::new(
+            coord.channel.clone(),
+            BearerAuthInterceptor::from_optional_token(Some(&client_tok.plaintext_token)).unwrap(),
+        ));
+
+        let d1 = blake3::hash(b"mp-happy").to_hex().to_string();
+
+        // Client role rejected
+        let auth_err = mp_client
+            .request_presigned_multipart_upload(RequestPresignedMultipartUploadRequest {
+                digest: d1.clone(),
+                raw_size_bytes: 16 * 1024 * 1024,
+                compressed_size_bytes: 6 * 1024 * 1024,
+                part_size_bytes: 5 * 1024 * 1024,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(auth_err.code(), tonic::Code::PermissionDenied);
+
+        // part_size_bytes < 5 MiB rejected
+        let small_part_err = mp_w1
+            .request_presigned_multipart_upload(RequestPresignedMultipartUploadRequest {
+                digest: d1.clone(),
+                raw_size_bytes: 16 * 1024 * 1024,
+                compressed_size_bytes: 6 * 1024 * 1024,
+                part_size_bytes: 4 * 1024 * 1024,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(small_part_err.code(), tonic::Code::InvalidArgument);
+
+        // Happy request for 6 MiB compressed with 5 MiB parts -> 2 parts
+        let req1 = mp_w1
+            .request_presigned_multipart_upload(RequestPresignedMultipartUploadRequest {
+                digest: d1.clone(),
+                raw_size_bytes: 16 * 1024 * 1024,
+                compressed_size_bytes: 6 * 1024 * 1024,
+                part_size_bytes: 5 * 1024 * 1024,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(!req1.already_present);
+        assert!(!req1.upload_id.is_empty());
+        assert_eq!(req1.part_urls.len(), 2);
+        assert_eq!(req1.part_urls[0].part_number, 1);
+        assert_eq!(req1.part_urls[1].part_number, 2);
+
+        // Caller isolation: worker 2 cannot complete worker 1's upload_id
+        let iso_err = mp_w2
+            .complete_presigned_multipart_upload(CompletePresignedMultipartUploadRequest {
+                digest: d1.clone(),
+                upload_id: req1.upload_id.clone(),
+                raw_size_bytes: 16 * 1024 * 1024,
+                compressed_size_bytes: 6 * 1024 * 1024,
+                parts: vec![
+                    CompletedMultipartPart {
+                        part_number: 1,
+                        etag: "\"e1\"".to_string(),
+                    },
+                    CompletedMultipartPart {
+                        part_number: 2,
+                        etag: "\"e2\"".to_string(),
+                    },
+                ],
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(iso_err.code(), tonic::Code::FailedPrecondition);
+
+        // Worker 1 completes successfully -> record_uploaded + record_worker_uploaded_digest
+        let comp1 = mp_w1
+            .complete_presigned_multipart_upload(CompletePresignedMultipartUploadRequest {
+                digest: d1.clone(),
+                upload_id: req1.upload_id.clone(),
+                raw_size_bytes: 16 * 1024 * 1024,
+                compressed_size_bytes: 6 * 1024 * 1024,
+                parts: vec![
+                    CompletedMultipartPart {
+                        part_number: 1,
+                        etag: "\"e1\"".to_string(),
+                    },
+                    CompletedMultipartPart {
+                        part_number: 2,
+                        etag: "\"e2\"".to_string(),
+                    },
+                ],
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(comp1.confirmed);
+        assert_eq!(completed_uploads.lock().unwrap().as_slice(), &[req1.upload_id]);
+        let s3 = coord.state.s3_cas.as_ref().unwrap();
+        let meta = s3.get_meta(&d1).unwrap();
+        assert_eq!(meta.raw_size_bytes, 16 * 1024 * 1024);
+        assert_eq!(meta.s3_size_bytes, 6 * 1024 * 1024);
+        assert!(coord.state.verify_worker_output_provenance(
+            &[&worker1_tok.record.token_id],
+            "tenant-a",
+            &d1
+        ));
+
+        // Multi-tenant already_present visibility: private -> FailedPrecondition; public -> already_present
+        let priv_err = mp_w1
+            .request_presigned_multipart_upload(RequestPresignedMultipartUploadRequest {
+                digest: d1.clone(),
+                raw_size_bytes: 16 * 1024 * 1024,
+                compressed_size_bytes: 6 * 1024 * 1024,
+                part_size_bytes: 5 * 1024 * 1024,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(priv_err.code(), tonic::Code::FailedPrecondition);
+
+        coord
+            .state
+            .cas_visibility
+            .as_ref()
+            .unwrap()
+            .record_blob("public", &d1, 16 * 1024 * 1024)
+            .unwrap();
+        let pub_resp = mp_w1
+            .request_presigned_multipart_upload(RequestPresignedMultipartUploadRequest {
+                digest: d1,
+                raw_size_bytes: 16 * 1024 * 1024,
+                compressed_size_bytes: 6 * 1024 * 1024,
+                part_size_bytes: 5 * 1024 * 1024,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        assert!(pub_resp.already_present);
+        assert!(pub_resp.upload_id.is_empty());
+
+        // Abort idempotency
+        let d_abort = blake3::hash(b"mp-abort").to_hex().to_string();
+        let req_abort = mp_w1
+            .request_presigned_multipart_upload(RequestPresignedMultipartUploadRequest {
+                digest: d_abort.clone(),
+                raw_size_bytes: 16 * 1024 * 1024,
+                compressed_size_bytes: 6 * 1024 * 1024,
+                part_size_bytes: 5 * 1024 * 1024,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        mp_w1
+            .abort_presigned_multipart_upload(AbortPresignedMultipartUploadRequest {
+                digest: d_abort.clone(),
+                upload_id: req_abort.upload_id.clone(),
+            })
+            .await
+            .unwrap();
+        mp_w1
+            .abort_presigned_multipart_upload(AbortPresignedMultipartUploadRequest {
+                digest: d_abort.clone(),
+                upload_id: req_abort.upload_id.clone(),
+            })
+            .await
+            .unwrap();
+        assert!(aborted_uploads.lock().unwrap().contains(&req_abort.upload_id));
+
+        // Validation failure after consuming ticket in complete_presigned_multipart_upload must abort on S3
+        let d_bad_complete = blake3::hash(b"mp-bad-complete").to_hex().to_string();
+        let req_bad = mp_w1
+            .request_presigned_multipart_upload(RequestPresignedMultipartUploadRequest {
+                digest: d_bad_complete.clone(),
+                raw_size_bytes: 16 * 1024 * 1024,
+                compressed_size_bytes: 6 * 1024 * 1024,
+                part_size_bytes: 5 * 1024 * 1024,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        let bad_err = mp_w1
+            .complete_presigned_multipart_upload(CompletePresignedMultipartUploadRequest {
+                digest: d_bad_complete,
+                upload_id: req_bad.upload_id.clone(),
+                raw_size_bytes: 16 * 1024 * 1024,
+                compressed_size_bytes: 999, // mismatch
+                parts: vec![],
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(bad_err.code(), tonic::Code::InvalidArgument);
+        assert!(aborted_uploads.lock().unwrap().contains(&req_bad.upload_id));
+
+        srv_handle.abort();
+    }
+
+    #[test]
+    fn build_script_binary_group_scoped_by_cargo_pkg_name() {
+        use crate::proto::EnvVar;
+
+        let make_req = |crate_name: &str, pkg_name: Option<&str>| {
+            let mut req = sample_execute_request(Vec::new(), None);
+            req.normalized_args = vec![
+                "--crate-name".to_string(),
+                crate_name.to_string(),
+                "--crate-type".to_string(),
+                "bin".to_string(),
+                "/__shardc__/build.rs".to_string(),
+            ];
+            if let Some(pkg) = pkg_name {
+                req.normalized_env = vec![EnvVar {
+                    key: "CARGO_PKG_NAME".to_string(),
+                    value: pkg.to_string(),
+                }];
+            }
+            req
+        };
+
+        assert_eq!(
+            compute_linked_binary_group(&make_req("build_script_build", Some("lindera-ipadic"))),
+            "build_script_build:lindera-ipadic@x86_64-unknown-linux-gnu"
+        );
+        assert_eq!(
+            compute_linked_binary_group(&make_req("build_script_build", Some("serde"))),
+            "build_script_build:serde@x86_64-unknown-linux-gnu"
+        );
+        assert_eq!(
+            compute_linked_binary_group(&make_req("build_script_main", Some("foo"))),
+            "build_script_main:foo@x86_64-unknown-linux-gnu"
+        );
+        assert_eq!(
+            compute_linked_binary_group(&make_req("build_script_build", None)),
+            "build_script_build@x86_64-unknown-linux-gnu"
+        );
+        assert_eq!(
+            compute_linked_binary_group(&make_req("build_script_build", Some(""))),
+            "build_script_build@x86_64-unknown-linux-gnu"
+        );
+        assert_eq!(
+            compute_linked_binary_group(&make_req("databend_query", Some("databend-binaries"))),
+            "databend_query@x86_64-unknown-linux-gnu"
+        );
     }
 }
