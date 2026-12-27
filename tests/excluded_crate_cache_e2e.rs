@@ -119,7 +119,7 @@ impl Checkout {
         };
         checkout.write(
             "Cargo.toml",
-            "[workspace]\nmembers = [\"app\", \"heavy\", \"path_baked\", \"reads_outside\"]\nresolver = \"2\"\n",
+            "[workspace]\nmembers = [\"app\", \"heavy\", \"path_baked\", \"reads_outside\", \"tables\"]\nresolver = \"2\"\n",
         );
         checkout.write("heavy/Cargo.toml", &package("heavy", ""));
         checkout.write("heavy/greeting.txt", "hello");
@@ -148,6 +148,20 @@ pub fn greeting() -> String {
             "path_baked/src/lib.rs",
             "pub const FIXTURES: &str = concat!(env!(\"CARGO_MANIFEST_DIR\"), \"/fixtures\");\n",
         );
+        checkout.write("tables/Cargo.toml", &package("tables", ""));
+        checkout.write(
+            "tables/build.rs",
+            r#"fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    let out = std::env::var("OUT_DIR").unwrap();
+    std::fs::write(format!("{out}/table.bin"), vec![7u8; 300_000]).unwrap();
+}
+"#,
+        );
+        checkout.write(
+            "tables/src/lib.rs",
+            "pub static TABLE: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/table.bin\"));\n",
+        );
         checkout.write("reads_outside/Cargo.toml", &package("reads_outside", ""));
         let outside = checkout.dir.path().join("outside.txt");
         fs::write(&outside, "outside").unwrap();
@@ -159,12 +173,12 @@ pub fn greeting() -> String {
             "app/Cargo.toml",
             &package(
                 "app",
-                "heavy = { path = \"../heavy\" }\npath_baked = { path = \"../path_baked\" }\nreads_outside = { path = \"../reads_outside\" }\n",
+                "heavy = { path = \"../heavy\" }\npath_baked = { path = \"../path_baked\" }\nreads_outside = { path = \"../reads_outside\" }\ntables = { path = \"../tables\" }\n",
             ),
         );
         checkout.write(
             "app/src/main.rs",
-            "fn main() { println!(\"{} | {} | {}\", heavy::greeting(), path_baked::FIXTURES, reads_outside::TEXT); }\n",
+            "fn main() { assert_eq!(tables::TABLE.len(), 300_000); println!(\"{} | {} | {}\", heavy::greeting(), path_baked::FIXTURES, reads_outside::TEXT); }\n",
         );
         checkout
     }
@@ -309,6 +323,43 @@ async fn excluded_crate_misses_once_then_hits_in_another_checkout() {
     third.write("heavy/src/extra.rs", "");
     let (_, trace) = third.build(&cluster, ON).await;
     assert_eq!(how(&trace, "heavy").0, "local_only");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn crates_over_the_source_budget_are_still_cached() {
+    const OUT_DIR_BUDGET: &str = "input_collection_out_dir_budget_exceeded";
+    let settings = format!("{ON}\nmax_source_bytes = 65536");
+    let cluster = Cluster::start(true).await;
+    let checkouts = [Checkout::new(), Checkout::new()];
+    for (i, checkout) in checkouts.iter().enumerate() {
+        checkout.write("heavy/data.txt", &"x".repeat(100_000));
+        checkout.write("path_baked/data.txt", &"x".repeat(100_000));
+        let (_, trace) = checkout.build(&cluster, &settings).await;
+        if i == 0 {
+            let (outcome, why, _) = how(&trace, "heavy");
+            assert_eq!((outcome, why), ("local_only", "excluded crate"));
+            // Not in exclude_crates, but too big for a worker.
+            let (outcome, why, _) = how(&trace, "tables");
+            assert_eq!((outcome, why), ("local_fallback", OUT_DIR_BUDGET));
+        } else {
+            assert_eq!(how(&trace, "heavy"), ("remote_hit", "", 0));
+            assert_eq!(how(&trace, "tables"), ("remote_hit", "", 0));
+        }
+        let (outcome, why, _) = how(&trace, "path_baked");
+        assert_eq!(outcome, "local_only");
+        assert!(
+            why.contains("a path of this checkout is baked into"),
+            "{why}"
+        );
+    }
+    assert!(checkouts[0].rlib("tables") == checkouts[1].rlib("tables"));
+
+    // Without the setting, the crate compiles locally and nothing is looked up.
+    let (_, trace) = Checkout::new()
+        .build(&cluster, "max_source_bytes = 65536")
+        .await;
+    let (outcome, why, _) = how(&trace, "tables");
+    assert_eq!((outcome, why), ("local_fallback", OUT_DIR_BUDGET));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

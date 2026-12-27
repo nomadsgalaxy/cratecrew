@@ -9,6 +9,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 - `cache_excluded_crates` shares the local compiles of crates in `exclude_crates` through the coordinator's cache, so only the first checkout compiles them. It's off by default, and it needs the new version on the coordinator too. A result that contains a path from your checkout is never uploaded.
 - `allow_client_action_cache_writes = false` on the coordinator refuses those uploads.
+- With `cache_excluded_crates = true`, a library whose sources and `OUT_DIR` are over `max_source_bytes` is cached too, whether or not it's in `exclude_crates`. It still compiles on your machine and never goes to a worker.
 
 ## [2026.12.0] - 2026-12-25
 
