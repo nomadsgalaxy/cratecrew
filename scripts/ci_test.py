@@ -45,6 +45,9 @@ def run(target, exe, args, log_name):
     # These settings are for building the tests. The tests run cargo themselves and expect its defaults.
     for name in ("CARGO_PROFILE_DEV_DEBUG", "CARGO_INCREMENTAL"):
         env.pop(name, None)
+    if target == "lib":
+        # One of these runs the client and the daemon on a test thread, and unoptimized that needs more than 2 MiB.
+        env["RUST_MIN_STACK"] = str(8 * 1024 * 1024)
     log = log_path(log_name)
     with open(log, "wb") as fh:
         try:
